@@ -18,6 +18,8 @@ Rectangle {
         scroller.contentY = 0
         page.bioExpanded = false
         page.activeTab = 0
+        page.songsPage = 0
+        page.pendingNextSongsPage = false
     }
 
     // Swallow taps on empty areas so they don't reach the page beneath.
@@ -31,6 +33,9 @@ Rectangle {
     property bool bioExpanded: false
     property int activeTab: 0
     readonly property int topPreview: 5
+    readonly property int songsPageSize: 5
+    property int songsPage: 0
+    property bool pendingNextSongsPage: false
 
     property var visibleAlbums: player.openSourceArtistId !== ""
                                 ? player.sourceArtistAlbums : player.artistAlbums
@@ -63,7 +68,25 @@ Rectangle {
 
     property real tabBarY: topSongsBottom
     property real contentTop: (songCount > 0 || albumCount > 0) ? (tabBarY + 52) : tabBarY
-    property real loadMoreBandH: (page.activeTab === 0 && (player.artistSongsHasMore || player.artistSongsLoadingMore)) ? 56 : 0
+    property int songsTotalPages: Math.max(1, Math.ceil(page.totalSongCount / page.songsPageSize))
+    property int songsLoadedPages: Math.max(1, Math.ceil(page.songCount / page.songsPageSize))
+    property int currentSongsPage: Math.min(page.songsPage, Math.max(0, page.songsLoadedPages - 1))
+    property int pageSongStart: page.currentSongsPage * page.songsPageSize
+    property int pageSongCount: Math.max(0, Math.min(page.songsPageSize, page.songCount - page.pageSongStart))
+    property real paginationBandH: (page.activeTab === 0 && (page.songsTotalPages > 1 || player.artistSongsHasMore || player.artistSongsLoadingMore)) ? 60 : 0
+
+    property int songCountWatch: page.songCount
+    onSongCountWatchChanged: if (page.pendingNextSongsPage && page.songsPage + 1 < page.songsLoadedPages) {
+        page.songsPage = page.songsPage + 1
+        page.pendingNextSongsPage = false
+    }
+    property bool loadingMoreWatch: player.artistSongsLoadingMore
+    onLoadingMoreWatchChanged: if (!player.artistSongsLoadingMore && page.pendingNextSongsPage) {
+        if (page.songsPage + 1 < page.songsLoadedPages) {
+            page.songsPage = page.songsPage + 1
+        }
+        page.pendingNextSongsPage = false
+    }
 
     property real minAlbumTile: page.compact ? 132 : 160
     property int albumCols: Math.max(2, Math.floor((width - 2 * gutter + gap) / (minAlbumTile + gap)))
@@ -73,7 +96,7 @@ Rectangle {
     property real albumStep: albumCardH + gap
     property real albumsGridH: albumCount > 0 ? Math.ceil(albumCount / albumCols) * albumStep : 0
     property real contentBottom: page.activeTab === 0
-        ? (contentTop + songCount * rowH + loadMoreBandH + 24)
+        ? (contentTop + pageSongCount * rowH + paginationBandH + 24)
         : (contentTop + albumsGridH + 24)
 
     AlbumCard {
@@ -99,16 +122,6 @@ Rectangle {
         clip: true
         contentWidth: width
         contentHeight: page.contentBottom + page.bottomContentInset
-        onContentYChanged: {
-            if (page.activeTab === 0
-                    && !player.artistLoading
-                    && player.artistSongsHasMore
-                    && !player.artistSongsLoadingMore
-                    && scroller.contentHeight > scroller.height
-                    && scroller.contentY + scroller.height >= scroller.contentHeight - page.rowH * 5) {
-                player.loadMoreArtistSongs()
-            }
-        }
 
         Item {
             width: scroller.width
@@ -266,14 +279,12 @@ Rectangle {
             // ---- All songs (Tab 0) -----------------------------------------------
             Repeater {
                 model: (page.visible && page.activeTab === 0) ? page.visibleSongs : null
-                windowStart: Math.max(0, Math.min(
-                    Math.max(0, page.songCount - Math.ceil(scroller.height / page.rowH) - 7),
-                    Math.floor((scroller.contentY - page.contentTop) / page.rowH) - 3))
-                windowCount: Math.min(page.songCount, Math.ceil(scroller.height / page.rowH) + 7)
+                windowStart: page.pageSongStart
+                windowCount: page.pageSongCount
                 SongRow {
                     width: scroller.width
                     height: page.rowH
-                    y: page.contentTop + index * page.rowH
+                    y: page.contentTop + (index - page.pageSongStart) * page.rowH
                     contentInset: page.gutter
                     rowTitle: modelData.name
                     rowArtist: modelData.artist
@@ -290,27 +301,58 @@ Rectangle {
                 }
             }
             Item {
-                visible: Boolean(page.activeTab === 0 && (player.artistSongsHasMore || player.artistSongsLoadingMore))
+                visible: Boolean(page.activeTab === 0 && (page.songsTotalPages > 1 || player.artistSongsHasMore || player.artistSongsLoadingMore))
                 x: page.gutter
-                y: page.contentTop + page.songCount * page.rowH + 10
+                y: page.contentTop + page.pageSongCount * page.rowH + 12
                 width: parent.width - 2 * page.gutter
                 height: 44
 
-                Button {
-                    objectName: "artistLoadMoreSongsButton"
+                Row {
                     anchors.centerIn: parent
-                    type: "filledTonal"
-                    icon: "expand_more"
-                    text: player.artistSongsLoadingMore
-                          ? i18n.t("artist.loadingMore")
-                          : (page.totalSongCount > page.songCount
-                             ? i18n.t("artist.loadMoreSongs", page.songCount, page.totalSongCount)
-                             : i18n.t("artist.loadMoreSongsSimple"))
-                    cornerRadius: Ui.radiusFull
-                    verticalPadding: 8
-                    horizontalPadding: 20
-                    enabled: !player.artistSongsLoadingMore
-                    onClicked: player.loadMoreArtistSongs()
+                    spacing: 12
+
+                    Button {
+                        objectName: "artistSongsPrevPageButton"
+                        type: "filledTonal"
+                        icon: "chevron_left"
+                        text: i18n.t("artist.prevPage")
+                        cornerRadius: Ui.radiusFull
+                        verticalPadding: 8
+                        horizontalPadding: 14
+                        enabled: page.currentSongsPage > 0
+                        onClicked: {
+                            page.pendingNextSongsPage = false
+                            page.songsPage = Math.max(0, page.currentSongsPage - 1)
+                        }
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: player.artistSongsLoadingMore
+                              ? i18n.t("artist.loadingMore")
+                              : i18n.t("artist.pageIndicator", page.currentSongsPage + 1, page.songsTotalPages)
+                        color: Ui.textSecondary
+                        font.pixelSize: Ui.textCallout
+                    }
+
+                    Button {
+                        objectName: "artistSongsNextPageButton"
+                        type: "filledTonal"
+                        icon: "chevron_right"
+                        text: i18n.t("artist.nextPage")
+                        cornerRadius: Ui.radiusFull
+                        verticalPadding: 8
+                        horizontalPadding: 14
+                        enabled: !player.artistSongsLoadingMore && (page.currentSongsPage + 1 < page.songsLoadedPages || player.artistSongsHasMore)
+                        onClicked: {
+                            if (page.currentSongsPage + 1 < page.songsLoadedPages) {
+                                page.songsPage = page.currentSongsPage + 1
+                            } else if (player.artistSongsHasMore) {
+                                page.pendingNextSongsPage = true
+                                player.loadMoreArtistSongs()
+                            }
+                        }
+                    }
                 }
             }
             SongContextMenu {
