@@ -513,7 +513,7 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
             // Only host-drawn lyric hit testing requires surface dimensions.
             SkijaGlSurface gl = surface;
             boolean offsetPanelOpen = controller != null
-                    && Boolean.TRUE.equals(controller.lyricOffsetPanelOpen.peek());
+                    && controller.isLyricOverlayPanelOpen();
             if (gl != null && !compositor.temperaVisible(controller) && !offsetPanelOpen
                     && compositor.lyricsScrollable(x, y, gl.width() / uiScale,
                             gl.height() / uiScale, insetTop())) {

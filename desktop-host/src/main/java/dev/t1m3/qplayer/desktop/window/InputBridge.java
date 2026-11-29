@@ -287,7 +287,7 @@ final class InputBridge {
         LyricCompositor compositor = win.compositor();
         PlayerController controller = win.controller();
         boolean offsetPanelOpen = controller != null
-                && Boolean.TRUE.equals(controller.lyricOffsetPanelOpen.peek());
+                && controller.isLyricOverlayPanelOpen();
         float uiScale = win.uiScale();
         boolean overLyrics = !win.temperaPageVisible() && !offsetPanelOpen && compositor != null
                 && compositor.lyricsScrollable(x, y,
@@ -351,7 +351,7 @@ final class InputBridge {
         LyricCompositor c = win.compositor();
         PlayerController controllerForGesture = win.controller();
         boolean offsetPanelOpen = controllerForGesture != null
-                && Boolean.TRUE.equals(controllerForGesture.lyricOffsetPanelOpen.peek());
+                && controllerForGesture.isLyricOverlayPanelOpen();
         float topInset = win.settings() != null ? win.settings().topInset() : 0f;
         float uiScale = win.uiScale();
         float surfaceWLogical = win.framebufferSize()[0] / uiScale;
@@ -449,7 +449,7 @@ final class InputBridge {
         LyricCompositor c = win.compositor();
         PlayerController controllerForGesture = win.controller();
         boolean offsetPanelOpen = controllerForGesture != null
-                && Boolean.TRUE.equals(controllerForGesture.lyricOffsetPanelOpen.peek());
+                && controllerForGesture.isLyricOverlayPanelOpen();
         // The lyric body (between the QML title and transport bands) is host-drawn
         // with no QML controls under it: a drag scrolls, a tap seeks. Wait for slop
         // before engaging the scroll so a tap stays a tap. Suppressed while the

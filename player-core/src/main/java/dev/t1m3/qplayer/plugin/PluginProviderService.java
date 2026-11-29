@@ -10,10 +10,15 @@ import dev.t1m3.qplayer.media.Page;
 import dev.t1m3.qplayer.media.Playlist;
 import dev.t1m3.qplayer.media.ProviderHome;
 import dev.t1m3.qplayer.media.Song;
+import dev.t1m3.qplayer.media.SongComment;
+import dev.t1m3.qplayer.media.SongCommentPage;
 import dev.t1m3.qplayer.media.StreamDescriptor;
 import dev.t1m3.qplayer.media.Artist;
 import dev.t1m3.qplayer.util.Logger;
 
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -30,6 +35,9 @@ public final class PluginProviderService {
     private static final int MAX_DESCRIPTION_CHARS = 1024 * 1024;
     private static final int MAX_CURSOR_CHARS = 8192;
     private static final int MAX_STREAM_HEADERS = 64;
+    private static final int MAX_COMMENT_TEXT_CHARS = 8192;
+    private static final DateTimeFormatter COMMENT_TIME_FMT =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
     /** Upper bound on a playlist-cover image, before base64. Providers cap artwork
      *  well below this; the limit exists so a mis-picked file (a RAW photo, a video
      *  renamed to .jpg) fails with a clear message instead of inflating by 4/3 into
@@ -62,6 +70,20 @@ public final class PluginProviderService {
         arguments.put("quality", quality != null ? quality : "standard");
         return manager.invoke(id.provider(), ProviderCapability.RESOLVE_STREAM.wireName(), arguments)
                 .thenApply(raw -> parseStream(id.provider(), raw));
+    }
+
+    /** Fetch a cursor page of comments for a song from its owning plugin. */
+    public CompletableFuture<SongCommentPage> songComments(MediaId id, String sort,
+                                                           String cursor, int limit) {
+        id.requireKind(MediaKind.SONG);
+        String normalizedSort = "latest".equals(sort) ? "latest" : "hot";
+        Map<String, Object> arguments = new LinkedHashMap<>();
+        arguments.put("id", id.nativeId());
+        arguments.put("sort", normalizedSort);
+        arguments.put("cursor", cursor != null ? cursor : "");
+        arguments.put("limit", Math.max(1, Math.min(100, limit)));
+        return manager.invoke(id.provider(), ProviderCapability.SONG_COMMENTS.wireName(), arguments)
+                .thenApply(raw -> parseCommentPage(id.provider(), raw));
     }
 
     public CompletableFuture<List<String>> hotSearch(String provider) {
@@ -754,6 +776,42 @@ public final class PluginProviderService {
             payload.assets.add(asset);
         }
         return payload;
+    }
+
+    private SongCommentPage parseCommentPage(String provider, Object raw) {
+        Map<String, Object> root = map(raw, "comment page");
+        SongCommentPage page = new SongCommentPage();
+        List<Object> rawItems = boundedList(root.get("items"), "comment items", 100);
+        for (Object entry : rawItems) {
+            Map<String, Object> item = map(entry, "comment item");
+            SongComment comment = new SongComment();
+            comment.id = boundedString(item.get("id"), 256, "comment.id", false);
+            comment.author = boundedString(item.get("author"), 256, "comment.author", false);
+            comment.avatarUrl = allowedUrl(provider,
+                    boundedString(item.get("avatarUrl"), 4096, "comment.avatarUrl", false));
+            comment.content = boundedString(item.get("content"), MAX_COMMENT_TEXT_CHARS,
+                    "comment.content", true);
+            comment.timeMs = longValue(item.get("timeMs"), 0L);
+            comment.timeText = boundedString(item.get("timeText"), 128, "comment.timeText", false);
+            if (comment.timeText.isEmpty() && comment.timeMs > 0L) {
+                comment.timeText = COMMENT_TIME_FMT.format(
+                        Instant.ofEpochMilli(comment.timeMs).atZone(ZoneId.systemDefault()));
+            }
+            comment.likeCount = Math.max(0L, longValue(item.get("likeCount"), 0L));
+            comment.liked = Boolean.TRUE.equals(item.get("liked"));
+            comment.ipLocation = boundedString(item.get("ipLocation"), 128, "comment.ipLocation", false);
+            comment.replyToAuthor = boundedString(item.get("replyToAuthor"), 256,
+                    "comment.replyToAuthor", false);
+            comment.replyToContent = boundedString(item.get("replyToContent"), 4096,
+                    "comment.replyToContent", false);
+            page.items.add(comment);
+        }
+        page.nextCursor = boundedString(root.get("nextCursor"), MAX_CURSOR_CHARS,
+                "comment.nextCursor", false);
+        page.totalCount = longValue(root.get("totalCount"), -1L);
+        Object supportsLatest = root.get("supportsLatest");
+        page.supportsLatest = supportsLatest == null || Boolean.TRUE.equals(supportsLatest);
+        return page;
     }
 
     private static String requiredOperation(String value) {

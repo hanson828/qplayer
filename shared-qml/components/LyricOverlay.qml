@@ -28,6 +28,7 @@ Item {
     // the host-drawn column move on exactly the same value.
     property real fullWidthK: player.lyricFullWidth
     property bool offsetPanelOpen: false
+    property bool commentsPanelOpen: false
     property var miniPlayer: null
     readonly property real miniCoverSize: {
         if (miniPlayer && miniPlayer.coverSize !== undefined && miniPlayer.coverSize > 0)
@@ -173,13 +174,18 @@ Item {
     // (Main.qml hides the custom title bar while the lyric page is open, so the
     // buttons sit flush at the very top of the window); mobile keeps the status
     // bar inset (or 20dp fallback in immersive) so they clear the system bar.
-    property real topPad: hostWindow.available ? 6 : (settings.topInset > 0 ? settings.topInset + 6 : 12)
+    property real topPad: settings.topInset > 0 ? settings.topInset + 6 : 12
     onOffsetPanelOpenChanged: {
+        if (offsetPanelOpen) overlay.commentsPanelOpen = false
         player.setLyricOffsetPanelOpen(offsetPanelOpen)
         // Synchronize once on entry. Do not feed every player property change back
         // into Slider.value while its MouseArea is dragging: that re-entrant write
         // interrupts qml4j's active gesture as soon as the thumb moves one step.
         if (offsetPanelOpen) offsetPanel.syncFromPlayer()
+    }
+    onCommentsPanelOpenChanged: {
+        if (commentsPanelOpen) overlay.offsetPanelOpen = false
+        player.setSongCommentsPanelOpen(commentsPanelOpen)
     }
     // Host actions can also close the lyric page, so clear the local panel when
     // the authoritative page state changes. Mirror it with a plain binding, not
@@ -188,9 +194,18 @@ Item {
     // QObject target (a non-QObject target crashes with a ClassCastException at
     // Property.fireListeners on load).
     property bool lyricsOpenMirror: player.lyricsOpen
-    onLyricsOpenMirrorChanged: if (!lyricsOpenMirror) overlay.offsetPanelOpen = false
+    onLyricsOpenMirrorChanged: {
+        if (!lyricsOpenMirror) {
+            overlay.offsetPanelOpen = false
+            overlay.commentsPanelOpen = false
+        }
+    }
 
     function handleBack() {
+        if (overlay.commentsPanelOpen || commentsPanel.active) {
+            overlay.commentsPanelOpen = false
+            return true
+        }
         if (!overlay.offsetPanelOpen && offsetPanel.opacity <= 0.01) return false
         overlay.offsetPanelOpen = false
         return true
@@ -347,6 +362,20 @@ Item {
             settings.setValue("keepScreenOnPlayerPage", next)
             overlay.showToast(i18n.t(next ? "lyric.keepAwake.on" : "lyric.keepAwake.off"))
         }
+    }
+
+    IconButton {
+        id: commentsBtn
+        objectName: "lyricCommentsBtn"
+        visible: player.songCommentsSupported
+        opacity: overlay.chromeOpacity
+        y: overlay.topButtonsAnimY
+        x: backBtn.x + backBtn.width + 6 + (keepAwakeBtn.visible ? keepAwakeBtn.width + 6 : 0)
+        type: "standard"
+        icon: "chat_bubble"
+        containerColor: overlay.commentsPanelOpen ? overlay.chromeActiveFill : "transparent"
+        contentColor: overlay.chromeFg
+        onClicked: overlay.commentsPanelOpen = !overlay.commentsPanelOpen
     }
 
     // Quick lyric-timing offset adjust: some LRC files don't quite line up with the
@@ -692,94 +721,14 @@ Item {
     // full height, and a full-width copy of it would sit over the host lyric
     // column. This reserves only the band the host excludes from its own
     // scroll/seek region (L_FULLWIDTH_BOTTOM).
-    Item {
+    LyricWideChrome {
         id: wideChrome
-        objectName: "lyricWideChrome"
-        readonly property real k: overlay.fullWidthK
-        visible: overlay.landscape && k > 0.005
-        anchors.left: parent.left
-        anchors.right: parent.right
-        height: 152
-        // Pushes up from below the bottom edge — a plain translation, no fade, so
-        // it arrives the same way the cover column travels rather than
-        // materialising in place.
-        y: parent.height - height * k
-
-        MarqueeText {
-            id: wTitle
-            anchors.left: parent.left
-            anchors.leftMargin: 28
-            anchors.top: parent.top
-            anchors.topMargin: 18
-            width: Math.max(140, parent.width * 0.24)
-            text: player.title
-            textColor: overlay.chromeFg
-            fontSize: Ui.textTitle2
-            fontWeight: Ui.weightBold
-        }
-        MarqueeText {
-            id: wArtist
-            anchors.left: wTitle.left
-            anchors.top: wTitle.bottom
-            anchors.topMargin: 3
-            width: wTitle.width
-            text: player.artist
-            textColor: overlay.chromeFgSecondary
-            fontSize: Ui.textCallout
-        }
-        MouseArea {
-            anchors.fill: wArtist
-            enabled: player.playingArtistIdsCsv !== "" || player.playingArtistId !== 0
-            hoverEnabled: enabled
-            cursorShape: Qt.PointingHandCursor
-            onClicked: player.openPlayingArtist()
-        }
-
-        LyricTransportRow {
-            id: wTransport
-            objectName: "lyricWideTransport"
-            anchors.left: parent.left
-            anchors.leftMargin: 28
-            anchors.right: parent.right
-            anchors.rightMargin: 28
-            anchors.top: parent.top
-            anchors.topMargin: 16
-            opacity: overlay.animating ? 0 : 1
-            gap: 20
-        }
-
-        Text {
-            anchors.right: parent.right
-            anchors.rightMargin: 28
-            anchors.verticalCenter: wTransport.verticalCenter
-            text: overlay.fmt(player.positionMs) + " / " + overlay.fmt(player.durationMs)
-            color: overlay.chromeFgTertiary
-            font.pixelSize: Ui.textCaption
-        }
-
-        LyricProgress {
-            id: wProgress
-            objectName: "lyricWideProgress"
-            anchors.left: parent.left
-            anchors.leftMargin: 28
-            anchors.right: parent.right
-            anchors.rightMargin: 28
-            anchors.bottom: parent.bottom
-            anchors.bottomMargin: 30
-            wavy: settings.value("lyricProgressStyle") === 0
-            visible: player.lyricSlide > 0.001 && overlay.landscape && overlay.fullWidthK > 0.005
-            indeterminate: player.loading
-            value: player.lyricProgress
-        }
-        MouseArea {
-            anchors.fill: wProgress
-            anchors.topMargin: -12
-            anchors.bottomMargin: -12
-            onPressed: if (player.durationMs > 0)
-                           player.seek(Math.round(mouseX / width * player.durationMs))
-            onPositionChanged: if (pressed && player.durationMs > 0)
-                                   player.seek(Math.round(Math.max(0, Math.min(width, mouseX)) / width * player.durationMs))
-        }
+        landscape: overlay.landscape
+        fullWidthK: overlay.fullWidthK
+        animating: overlay.animating
+        chromeFg: overlay.chromeFg
+        chromeFgSecondary: overlay.chromeFgSecondary
+        chromeFgTertiary: overlay.chromeFgTertiary
     }
 
     // The lyric page is composited in a separate host pass, above Main.qml's
@@ -787,5 +736,15 @@ Item {
     NoticeStack {
         id: lyricSnack
         z: 100
+    }
+
+    SongCommentsPanel {
+        id: commentsPanel
+        anchors.fill: parent
+        z: 3
+        open: overlay.commentsPanelOpen
+        landscape: overlay.landscape
+        topPad: overlay.topPad
+        onDismissRequested: overlay.commentsPanelOpen = false
     }
 }

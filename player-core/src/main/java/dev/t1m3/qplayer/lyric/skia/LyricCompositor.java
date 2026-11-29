@@ -111,7 +111,7 @@ public final class LyricCompositor {
     // The same carve-out on the other side, for the close button. Only needed in
     // the full-width layout: everywhere else the scrollable band starts at the
     // half-width mark, which already leaves that corner to QML.
-    private static final float BACK_BTN_CORNER_W = 56f;
+    private static final float BACK_BTN_CORNER_W = 160f;
 
     private final LyricRenderer lyricRenderer = new LyricRenderer();
     private final FluidBackground fluidBg = new FluidBackground(System.nanoTime());

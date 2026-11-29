@@ -8,7 +8,7 @@ public enum ProviderCapability {
     SONG_DETAILS("songDetails"), PLAYLIST_DETAILS("playlistDetails"),
     ARTIST_DETAILS("artistDetails"), ALBUM_DETAILS("albumDetails"),
     HOME("home"), ACCOUNT("account"), USER_PLAYLISTS("userPlaylists"), RECENT("recent"),
-    RESOLVE_STREAM("resolveStream"), LYRICS("lyrics"), SCROBBLE("scrobble"),
+    RESOLVE_STREAM("resolveStream"), LYRICS("lyrics"), SONG_COMMENTS("songComments"), SCROBBLE("scrobble"),
     LIKE("like"), PLAYLIST_MUTATION("playlistMutation"),
     /** Replace a playlist's artwork. Separate from {@link #PLAYLIST_MUTATION}
      * because it carries an image payload rather than song ids, and because the

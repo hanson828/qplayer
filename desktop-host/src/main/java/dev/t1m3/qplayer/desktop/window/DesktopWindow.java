@@ -1366,7 +1366,7 @@ public final class DesktopWindow {
                 boolean playback = controller.lyricsOpen.peek() || controller.lyricSlide.peek() > 0.001;
                 macChrome.setHidden(fullscreen || playback);
                 if (fullscreen || controller.temperaOpen.peek() || controller.temperaOpacity.peek() > 0.001
-                        || controller.lyricOffsetPanelOpen.peek()) {
+                        || controller.isLyricOverlayPanelOpen()) {
                     macChrome.setDragRegion(0, 0, 0);
                 } else if (playback) {
                     // Leave the dismiss button and the three lyric actions to QML.

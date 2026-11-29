@@ -149,6 +149,7 @@ native IDs, not canonical IDs.
 | `userPlaylists` | `{limit}` (1–500) → playlist array (at most 500) |
 | `resolveStream` | `{id,quality}` → StreamDescriptor |
 | `lyrics` | `{id}` → `{assets:[...]}` |
+| `songComments` | `{id,sort,cursor,limit}` → `{items:[...],nextCursor,totalCount?,supportsLatest?}` |
 | `account` | `{}` → AccountProfile |
 | `login` | `{operation,...}` → methods, challenge or logout result; see below |
 | `like` | `{operation:"list"}` → native song ID array; `{operation:"set",id,liked}` → success |
@@ -308,6 +309,35 @@ translation string.
 Local-file support is not the plugin wire contract: `.lys` is parsed by the
 local-file path, but `format:"lys"` is rejected in plugin assets. `toml` and
 `plain` are also rejected. Internal content parsing includes QRC, ESLRC and
+
+### Song comments
+
+When a provider advertises `songComments`, the lyric page displays a comments button for tracks owned by that provider. The host passes `{ id, sort, cursor, limit }`, where `sort` is `"hot"` or `"latest"`, `cursor` is `""` on the first page (or `nextCursor` on subsequent pages), and `limit` is clamped to `1..100`.
+
+```js
+return {
+  items: [
+    {
+      id: "1001",
+      author: "Listener",
+      avatarUrl: "https://cdn.example.com/avatar.jpg",
+      content: "Great melody.",
+      timeMs: 1700000000000,
+      timeText: "2023-11-15 06:13",
+      likeCount: 42,
+      liked: false,
+      ipLocation: "Shanghai",
+      replyToAuthor: "",
+      replyToContent: ""
+    }
+  ],
+  nextCursor: "20",
+  totalCount: 128,
+  supportsLatest: true
+};
+```
+
+At most 100 items may be returned per page; each item must provide nonempty `content` (max 8192 characters). `avatarUrl` is filtered by the plugin's URL policy, and if `timeText` is omitted while `timeMs > 0`, the host formats `timeMs` in the local timezone. Setting `supportsLatest: false` hides the "Latest" tab in the UI.
 word-time LRC branches and recognizes `translated`/`romaji` role aliases, but
 the plugin response validator does not accept those format/role names.
 Download metadata uses a separate rule: it takes the first nonempty explicit
