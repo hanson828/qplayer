@@ -30,6 +30,7 @@ Rectangle {
     property real sectionH: 44
     property bool bioExpanded: false
     property int activeTab: 0
+    readonly property int topPreview: 5
 
     property var visibleAlbums: player.openSourceArtistId !== ""
                                 ? player.sourceArtistAlbums : player.artistAlbums
@@ -55,7 +56,12 @@ Rectangle {
         : (bioExpanded ? bioFullProbe.contentHeight : bioCappedProbe.contentHeight)
     property real bioBottom: hasBio ? bioTextY + bioH + 24 : hero.preferredHeight + 8
 
-    property real tabBarY: bioBottom
+    property int shownTopSongs: Math.min(songCount, topPreview)
+    property real topSongsHdrY: bioBottom
+    property real topSongsTop: topSongsHdrY + (songCount > 0 ? sectionH : 0)
+    property real topSongsBottom: topSongsTop + shownTopSongs * rowH + (songCount > 0 ? 20 : 0)
+
+    property real tabBarY: topSongsBottom
     property real contentTop: (songCount > 0 || albumCount > 0) ? (tabBarY + 52) : tabBarY
     property real loadMoreBandH: (page.activeTab === 0 && (player.artistSongsHasMore || player.artistSongsLoadingMore)) ? 56 : 0
 
@@ -184,6 +190,38 @@ Rectangle {
                 height: page.bioH
                 enabled: page.bioOverflows
                 onClicked: page.bioExpanded = !page.bioExpanded
+            }
+
+            // ---- Top songs -------------------------------------------------------
+            SectionHeader {
+                visible: page.songCount > 0
+                x: page.gutter
+                y: page.topSongsHdrY
+                width: parent.width - 2 * page.gutter
+                title: i18n.t("artist.topSongs")
+            }
+            Repeater {
+                model: page.visible ? page.visibleSongs : null
+                windowStart: 0
+                windowCount: page.shownTopSongs
+                SongRow {
+                    width: scroller.width
+                    height: page.rowH
+                    y: page.topSongsTop + index * page.rowH
+                    contentInset: page.gutter
+                    rowTitle: modelData.name
+                    rowArtist: modelData.artist
+                    rowArtistId: modelData.artistMediaId || modelData.artistId || 0
+                    rowArtistIdsCsv: modelData.artistIdsCsv || ""
+                    rowArtistNamesCsv: modelData.artistNamesCsv || ""
+                    coverThumbPath: modelData.coverThumbPath || ""
+                    durationMs: modelData.durationMs || 0
+                    highlighted: player.currentMediaId !== ""
+                                 && ("" + (modelData.mediaId || modelData.id)) === player.currentMediaId
+                    song: modelData
+                    sharedMenu: artistSongMenu
+                    onActivated: player.playArtistSong(index)
+                }
             }
 
             // ---- Tab bar (All songs | Albums) ------------------------------------
