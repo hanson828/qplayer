@@ -156,6 +156,8 @@ public final class PlayerController {
             new PlaybackHistoryStore(AppDirs.stateFile("playback-history.json"), ioWorker);
     /** Reset only by an actual selection, not a backend reconnect or resume. */
     private boolean historyRecordedForSelection;
+    /** Guards against double-scrobbling the same selected track across stop/clear/switch. */
+    private boolean scrobbledForSelection;
     private final AudioCacheCoordinator audioCacheCoordinator;
     private CompletableFuture<Void> sessionSave = CompletableFuture.completedFuture(null);
     private CompletableFuture<Void> shutdownFuture;
@@ -4273,6 +4275,7 @@ public final class PlayerController {
         synchronized (QmlRuntimeLock.MONITOR) {
             if (position < 0 || position >= playbackSession.queue.size()) return;
             int current = playbackSession.index;
+            if (position == current) scrobbleOutgoingTrack(false);
             playbackSession.queue.remove(position);
             queueTracks.set(new ArrayList<>(playbackSession.queue));
             if (playbackSession.queue.isEmpty()) {
@@ -4360,6 +4363,7 @@ public final class PlayerController {
     public void clearQueue() {
         synchronized (QmlRuntimeLock.MONITOR) {
             if (playbackSession.queue.isEmpty()) return;
+            scrobbleOutgoingTrack(false);
             playbackSession.queue.clear();
             playbackSession.invalidate();
             playbackSession.index = -1;
@@ -6074,6 +6078,7 @@ public final class PlayerController {
         synchronized (QmlRuntimeLock.MONITOR) {
             if (tracks == null || start < 0 || start >= tracks.size()) return;
             if (blockedByPluginSession(tracks.get(start))) return;
+            scrobbleOutgoingTrack(false);
             playbackSession.queue.clear();
             playbackSession.queue.addAll(tracks);
             playbackSession.index = -1;
@@ -6086,12 +6091,17 @@ public final class PlayerController {
 
     /** Report the outgoing source's live played duration through its plugin capability. */
     private void scrobbleOutgoingTrack(boolean naturalEnd) {
+        if (scrobbledForSelection) return;
         Track track = playbackSession.current();
         if (track == null || track.source != Track.Source.PLUGIN) return;
         long played = Math.max(0L, backend.position());
+        if (naturalEnd && played < 3000L && track.durationMs >= 3000L) {
+            played = track.durationMs;
+        }
         if (played < 3000L) return;
         MediaId id = MediaId.parse(track.canonicalId());
         if (!pluginHasCapability(id.provider(), ProviderCapability.SCROBBLE)) return;
+        scrobbledForSelection = true;
         pluginProviders
                 .scrobble(id, played, track.durationMs, naturalEnd)
                 .exceptionally(
@@ -6125,7 +6135,10 @@ public final class PlayerController {
         pendingPluginTargetMediaId = "";
         playbackSession.index = requestedIndex;
         playbackSession.select(desiredPlaying);
-        if (newSelection) historyRecordedForSelection = false;
+        if (newSelection) {
+            historyRecordedForSelection = false;
+            scrobbledForSelection = false;
+        }
         needsReplay = false;
         long revision = coverRevision.incrementAndGet();
         long resumeMs = requestedIndex == pendingResumeIndex ? Math.max(0L, pendingResumeMs) : 0L;
@@ -10722,6 +10735,7 @@ public final class PlayerController {
     public CompletableFuture<Void> shutdownAsync() {
         synchronized (QmlRuntimeLock.MONITOR) {
             if (shutdownFuture != null) return shutdownFuture;
+            scrobbleOutgoingTrack(false);
             CompletableFuture<Void> saved = CompletableFuture.allOf(
                     saveSessionStateAsync(), playbackHistoryStore.pendingWrites());
             appShuttingDown = true;
