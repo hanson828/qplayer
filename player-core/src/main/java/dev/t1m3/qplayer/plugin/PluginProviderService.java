@@ -376,7 +376,10 @@ public final class PluginProviderService {
         arguments.put("durationMs", Math.max(0L, durationMs));
         arguments.put("completed", completed);
         return manager.invoke(songId.provider(), ProviderCapability.SCROBBLE.wireName(), arguments)
-                .thenApply(ignored -> null);
+                .thenApply(raw -> {
+                    Logger.info("plugin scrobble {} result: {}", songId, raw);
+                    return null;
+                });
     }
 
     public CompletableFuture<List<Song>> heartRecommendations(MediaId seedSong,

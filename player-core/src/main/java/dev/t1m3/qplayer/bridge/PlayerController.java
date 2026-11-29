@@ -6102,6 +6102,7 @@ public final class PlayerController {
         MediaId id = MediaId.parse(track.canonicalId());
         if (!pluginHasCapability(id.provider(), ProviderCapability.SCROBBLE)) return;
         scrobbledForSelection = true;
+        Logger.info("plugin scrobble {}: played={}ms dur={}ms completed={}", id, played, track.durationMs, naturalEnd);
         pluginProviders
                 .scrobble(id, played, track.durationMs, naturalEnd)
                 .exceptionally(
