@@ -8,6 +8,8 @@ import "."
 Item {
     id: rowRoot
     property var comment: null
+    property int rowIndex: 0
+    cachedLayout: true
     implicitHeight: rowBody.y + rowBody.implicitHeight + 16
 
     CoverImage {
@@ -18,7 +20,8 @@ Item {
         height: 34
         radius: 17
         crop: true
-        explicitDecodeSize: 128
+        explicitDecodeSize: 76
+        deferMs: (rowRoot.rowIndex % 20) * 16
         icon: "person"
         iconSize: 18
         source: rowRoot.comment && rowRoot.comment.avatarUrl
@@ -34,11 +37,11 @@ Item {
 
         Item {
             width: parent.width
-            height: Math.max(metaCol.implicitHeight, likeText.implicitHeight)
+            height: Math.max(metaCol.implicitHeight, likeRow.implicitHeight)
 
             Column {
                 id: metaCol
-                width: Math.max(0, likeText.x - 8)
+                width: Math.max(0, parent.width - (likeRow.visible ? likeRow.implicitWidth + 12 : 0))
                 spacing: 2
 
                 Text {
@@ -67,15 +70,29 @@ Item {
                 }
             }
 
-            Text {
-                id: likeText
+            Row {
+                id: likeRow
                 anchors.right: parent.right
                 anchors.top: parent.top
-                visible: rowRoot.comment && rowRoot.comment.likeCount > 0
-                text: rowRoot.comment ? ("♥ " + rowRoot.comment.likeCount) : ""
-                color: rowRoot.comment && rowRoot.comment.liked
-                    ? Ui.accent : Ui.textTertiary
-                font.pixelSize: Ui.textMicro
+                spacing: 4
+                visible: rowRoot.comment !== null && rowRoot.comment.likeCount > 0
+
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    font.family: Theme.iconFont.name
+                    font.pixelSize: 13
+                    text: "thumb_up"
+                    color: rowRoot.comment !== null && rowRoot.comment.liked
+                        ? Ui.accent : Ui.textTertiary
+                }
+
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: rowRoot.comment !== null ? String(rowRoot.comment.likeCount) : ""
+                    color: rowRoot.comment !== null && rowRoot.comment.liked
+                        ? Ui.accent : Ui.textTertiary
+                    font.pixelSize: Ui.textMicro
+                }
             }
         }
 
@@ -89,9 +106,9 @@ Item {
         }
 
         Rectangle {
-            visible: rowRoot.comment
-                     && ((rowRoot.comment.replyToContent && rowRoot.comment.replyToContent !== "")
-                         || (rowRoot.comment.replyToAuthor && rowRoot.comment.replyToAuthor !== ""))
+            visible: rowRoot.comment !== null
+                     && (rowRoot.comment.replyToContent !== ""
+                         || rowRoot.comment.replyToAuthor !== "")
             width: parent.width
             implicitHeight: replyText.implicitHeight + 16
             radius: Ui.radiusSm

@@ -8,6 +8,7 @@ import "."
 // Portrait opens as a bottom sheet; landscape docks as a floating right sheet.
 Item {
     id: panel
+    objectName: "songCommentsPanel"
 
     property bool open: false
     property bool landscape: false
@@ -25,16 +26,16 @@ Item {
         target: panel
         property: "k"
         to: 1
-        duration: Ui.motionSlow
-        easing.type: Ui.easeEnter
+        duration: 220
+        easing.type: Easing.OutCubic
     }
     NumberAnimation {
         id: slideOut
         target: panel
         property: "k"
         to: 0
-        duration: Ui.motionBase
-        easing.type: Ui.easeLeave
+        duration: 160
+        easing.type: Easing.InCubic
     }
     onOpenChanged: {
         if (panel.open) {
@@ -256,6 +257,7 @@ Item {
                 objectName: "songCommentsList"
                 anchors.fill: parent
                 clip: true
+                flickableDirection: Flickable.VerticalFlick
                 contentWidth: width
                 contentHeight: commentColumn.implicitHeight + (panel.landscape ? 20 : settings.bottomInset + 20)
                 visible: !player.songCommentsLoading
@@ -273,6 +275,7 @@ Item {
                         SongCommentRow {
                             width: commentColumn.width
                             comment: modelData
+                            rowIndex: index
                         }
                     }
 

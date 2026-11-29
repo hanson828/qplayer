@@ -132,6 +132,7 @@ public final class LyricCompositor {
     // The QML lyric-chrome subtree (objectName "lyricChrome"), rendered on top of
     // the host fluid; looked up once after the scene loads.
     private Item lyricChrome;
+    private Item songCommentsPanel;
     private final List<Item> lyricNotificationCards = new ArrayList<>(3);
     // Sibling of lyricChrome in Main.qml. Immersive host-drawn pages cover the
     // normal root render, so this subtree is replayed once more as the final layer.
@@ -430,6 +431,7 @@ public final class LyricCompositor {
         if (chromeLookupDone) return;
         chromeLookupDone = true;
         lyricChrome = view.findByObjectName("lyricChrome");
+        songCommentsPanel = view.findByObjectName("songCommentsPanel");
         collectNotificationCards(lyricChrome);
         Item miniPlayer = view.findByObjectName("miniPlayer");
         miniPlayerItem = miniPlayer;
@@ -712,19 +714,10 @@ public final class LyricCompositor {
                     }
                 }
             }
-        } else if (Property.changeVersion() != renderedVersion) {
-            // Lyric page fully covers the main scene: the fluid backdrop is opaque, so
-            // DRAWING the scene is pure waste. The chrome subtree (renderSubtree doesn't
-            // run layout) just needs its own anchors settled, so settle only that subtree
-            // — not the whole resident tree. The per-frame progress-bar tick bumps the
-            // change version, so this branch runs every frame; drawing the scene cost
-            // ~14 ms and settling the full tree ~5 ms, both wasted while covered.
-            renderer.layoutOnly(lyricChrome != null ? lyricChrome : view.root());
-            renderedVersion = Property.changeVersion();
-            skippedLayout = false;
         } else {
-            // Fully covered and nothing changed: the whole main tree is skipped.
-            skippedLayout = true;
+            // Layer 3 below flushes dirtyQueue() and runs layoutOnly(lyricChrome) after
+            // drawLyricOverlay updates per-frame properties, avoiding a duplicate layout pass.
+            skippedLayout = Property.changeVersion() == renderedVersion;
         }
 
         // Draw backdrop theme-adaptive scrim over the main scene while expanding
@@ -771,6 +764,10 @@ public final class LyricCompositor {
                         expandingRect.getWidth(), expandingRect.getHeight(), expandingRadius), true);
             }
             if (fullyCovered && renderer.pictureCacheEnabled()) {
+                if (controller != null && Boolean.TRUE.equals(controller.songCommentsPanelOpen.peek())
+                        && songCommentsPanel != null) {
+                    songCommentsPanel.dirtyStreak = 3;
+                }
                 renderer.render(canvas, lyricChrome, true);
             } else {
                 renderer.renderSubtree(canvas, lyricChrome, lw, lh);
@@ -1618,6 +1615,7 @@ public final class LyricCompositor {
         closeTransitionBackdrop();
         temperaChrome = null;
         lyricChrome = null;
+        songCommentsPanel = null;
         miniPlayerItem = null;
         miniLgProp = null;
         miniRadiusProp = null;
