@@ -29,6 +29,7 @@ import io.github.timer_err.qml4j.engine.binding.Property;
 import io.github.timer_err.qml4j.render.QmlView;
 import io.github.timer_err.qml4j.render.ResourceLoader;
 import io.github.timer_err.qml4j.render.SurfaceBackend;
+import io.github.timer_err.qml4j.render.items.core.Flickable;
 import io.github.timer_err.qml4j.render.items.core.Item;
 import io.github.timer_err.qml4j.render.items.input.TextEditable;
 
@@ -116,6 +117,12 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
     private boolean lyMoved;
     private float lyDownY;
     private long lyDownTimeNanos;
+    // Comments panel Flickable inertia damping (GL-thread only).
+    private Flickable commentsFlickable;
+    private boolean cmTracking;
+    private float cmLastY;
+    private long cmLastNs;
+    private float cmVelY;
     // Movement (logical px) past which a lyric-body touch is a scroll rather than a tap.
     private static final float LYRIC_TAP_SLOP = 12f;
     // True while the current touch stream started inside the bottom system-gesture
@@ -298,6 +305,8 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
         activeTouchPointerId = MotionEvent.INVALID_POINTER_ID;
         lyGrab = false;
         lyMoved = false;
+        cmTracking = false;
+        cmVelY = 0f;
         if (resourcesReleased) return;
         compositor.lyricRenderer().scrollCancel();
         if (view == null) return;
@@ -331,6 +340,7 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
         rootIdentity = 0;
         if (controller != null) controller.clearRenderWake(renderWake);
         cleanup("QML scene", () -> {
+            commentsFlickable = null;
             if (view != null) {
                 view.dispose();
                 view = null;
@@ -497,6 +507,8 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
 
     private void dispatchTouchEvent(MotionEvent event, int pointerIndex, int action) {
         if (action == MotionEvent.ACTION_CANCEL) {
+            cmTracking = false;
+            cmVelY = 0f;
             if (lyGrab) {
                 lyGrab = false;
                 if (lyMoved) compositor.lyricRenderer().scrollCancel();
@@ -519,12 +531,21 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
                             gl.height() / uiScale, insetTop())) {
                 compositor.lyricRenderer().scrollCancel();
                 lyGrab = true;
+                cmTracking = false;
                 lyDownY = y;
                 lyDownTimeNanos = eventTimeNanos;
                 lyMoved = false;
                 return;
             }
             lyGrab = false;
+            if (controller != null && Boolean.TRUE.equals(controller.songCommentsPanelOpen.peek())) {
+                cmTracking = true;
+                cmLastY = y;
+                cmLastNs = eventTimeNanos;
+                cmVelY = 0f;
+            } else {
+                cmTracking = false;
+            }
             boolean hitTextEditable = view.pickTextEditable(x, y) != null;
             view.dispatchPointerDown(x, y, eventTimeNanos);
             if (hitTextEditable) showImeOnUiThread();
@@ -551,6 +572,26 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
                 }
             } else {
                 view.dispatchPointerUp(x, y, eventTimeNanos);
+                if (cmTracking) {
+                    cmTracking = false;
+                    if (commentsFlickable == null) {
+                        Item item = view.findByObjectName("songCommentsList");
+                        if (item instanceof Flickable) commentsFlickable = (Flickable) item;
+                    }
+                    if (commentsFlickable != null
+                            && Boolean.TRUE.equals(commentsFlickable.moving.peek())) {
+                        if ((eventTimeNanos - cmLastNs) > 80_000_000L) {
+                            commentsFlickable.stopFling();
+                        } else {
+                            float damped = Math.max(-2000f, Math.min(2000f, cmVelY * 0.42f));
+                            if (Math.abs(damped) < 90f) {
+                                commentsFlickable.stopFling();
+                            } else {
+                                commentsFlickable.startFling(0f, damped);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -567,6 +608,16 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
                 compositor.lyricRenderer().scrollMove(y, eventTimeNanos);
             }
         } else {
+            if (cmTracking) {
+                float dt = (eventTimeNanos - cmLastNs) / 1_000_000_000f;
+                if (dt > 0.0005f && dt < 0.15f) {
+                    cmVelY = cmVelY * 0.35f + (-(y - cmLastY) / dt) * 0.65f;
+                } else if (dt >= 0.15f) {
+                    cmVelY = 0f;
+                }
+                cmLastY = y;
+                cmLastNs = eventTimeNanos;
+            }
             view.dispatchPointerMove(x, y, eventTimeNanos);
         }
     }
