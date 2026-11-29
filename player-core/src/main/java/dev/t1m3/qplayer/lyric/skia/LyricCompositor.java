@@ -171,6 +171,9 @@ public final class LyricCompositor {
     private int cachedMiniColor;
     private Rect expandingRect;
     private float expandingRadius;
+    private Image transitionBackdropImage;
+    private int transitionBackdropW;
+    private int transitionBackdropH;
     private final Paint scrimPaint = new Paint();
     private Rect scrimRect;
     private float scrimRectW = -1f, scrimRectH = -1f;
@@ -650,24 +653,65 @@ public final class LyricCompositor {
         // progress alone would still call the page "covered" for that one frame,
         // so a fading/zooming page would reveal an undrawn black surface beneath it.
         boolean fullyCovered = slidePrev >= 0.999 && lyricPageStillOpen;
+        boolean transitioning = (lyricPageStillOpen && slidePrev < 0.999)
+                || (!lyricPageStillOpen && slidePrev > 0.001);
+        if (!transitioning || (transitionBackdropImage != null
+                && (transitionBackdropW != fbW || transitionBackdropH != fbH))) {
+            closeTransitionBackdrop();
+        }
         if (!fullyCovered) {
-            int sc = canvas.save();
-            canvas.scale(uiScale, uiScale);
-            boolean skipLayout = Property.changeVersion() == renderedVersion;
-            skippedLayout = skipLayout;
-            for (int i = 0; i < liquidGlass.length; i++) {
-                LiquidGlassNode node = liquidGlass[i];
-                Item boundary = liquidGlassBoundary[i];
-                if (node == null || !node.isActive() || boundary == null) continue;
-                // qml4j 0.2.33's hot-boundary path draws directly instead of recording
-                // snapshot-dependent nodes into PictureRecorder (which has no Surface).
-                // Other root boundaries retain their picture caches.
-                boundary.contentDirty = true;
-                boundary.dirtyStreak = 3;
+            if (transitioning && transitionBackdropImage != null) {
+                canvas.drawImage(transitionBackdropImage, 0f, 0f);
+                skippedLayout = true;
+            } else {
+                int sc = canvas.save();
+                canvas.scale(uiScale, uiScale);
+                boolean skipLayout = Property.changeVersion() == renderedVersion;
+                skippedLayout = skipLayout;
+                for (int i = 0; i < liquidGlass.length; i++) {
+                    LiquidGlassNode node = liquidGlass[i];
+                    Item boundary = liquidGlassBoundary[i];
+                    if (node == null || !node.isActive() || boundary == null) continue;
+                    // qml4j 0.2.33's hot-boundary path draws directly instead of recording
+                    // snapshot-dependent nodes into PictureRecorder (which has no Surface).
+                    // Other root boundaries retain their picture caches.
+                    boundary.contentDirty = true;
+                    boundary.dirtyStreak = 3;
+                }
+                Item chromeParent = slidePrev > 0.001 && lyricChrome != null
+                        ? lyricChrome.parent.peek() : null;
+                int chromeIndex = -1;
+                if (chromeParent != null) {
+                    chromeIndex = chromeParent.children.indexOf(lyricChrome);
+                    if (chromeIndex >= 0) {
+                        chromeParent.children.remove(chromeIndex);
+                    }
+                }
+                try {
+                    renderer.render(canvas, view.root(), skipLayout);
+                } finally {
+                    if (chromeParent != null && chromeIndex >= 0) {
+                        chromeParent.children.add(chromeIndex, lyricChrome);
+                    }
+                }
+                renderedVersion = Property.changeVersion();
+                canvas.restoreToCount(sc);
+                if (transitioning && ctx != null && fbW > 0 && fbH > 0) {
+                    try (Surface screen = canvas.getSurface()) {
+                        if (screen != null) {
+                            transitionBackdropImage = screen.makeImageSnapshot();
+                            if (transitionBackdropImage != null) {
+                                transitionBackdropW = fbW;
+                                transitionBackdropH = fbH;
+                            } else {
+                                closeTransitionBackdrop();
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                        closeTransitionBackdrop();
+                    }
+                }
             }
-            renderer.render(canvas, view.root(), skipLayout);
-            renderedVersion = Property.changeVersion();
-            canvas.restoreToCount(sc);
         } else if (Property.changeVersion() != renderedVersion) {
             // Lyric page fully covers the main scene: the fluid backdrop is opaque, so
             // DRAWING the scene is pure waste. The chrome subtree (renderSubtree doesn't
@@ -713,6 +757,11 @@ public final class LyricCompositor {
         drawLyricOverlay(canvas, controller, settings, ctx, uiScale, fbW, fbH);
         slideNow = controller != null ? controller.lyricSlide.peek() : 0.0;
         if (slideNow > 0.001 && lyricChrome != null) {
+            if (view.dirtyQueue() != null) view.dirtyQueue().flush();
+            if (Property.changeVersion() != renderedVersion) {
+                renderer.layoutOnly(lyricChrome);
+                renderedVersion = Property.changeVersion();
+            }
             int scC = canvas.save();
             canvas.scale(uiScale, uiScale);
             int clipChrome = -1;
@@ -1449,8 +1498,18 @@ public final class LyricCompositor {
      *  closed-and-settled branch of {@link #drawLyricOverlay}, i.e. at most once per
      *  close; the next drawn frame allocates them again lazily (column snapshot on the
      *  first edge-blur frame, glyph rasters on the first animated row). */
+    private void closeTransitionBackdrop() {
+        if (transitionBackdropImage != null) {
+            transitionBackdropImage.close();
+            transitionBackdropImage = null;
+        }
+        transitionBackdropW = 0;
+        transitionBackdropH = 0;
+    }
+
     private void releasePageCaches() {
         pageCachesReleased = true;
+        closeTransitionBackdrop();
         // Keep columnSurface and lyricRenderer glyph raster caches alive while the app is running
         // so reopening the page never hitches on re-allocating GPU surfaces or re-rasterizing text.
         // closeColumnSurface();
@@ -1556,6 +1615,7 @@ public final class LyricCompositor {
 
     /** Drop the cached chrome lookup so it re-resolves against a freshly loaded scene. */
     public void onSceneReloaded() {
+        closeTransitionBackdrop();
         temperaChrome = null;
         lyricChrome = null;
         miniPlayerItem = null;
@@ -1579,6 +1639,7 @@ public final class LyricCompositor {
 
     /** Release context-bound caches before the host destroys its GPU context. */
     public void invalidateGpuContext() {
+        closeTransitionBackdrop();
         closeColumnSurface();
         if (edgeBlurCompositeBuilder != null) {
             edgeBlurCompositeBuilder.close();
