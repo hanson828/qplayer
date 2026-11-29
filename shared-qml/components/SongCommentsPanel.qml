@@ -5,7 +5,7 @@ import "."
 
 // Local song-comments panel rendered inside LyricOverlay so the compositor's
 // lyricChrome subtree owns it cleanly while the lyric page covers the scene.
-// Portrait opens as a bottom sheet; landscape docks as a floating right sheet.
+// Portrait opens as a bottom sheet; landscape docks flush to the right edge.
 Item {
     id: panel
     objectName: "songCommentsPanel"
@@ -64,23 +64,23 @@ Item {
         ? Math.min(460, Math.max(320, panel.width * 0.44))
         : panel.width
     readonly property real sheetH: panel.landscape
-        ? Math.max(240, panel.height - panel.topPad - 24)
+        ? panel.height
         : Math.min(panel.height - panel.topPad - 24, Math.max(320, panel.height * 0.76))
-    readonly property real restX: panel.landscape ? (panel.width - sheetW - 12) : 0
-    readonly property real restY: panel.landscape
-        ? (panel.topPad + Math.max(0, (panel.height - panel.topPad - 12 - sheetH) / 2))
-        : (panel.height - sheetH)
+    readonly property real restX: panel.landscape ? (panel.width - sheetW) : 0
+    readonly property real restY: panel.landscape ? 0 : (panel.height - sheetH)
 
     Rectangle {
         id: card
         objectName: "songCommentsCard"
-        x: panel.landscape ? (panel.restX + (panel.width - panel.restX + 12) * (1 - panel.k)) : 0
-        y: panel.landscape ? panel.restY : (panel.height - height * panel.k)
+        x: panel.landscape ? (panel.width - panel.sheetW * panel.k) : 0
+        y: panel.landscape ? 0 : (panel.height - height * panel.k)
         width: panel.sheetW
         height: panel.sheetH
         radius: Ui.radiusXl
+        topLeftRadius: Ui.radiusXl
+        topRightRadius: panel.landscape ? 0 : Ui.radiusXl
         bottomLeftRadius: panel.landscape ? Ui.radiusXl : 0
-        bottomRightRadius: panel.landscape ? Ui.radiusXl : 0
+        bottomRightRadius: 0
         color: Ui.background
         clip: true
 
@@ -91,6 +91,7 @@ Item {
         Item {
             id: header
             anchors.top: parent.top
+            anchors.topMargin: panel.landscape ? panel.topPad : 0
             anchors.left: parent.left
             anchors.right: parent.right
             height: 64
