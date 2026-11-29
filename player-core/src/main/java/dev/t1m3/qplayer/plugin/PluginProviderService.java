@@ -192,6 +192,16 @@ public final class PluginProviderService {
                 .thenApply(raw -> parseArtist(id.provider(), map(raw, "artist")));
     }
 
+    public CompletableFuture<Page<Song>> artistSongs(MediaId artistId, String cursor, int limit) {
+        artistId.requireKind(MediaKind.ARTIST);
+        Map<String, Object> arguments = new LinkedHashMap<>();
+        arguments.put("id", artistId.nativeId());
+        arguments.put("cursor", cursor == null ? "" : cursor);
+        arguments.put("limit", Math.max(1, Math.min(200, limit)));
+        return manager.invoke(artistId.provider(), ProviderCapability.ARTIST_SONGS.wireName(), arguments)
+                .thenApply(raw -> parseSongPage(artistId.provider(), raw));
+    }
+
     public CompletableFuture<Album> album(MediaId id) {
         id.requireKind(MediaKind.ALBUM);
         return manager.invoke(id.provider(), ProviderCapability.ALBUM_DETAILS.wireName(),

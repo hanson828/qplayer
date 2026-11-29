@@ -6,7 +6,7 @@ public enum ProviderCapability {
     SEARCH_SONGS("searchSongs"), SEARCH_ALBUMS("searchAlbums"), SEARCH_ARTISTS("searchArtists"),
     SEARCH_PLAYLISTS("searchPlaylists"),
     SONG_DETAILS("songDetails"), PLAYLIST_DETAILS("playlistDetails"),
-    ARTIST_DETAILS("artistDetails"), ALBUM_DETAILS("albumDetails"),
+    ARTIST_DETAILS("artistDetails"), ARTIST_SONGS("artistSongs"), ALBUM_DETAILS("albumDetails"),
     HOME("home"), ACCOUNT("account"), USER_PLAYLISTS("userPlaylists"), RECENT("recent"),
     RESOLVE_STREAM("resolveStream"), LYRICS("lyrics"), SONG_COMMENTS("songComments"), SCROBBLE("scrobble"),
     LIKE("like"), PLAYLIST_MUTATION("playlistMutation"),

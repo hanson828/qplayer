@@ -40,8 +40,11 @@ Rectangle {
                                ? player.sourceArtistSongs : player.artistSongs
     property int albumCount: visibleAlbums ? visibleAlbums.length : 0
     property int songCount: visibleSongs ? visibleSongs.length : 0
-    readonly property string heroMeta: (page.albumCount > 0 || page.songCount > 0)
-                                       ? i18n.t("artist.counts", page.albumCount, page.songCount) : ""
+    property int totalSongCount: player.openSourceArtistId !== ""
+        ? Math.max(player.artistTotalSongCount, page.songCount)
+        : page.songCount
+    readonly property string heroMeta: (page.albumCount > 0 || page.totalSongCount > 0)
+                                       ? i18n.t("artist.counts", page.albumCount, page.totalSongCount) : ""
 
     // ---- Vertical rhythm (content coordinates) -----------------------------------
     // Two invisible probes (same width/font as the real bio Text) compare a
@@ -55,10 +58,11 @@ Rectangle {
         : (bioExpanded ? bioFullProbe.contentHeight : bioCappedProbe.contentHeight)
     property real bioBottom: hasBio ? bioTextY + bioH + 24 : hero.preferredHeight + 8
 
+    property real loadMoreBandH: (page.songsExpanded && (player.artistSongsHasMore || player.artistSongsLoadingMore)) ? 56 : 0
     property int shownSongs: songsExpanded ? songCount : Math.min(songCount, songPreview)
     property real songsHdrY: bioBottom
     property real songsTop: songsHdrY + (songCount > 0 ? sectionH : 0)
-    property real songsBottom: songsTop + shownSongs * rowH + (songCount > 0 ? 24 : 0)
+    property real songsBottom: songsTop + shownSongs * rowH + loadMoreBandH + (songCount > 0 ? 24 : 0)
 
     property real minAlbumTile: page.compact ? 132 : 160
     property int albumCols: Math.max(2, Math.floor((width - 2 * gutter + gap) / (minAlbumTile + gap)))
@@ -183,12 +187,18 @@ Rectangle {
                 x: page.gutter
                 y: page.songsHdrY
                 width: parent.width - 2 * page.gutter
-                title: i18n.t("artist.topSongs")
-                actionText: page.songCount > page.songPreview
+                title: page.songsExpanded ? i18n.t("artist.allSongs") : i18n.t("artist.topSongs")
+                actionText: (page.songCount > page.songPreview || player.artistSongsHasMore)
                             ? (page.songsExpanded ? i18n.t("common.collapse")
-                                                  : i18n.t("detail.showAllSongs", page.songCount))
+                                                  : i18n.t("detail.showAllSongs", page.totalSongCount))
                             : ""
-                onActionRequested: page.songsExpanded = !page.songsExpanded
+                onActionRequested: {
+                    page.songsExpanded = !page.songsExpanded
+                    if (page.songsExpanded && page.songCount <= page.songPreview
+                            && player.artistSongsHasMore && !player.artistSongsLoadingMore) {
+                        player.loadMoreArtistSongs()
+                    }
+                }
             }
             Repeater {
                 model: page.visible ? page.visibleSongs : null
@@ -214,6 +224,30 @@ Rectangle {
                     song: modelData
                     sharedMenu: artistSongMenu
                     onActivated: player.playArtistSong(index)
+                }
+            }
+            Item {
+                visible: Boolean(page.songsExpanded && (player.artistSongsHasMore || player.artistSongsLoadingMore))
+                x: page.gutter
+                y: page.songsTop + page.shownSongs * page.rowH + 8
+                width: parent.width - 2 * page.gutter
+                height: 44
+
+                Button {
+                    objectName: "artistLoadMoreSongsButton"
+                    anchors.centerIn: parent
+                    type: "filledTonal"
+                    icon: "expand_more"
+                    text: player.artistSongsLoadingMore
+                          ? i18n.t("artist.loadingMore")
+                          : (page.totalSongCount > page.songCount
+                             ? i18n.t("artist.loadMoreSongs", page.songCount, page.totalSongCount)
+                             : i18n.t("artist.loadMoreSongsSimple"))
+                    cornerRadius: Ui.radiusFull
+                    verticalPadding: 8
+                    horizontalPadding: 20
+                    enabled: !player.artistSongsLoadingMore
+                    onClicked: player.loadMoreArtistSongs()
                 }
             }
             SongContextMenu {

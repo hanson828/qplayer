@@ -753,6 +753,11 @@ public final class PlayerController {
     public final Property<List<NeteaseAlbum>> artistAlbums = new Property<>(Collections.<NeteaseAlbum>emptyList());
     public final Property<List<Song>> sourceArtistSongs =
             new Property<>(Collections.<Song>emptyList());
+    public final Property<Integer> artistTotalSongCount = new Property<>(0);
+    public final Property<Boolean> artistSongsHasMore = new Property<>(false);
+    public final Property<Boolean> artistSongsLoadingMore = new Property<>(false);
+    private String artistSongsNextCursor = "";
+    private long artistSongsGeneration = 0L;
     public final Property<List<Album>> sourceArtistAlbums =
             new Property<>(Collections.<Album>emptyList());
     /** Guards against a slower, superseded fetch overwriting a newer {@link #openArtist} call. */
@@ -8677,14 +8682,21 @@ public final class PlayerController {
             artistBriefDesc.set("");
             sourceArtistSongs.set(Collections.<Song>emptyList());
             sourceArtistAlbums.set(Collections.<Album>emptyList());
+            artistTotalSongCount.set(0);
+            artistSongsHasMore.set(false);
+            artistSongsLoadingMore.set(false);
+            artistSongsNextCursor = "";
+            final long generation = ++artistSongsGeneration;
             pluginProviders
                     .artist(id)
                     .whenComplete(
                             (artist, error) ->
                                     post(
                                             () -> {
-                                                if (!id.toString()
-                                                        .equals(openSourceArtistId.peek())) return;
+                                                if (generation != artistSongsGeneration
+                                                        || !id.toString()
+                                                                .equals(openSourceArtistId.peek()))
+                                                    return;
                                                 artistLoading.set(false);
                                                 if (error != null || artist == null) {
                                                     Logger.warn(
@@ -8699,12 +8711,22 @@ public final class PlayerController {
                                                 artistName.set(artist.name);
                                                 artistCoverPath.set(artist.artworkUrl);
                                                 artistBriefDesc.set(artist.description);
-                                                sourceArtistSongs.set(
-                                                        Collections.unmodifiableList(
-                                                                new ArrayList<>(artist.songs)));
+                                                List<Song> initialSongs = Collections.unmodifiableList(
+                                                        new ArrayList<>(artist.songs));
+                                                sourceArtistSongs.set(initialSongs);
                                                 sourceArtistAlbums.set(
                                                         Collections.unmodifiableList(
                                                                 new ArrayList<>(artist.albums)));
+                                                int loaded = initialSongs.size();
+                                                int total = Math.max(artist.songCount, loaded);
+                                                artistTotalSongCount.set(total);
+                                                boolean canLoadMore = pluginHasCapability(
+                                                        id.provider(),
+                                                        ProviderCapability.ARTIST_SONGS)
+                                                        && (total > loaded || loaded >= 50);
+                                                artistSongsNextCursor = canLoadMore
+                                                        ? String.valueOf(loaded) : "";
+                                                artistSongsHasMore.set(canLoadMore);
                                             }));
         }
     }
@@ -8721,6 +8743,85 @@ public final class PlayerController {
                 return;
             }
             playSongList(artistSongs.peek(), i);
+        }
+    }
+
+    /** Fetch the next page of songs for the currently open plugin artist. */
+    public void loadMoreArtistSongs() {
+        synchronized (QmlRuntimeLock.MONITOR) {
+            String artistIdStr = openSourceArtistId.peek();
+            if (artistIdStr == null || artistIdStr.isEmpty()
+                    || artistLoading.peek()
+                    || artistSongsLoadingMore.peek()
+                    || !artistSongsHasMore.peek()) {
+                return;
+            }
+            final MediaId id;
+            try {
+                id = MediaId.parse(artistIdStr).requireKind(dev.t1m3.qplayer.media.MediaKind.ARTIST);
+            } catch (IllegalArgumentException ignored) {
+                return;
+            }
+            if (!pluginHasCapability(id.provider(), ProviderCapability.ARTIST_SONGS)) {
+                artistSongsHasMore.set(false);
+                artistSongsNextCursor = "";
+                return;
+            }
+            final long generation = artistSongsGeneration;
+            final String cursor = artistSongsNextCursor != null ? artistSongsNextCursor : "";
+            artistSongsLoadingMore.set(true);
+            pluginProviders
+                    .artistSongs(id, cursor, 100)
+                    .whenComplete(
+                            (page, error) ->
+                                    post(
+                                            () -> {
+                                                if (generation != artistSongsGeneration
+                                                        || !artistIdStr.equals(
+                                                                openSourceArtistId.peek())) {
+                                                    return;
+                                                }
+                                                artistSongsLoadingMore.set(false);
+                                                if (error != null || page == null) {
+                                                    Logger.warn(
+                                                            "plugin artistSongs {} failed: {}",
+                                                            id,
+                                                            safeMessage(error));
+                                                    showToast(
+                                                            I18n.tr(
+                                                                    "toast.artist.loadFailedPlugin"));
+                                                    return;
+                                                }
+                                                List<Song> existing = sourceArtistSongs.peek();
+                                                List<Song> merged = new ArrayList<>(
+                                                        existing.size() + page.items.size());
+                                                Set<String> seen = new HashSet<>();
+                                                for (Song s : existing) {
+                                                    if (s != null && s.id != null
+                                                            && !s.id.isEmpty()) {
+                                                        seen.add(s.id);
+                                                    }
+                                                    merged.add(s);
+                                                }
+                                                for (Song s : page.items) {
+                                                    if (s == null) continue;
+                                                    if (s.id != null && !s.id.isEmpty()
+                                                            && !seen.add(s.id)) {
+                                                        continue;
+                                                    }
+                                                    merged.add(s);
+                                                }
+                                                sourceArtistSongs.set(
+                                                        Collections.unmodifiableList(merged));
+                                                String next = page.nextCursor != null
+                                                        ? page.nextCursor : "";
+                                                artistSongsNextCursor = next;
+                                                artistSongsHasMore.set(
+                                                        !next.isEmpty() && !page.items.isEmpty());
+                                                if (merged.size() > artistTotalSongCount.peek()) {
+                                                    artistTotalSongCount.set(merged.size());
+                                                }
+                                            }));
         }
     }
 
