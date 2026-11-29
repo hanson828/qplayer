@@ -77,10 +77,8 @@ Item {
         width: panel.sheetW
         height: panel.sheetH
         radius: Ui.radiusXl
-        topLeftRadius: Ui.radiusXl
-        topRightRadius: panel.landscape ? 0 : Ui.radiusXl
         bottomLeftRadius: panel.landscape ? Ui.radiusXl : 0
-        bottomRightRadius: 0
+        bottomRightRadius: panel.landscape ? Ui.radiusXl : 0
         color: Ui.background
         clip: true
 
