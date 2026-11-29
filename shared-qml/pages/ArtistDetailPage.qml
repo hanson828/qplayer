@@ -4,11 +4,9 @@ import design
 import "."
 import "../components"
 
-// Drill-in artist: round-avatar hero, then "About" (expandable bio), "Top songs"
-// (first ten, expandable) and the album grid — one Flickable with absolute
-// positioning, the same primitive HomePage uses to mix a grid with a song list.
-// Songs and albums are windowed against the scroll position. The RouteHeader
-// floats over the hero like on the other detail pages.
+// Drill-in artist: round-avatar hero, expandable "About" bio, and a 2-tab
+// switcher between "All songs" (windowed list with incremental pagination)
+// and "Albums" (windowed grid) inside one Flickable with RouteHeader overlay.
 Rectangle {
     id: page
     property real bottomContentInset: 0
@@ -19,7 +17,7 @@ Rectangle {
     onLoadingWatchChanged: if (player.artistLoading) {
         scroller.contentY = 0
         page.bioExpanded = false
-        page.songsExpanded = false
+        page.activeTab = 0
     }
 
     // Swallow taps on empty areas so they don't reach the page beneath.
@@ -31,8 +29,7 @@ Rectangle {
     property real rowH: Ui.rowHeight
     property real sectionH: 44
     property bool bioExpanded: false
-    property bool songsExpanded: false
-    readonly property int songPreview: 10
+    property int activeTab: 0
 
     property var visibleAlbums: player.openSourceArtistId !== ""
                                 ? player.sourceArtistAlbums : player.artistAlbums
@@ -58,11 +55,9 @@ Rectangle {
         : (bioExpanded ? bioFullProbe.contentHeight : bioCappedProbe.contentHeight)
     property real bioBottom: hasBio ? bioTextY + bioH + 24 : hero.preferredHeight + 8
 
-    property real loadMoreBandH: (page.songsExpanded && (player.artistSongsHasMore || player.artistSongsLoadingMore)) ? 56 : 0
-    property int shownSongs: songsExpanded ? songCount : Math.min(songCount, songPreview)
-    property real songsHdrY: bioBottom
-    property real songsTop: songsHdrY + (songCount > 0 ? sectionH : 0)
-    property real songsBottom: songsTop + shownSongs * rowH + loadMoreBandH + (songCount > 0 ? 24 : 0)
+    property real tabBarY: bioBottom
+    property real contentTop: (songCount > 0 || albumCount > 0) ? (tabBarY + 52) : tabBarY
+    property real loadMoreBandH: (page.activeTab === 0 && (player.artistSongsHasMore || player.artistSongsLoadingMore)) ? 56 : 0
 
     property real minAlbumTile: page.compact ? 132 : 160
     property int albumCols: Math.max(2, Math.floor((width - 2 * gutter + gap) / (minAlbumTile + gap)))
@@ -70,10 +65,10 @@ Rectangle {
     // The card owns its caption height; read it from an unpainted probe.
     property real albumCardH: albumProbe.height
     property real albumStep: albumCardH + gap
-    property real albumsHdrY: songsBottom
-    property real albumsTop: albumsHdrY + (albumCount > 0 ? sectionH : 0)
     property real albumsGridH: albumCount > 0 ? Math.ceil(albumCount / albumCols) * albumStep : 0
-    property real contentBottom: albumsTop + albumsGridH + 16
+    property real contentBottom: page.activeTab === 0
+        ? (contentTop + songCount * rowH + loadMoreBandH + 24)
+        : (contentTop + albumsGridH + 24)
 
     AlbumCard {
         id: albumProbe
@@ -98,6 +93,16 @@ Rectangle {
         clip: true
         contentWidth: width
         contentHeight: page.contentBottom + page.bottomContentInset
+        onContentYChanged: {
+            if (page.activeTab === 0
+                    && !player.artistLoading
+                    && player.artistSongsHasMore
+                    && !player.artistSongsLoadingMore
+                    && scroller.contentHeight > scroller.height
+                    && scroller.contentY + scroller.height >= scroller.contentHeight - page.rowH * 5) {
+                player.loadMoreArtistSongs()
+            }
+        }
 
         Item {
             width: scroller.width
@@ -118,7 +123,7 @@ Rectangle {
                     objectName: "artistPlayTopButton"
                     type: "filled"
                     icon: "play_arrow"
-                    text: i18n.t("detail.playTop")
+                    text: i18n.t("list.playAll")
                     cornerRadius: Ui.radiusFull
                     verticalPadding: 8
                     horizontalPadding: 20
@@ -181,36 +186,56 @@ Rectangle {
                 onClicked: page.bioExpanded = !page.bioExpanded
             }
 
-            // ---- Top songs --------------------------------------------------------
-            SectionHeader {
-                visible: page.songCount > 0
+            // ---- Tab bar (All songs | Albums) ------------------------------------
+            Row {
+                visible: Boolean(page.songCount > 0 || page.albumCount > 0)
                 x: page.gutter
-                y: page.songsHdrY
-                width: parent.width - 2 * page.gutter
-                title: page.songsExpanded ? i18n.t("artist.allSongs") : i18n.t("artist.topSongs")
-                actionText: (page.songCount > page.songPreview || player.artistSongsHasMore)
-                            ? (page.songsExpanded ? i18n.t("common.collapse")
-                                                  : i18n.t("detail.showAllSongs", page.totalSongCount))
-                            : ""
-                onActionRequested: {
-                    page.songsExpanded = !page.songsExpanded
-                    if (page.songsExpanded && page.songCount <= page.songPreview
-                            && player.artistSongsHasMore && !player.artistSongsLoadingMore) {
-                        player.loadMoreArtistSongs()
+                y: page.tabBarY
+                height: 44
+                spacing: 8
+
+                Button {
+                    objectName: "artistSongsTabButton"
+                    type: page.activeTab === 0 ? "filledTonal" : "text"
+                    text: page.totalSongCount > 0
+                          ? i18n.t("artist.allSongsTab", page.totalSongCount)
+                          : i18n.t("artist.allSongs")
+                    cornerRadius: Ui.radiusFull
+                    verticalPadding: 8
+                    horizontalPadding: 18
+                    onClicked: {
+                        page.activeTab = 0
+                        if (scroller.contentY > page.tabBarY) scroller.contentY = page.tabBarY
+                    }
+                }
+
+                Button {
+                    objectName: "artistAlbumsTabButton"
+                    type: page.activeTab === 1 ? "filledTonal" : "text"
+                    text: page.albumCount > 0
+                          ? i18n.t("artist.albumsTab", page.albumCount)
+                          : i18n.t("artist.albums")
+                    cornerRadius: Ui.radiusFull
+                    verticalPadding: 8
+                    horizontalPadding: 18
+                    onClicked: {
+                        page.activeTab = 1
+                        if (scroller.contentY > page.tabBarY) scroller.contentY = page.tabBarY
                     }
                 }
             }
+
+            // ---- All songs (Tab 0) -----------------------------------------------
             Repeater {
-                model: page.visible ? page.visibleSongs : null
-                windowStart: page.songsExpanded
-                    ? Math.max(0, Math.min(page.songCount - Math.ceil(scroller.height / page.rowH) - 7,
-                        Math.floor((scroller.contentY - page.songsTop) / page.rowH) - 3))
-                    : 0
-                windowCount: Math.min(page.shownSongs, Math.ceil(scroller.height / page.rowH) + 7)
+                model: (page.visible && page.activeTab === 0) ? page.visibleSongs : null
+                windowStart: Math.max(0, Math.min(
+                    Math.max(0, page.songCount - Math.ceil(scroller.height / page.rowH) - 7),
+                    Math.floor((scroller.contentY - page.contentTop) / page.rowH) - 3))
+                windowCount: Math.min(page.songCount, Math.ceil(scroller.height / page.rowH) + 7)
                 SongRow {
                     width: scroller.width
                     height: page.rowH
-                    y: page.songsTop + index * page.rowH
+                    y: page.contentTop + index * page.rowH
                     contentInset: page.gutter
                     rowTitle: modelData.name
                     rowArtist: modelData.artist
@@ -227,9 +252,9 @@ Rectangle {
                 }
             }
             Item {
-                visible: Boolean(page.songsExpanded && (player.artistSongsHasMore || player.artistSongsLoadingMore))
+                visible: Boolean(page.activeTab === 0 && (player.artistSongsHasMore || player.artistSongsLoadingMore))
                 x: page.gutter
-                y: page.songsTop + page.shownSongs * page.rowH + 8
+                y: page.contentTop + page.songCount * page.rowH + 10
                 width: parent.width - 2 * page.gutter
                 height: 44
 
@@ -255,25 +280,18 @@ Rectangle {
                 onClosed: if (menuRow) menuRow._menuArmed = false
             }
 
-            // ---- Albums -----------------------------------------------------------
-            SectionHeader {
-                visible: page.albumCount > 0
-                x: page.gutter
-                y: page.albumsHdrY
-                width: parent.width - 2 * page.gutter
-                title: i18n.t("artist.albums")
-            }
+            // ---- Albums (Tab 1) --------------------------------------------------
             Repeater {
-                model: page.visible ? page.visibleAlbums : null
+                model: (page.visible && page.activeTab === 1) ? page.visibleAlbums : null
                 windowStart: Math.max(0, Math.min(
-                    Math.ceil(page.albumCount / page.albumCols) - Math.ceil(scroller.height / page.albumStep) - 3,
-                    Math.floor((scroller.contentY - page.albumsTop) / page.albumStep) - 1)) * page.albumCols
+                    Math.max(0, Math.ceil(page.albumCount / page.albumCols) - Math.ceil(scroller.height / page.albumStep) - 3),
+                    Math.floor((scroller.contentY - page.contentTop) / page.albumStep) - 1)) * page.albumCols
                 windowCount: (Math.ceil(scroller.height / page.albumStep) + 3) * page.albumCols
                 AlbumCard {
                     albumId: modelData.id
                     tile: page.albumTile
                     x: page.gutter + (index % page.albumCols) * (page.albumTile + page.gap)
-                    y: page.albumsTop + Math.floor(index / page.albumCols) * page.albumStep
+                    y: page.contentTop + Math.floor(index / page.albumCols) * page.albumStep
                     name: modelData.name
                     count: modelData.trackCount
                     coverUrl: modelData.coverUrl

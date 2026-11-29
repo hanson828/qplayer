@@ -8727,6 +8727,13 @@ public final class PlayerController {
                                                 artistSongsNextCursor = canLoadMore
                                                         ? String.valueOf(loaded) : "";
                                                 artistSongsHasMore.set(canLoadMore);
+                                                Logger.info(
+                                                        "plugin artist {}: {} songs (total {}), {} albums, hasMore={}",
+                                                        id,
+                                                        loaded,
+                                                        total,
+                                                        artist.albums.size(),
+                                                        canLoadMore);
                                             }));
         }
     }
@@ -8821,6 +8828,12 @@ public final class PlayerController {
                                                 if (merged.size() > artistTotalSongCount.peek()) {
                                                     artistTotalSongCount.set(merged.size());
                                                 }
+                                                Logger.info(
+                                                        "plugin artistSongs {}: +{} -> {} total, hasMore={}",
+                                                        id,
+                                                        page.items.size(),
+                                                        merged.size(),
+                                                        !next.isEmpty() && !page.items.isEmpty());
                                             }));
         }
     }
