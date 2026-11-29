@@ -3228,6 +3228,7 @@ public final class PlayerController {
             historyRecordedForSelection = true;
             playbackHistoryStore.record(started);
             publishPlaybackHistory();
+            scrobbleStartedTrack(started);
         }
         errorRetryMediaId = "";
         consecutivePlaybackFailures = 0;
@@ -6087,6 +6088,21 @@ public final class PlayerController {
             queueTracks.set(new ArrayList<>(playbackSession.queue));
             playAt(start);
         }
+    }
+
+    /** Report playback start immediately so provider cloud history updates without waiting for switch/end. */
+    private void scrobbleStartedTrack(Track track) {
+        if (track == null || track.source != Track.Source.PLUGIN) return;
+        MediaId id = MediaId.parse(track.canonicalId());
+        if (!pluginHasCapability(id.provider(), ProviderCapability.SCROBBLE)) return;
+        Logger.info("plugin scrobble-start {}: dur={}ms", id, track.durationMs);
+        pluginProviders
+                .scrobble(id, 0L, track.durationMs, false)
+                .exceptionally(
+                        error -> {
+                            Logger.warn("plugin scrobble-start failed: {}", safeMessage(error));
+                            return null;
+                        });
     }
 
     /** Report the outgoing source's live played duration through its plugin capability. */
