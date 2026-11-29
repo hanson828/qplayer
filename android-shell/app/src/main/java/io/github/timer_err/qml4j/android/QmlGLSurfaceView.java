@@ -118,11 +118,18 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
     private float lyDownY;
     private long lyDownTimeNanos;
     // Comments panel Flickable inertia damping (GL-thread only).
+    private static final double CM_FLING_FRICTION = 9.5d;
+    private static final float CM_FLING_MAX_V = 3800f;
+    private static final float CM_FLING_START_MIN = 80f;
+    private static final float CM_FLING_STOP_V = 45f;
     private Flickable commentsFlickable;
     private boolean cmTracking;
     private float cmLastY;
     private long cmLastNs;
     private float cmVelY;
+    private boolean cmFlingActive;
+    private float cmFlingVy;
+    private long cmFlingLastNs;
     // Movement (logical px) past which a lyric-body touch is a scroll rather than a tap.
     private static final float LYRIC_TAP_SLOP = 12f;
     // True while the current touch stream started inside the bottom system-gesture
@@ -307,6 +314,8 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
         lyMoved = false;
         cmTracking = false;
         cmVelY = 0f;
+        cmFlingActive = false;
+        cmFlingVy = 0f;
         if (resourcesReleased) return;
         compositor.lyricRenderer().scrollCancel();
         if (view == null) return;
@@ -341,6 +350,8 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
         if (controller != null) controller.clearRenderWake(renderWake);
         cleanup("QML scene", () -> {
             commentsFlickable = null;
+            cmFlingActive = false;
+            cmFlingVy = 0f;
             if (view != null) {
                 view.dispose();
                 view = null;
@@ -509,6 +520,8 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
         if (action == MotionEvent.ACTION_CANCEL) {
             cmTracking = false;
             cmVelY = 0f;
+            cmFlingActive = false;
+            cmFlingVy = 0f;
             if (lyGrab) {
                 lyGrab = false;
                 if (lyMoved) compositor.lyricRenderer().scrollCancel();
@@ -532,12 +545,16 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
                 compositor.lyricRenderer().scrollCancel();
                 lyGrab = true;
                 cmTracking = false;
+                cmFlingActive = false;
+                cmFlingVy = 0f;
                 lyDownY = y;
                 lyDownTimeNanos = eventTimeNanos;
                 lyMoved = false;
                 return;
             }
             lyGrab = false;
+            cmFlingActive = false;
+            cmFlingVy = 0f;
             if (controller != null && Boolean.TRUE.equals(controller.songCommentsPanelOpen.peek())) {
                 cmTracking = true;
                 cmLastY = y;
@@ -580,14 +597,14 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
                     }
                     if (commentsFlickable != null
                             && Boolean.TRUE.equals(commentsFlickable.moving.peek())) {
-                        if ((eventTimeNanos - cmLastNs) > 80_000_000L) {
-                            commentsFlickable.stopFling();
-                        } else {
-                            float damped = Math.max(-2000f, Math.min(2000f, cmVelY * 0.42f));
-                            if (Math.abs(damped) < 90f) {
-                                commentsFlickable.stopFling();
-                            } else {
-                                commentsFlickable.startFling(0f, damped);
+                        commentsFlickable.stopFling();
+                        if ((eventTimeNanos - cmLastNs) <= 60_000_000L) {
+                            float v0 = Math.max(-CM_FLING_MAX_V,
+                                    Math.min(CM_FLING_MAX_V, cmVelY * 0.90f));
+                            if (Math.abs(v0) >= CM_FLING_START_MIN) {
+                                cmFlingVy = v0;
+                                cmFlingActive = true;
+                                cmFlingLastNs = System.nanoTime();
                             }
                         }
                     }
@@ -611,7 +628,7 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
             if (cmTracking) {
                 float dt = (eventTimeNanos - cmLastNs) / 1_000_000_000f;
                 if (dt > 0.0005f && dt < 0.15f) {
-                    cmVelY = cmVelY * 0.35f + (-(y - cmLastY) / dt) * 0.65f;
+                    cmVelY = cmVelY * 0.25f + (-(y - cmLastY) / dt) * 0.75f;
                 } else if (dt >= 0.15f) {
                     cmVelY = 0f;
                 }
@@ -619,6 +636,35 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
                 cmLastNs = eventTimeNanos;
             }
             view.dispatchPointerMove(x, y, eventTimeNanos);
+        }
+    }
+
+    private void tickCommentsFling(long nowNanos) {
+        if (!cmFlingActive) return;
+        if (commentsFlickable == null || controller == null
+                || !Boolean.TRUE.equals(controller.songCommentsPanelOpen.peek())) {
+            cmFlingActive = false;
+            cmFlingVy = 0f;
+            return;
+        }
+        float dt = (nowNanos - cmFlingLastNs) / 1_000_000_000f;
+        cmFlingLastNs = nowNanos;
+        if (dt <= 0f) return;
+        if (dt > 0.05f) dt = 0.05f;
+        double decay = Math.exp(-CM_FLING_FRICTION * dt);
+        float nextV = (float) (cmFlingVy * decay);
+        float dy = (float) ((cmFlingVy - nextV) / CM_FLING_FRICTION);
+        float curY = commentsFlickable.contentY.peekFloat();
+        float maxY = Math.max(0f,
+                commentsFlickable.contentHeight.peekFloat() - commentsFlickable.height.peekFloat());
+        float nextY = Math.max(0f, Math.min(maxY, curY + dy));
+        commentsFlickable.contentY.set(nextY);
+        commentsFlickable.syncTarget();
+        if (Math.abs(nextY - curY) < 0.01f || Math.abs(nextV) < CM_FLING_STOP_V) {
+            cmFlingActive = false;
+            cmFlingVy = 0f;
+        } else {
+            cmFlingVy = nextV;
         }
     }
 
@@ -956,6 +1002,7 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
                 }
                 if (controller != null) controller.pump();
                 view.tickAnimations(System.nanoTime());
+                tickCommentsFling(System.nanoTime());
                 dq.flush();
                 long frameChanges = Property.changeVersion() - v0;
                 profBumpTick += frameChanges;
@@ -982,7 +1029,8 @@ public final class QmlGLSurfaceView extends GLSurfaceView {
                 boolean playbackFadeActive = controller != null && controller.isFadeActive();
                 boolean hostAnimation = compositor.liquidGlassAnimating()
                         || lyricOrTemperaActive
-                        || playbackFadeActive;
+                        || playbackFadeActive
+                        || cmFlingActive;
                 // Don't force-cap frame rate to 60Hz on high-refresh panels (e.g. 120Hz).
                 // Mode switching causes display stutter (50-60ms SurfaceFlinger hitch)
                 // during the lyric page slide transition.
