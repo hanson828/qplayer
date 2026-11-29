@@ -133,6 +133,10 @@ public final class QPlayerActivity extends Activity {
     private void startEngine() {
         if (destroyed || isFinishing() || isDestroyed() || glView != null) return;
         Context app = getApplicationContext();
+        String configuredFont = new PrefsSettingsStore(app).getString(SettingsCore.FONT_KEY, "");
+        if (configuredFont != null && !configuredFont.isEmpty()) {
+            AndroidFontIndex.instance().scanAsync(null);
+        }
         java.lang.ref.WeakReference<QPlayerActivity> owner = new java.lang.ref.WeakReference<>(this);
         android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
         java.util.concurrent.CompletableFuture<PlayerController> initialization =

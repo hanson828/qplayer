@@ -88,6 +88,7 @@ public final class AndroidFontIndex implements Fonts.FileIndex {
     // family (lower-cased) -> faces, and the display name to show for it.
     private final Map<String, List<Face>> faces = new LinkedHashMap<>();
     private final Map<String, String> displayNames = new LinkedHashMap<>();
+    private final List<Runnable> readyCallbacks = new ArrayList<>();
     private volatile String[] families = new String[0];
     private volatile boolean scanned;
     private boolean scanning;
@@ -107,6 +108,7 @@ public final class AndroidFontIndex implements Fonts.FileIndex {
                 if (onReady != null) onReady.run();
                 return;
             }
+            if (onReady != null) readyCallbacks.add(onReady);
             if (scanning) return;
             scanning = true;
         }
@@ -115,23 +117,24 @@ public final class AndroidFontIndex implements Fonts.FileIndex {
                 scan();
             } catch (Throwable t) {
                 Logger.warn("font index scan failed: {}", t);
-            } finally {
-                synchronized (AndroidFontIndex.this) {
-                    scanned = true;
-                    scanning = false;
-                    AndroidFontIndex.this.notifyAll();
-                }
             }
-            if (onReady != null) {
+            List<Runnable> pending;
+            synchronized (AndroidFontIndex.this) {
+                scanned = true;
+                scanning = false;
+                pending = new ArrayList<>(readyCallbacks);
+                readyCallbacks.clear();
+                AndroidFontIndex.this.notifyAll();
+            }
+            for (Runnable cb : pending) {
                 try {
-                    onReady.run();
+                    cb.run();
                 } catch (Throwable ignored) {
-                    // The caller's republish failing must not kill this thread.
+                    // A caller's republish failing must not block remaining listeners.
                 }
             }
         }, "qplayer-font-index");
         worker.setDaemon(true);
-        worker.setPriority(Thread.MIN_PRIORITY);
         worker.start();
     }
 

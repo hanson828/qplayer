@@ -173,14 +173,25 @@ Item {
         if (f < 0) f = 0
         return f
     }
+    property bool startupWindowExpanded: false
+    Timer {
+        interval: 120
+        running: page.hasContent && !page.startupWindowExpanded
+        onTriggered: page.startupWindowExpanded = true
+    }
     property int firstCard: firstGridRow * cols
     // Window sizes never depend on the scroll position: a window that grows from
     // 0 when its section scrolls into view builds every delegate (rows plus their
     // covers) in one frame, which stalled the animated scroll to the daily list.
     // A fixed count builds them once when the data lands; scrolling only rebinds
-    // the recycled delegates.
-    property int cardWindow: gridWindowRows * cols
-    property int songWindow: Math.min(dailyCount, Math.ceil(homeFlick.height / rowH) + 10)
+    // the recycled delegates. On initial cold-start publish, cap offscreen rows
+    // until after the first painted frame so frame 1 does not construct 20+ idle
+    // SongRow/PlaylistCard delegates before hiding the splash.
+    property int cardWindow: (page.dailyFirst && !page.startupWindowExpanded && page.dailyCount > 0)
+                             ? 0 : gridWindowRows * cols
+    property int visibleSongRows: Math.max(6, Math.ceil(Math.max(0, homeFlick.height - heroBlockH - greetH) / rowH) + 2)
+    property int songWindow: Math.min(dailyCount,
+            page.startupWindowExpanded ? (Math.ceil(homeFlick.height / rowH) + 10) : page.visibleSongRows)
     property int firstSong: {
         var f = Math.floor((homeFlick.scrollOffset - dailyTop) / rowH) - 4
         var maxF = dailyCount - songWindow
