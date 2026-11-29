@@ -232,6 +232,10 @@ public final class QPlayerActivity extends Activity {
                     getPackageManager().getPackageInfo(getPackageName(), 0).versionName);
         } catch (PackageManager.NameNotFoundException ignored) {
         }
+        if (getPackageName().endsWith(".perf")) {
+            controller.setUpdateReleaseApiUrl(
+                    "https://api.github.com/repos/hanson828/qplayer/releases?per_page=10");
+        }
         controller.setHostPlatform("android");
         controller.setUrlOpener(url -> runOnUiThread(() -> {
             try {

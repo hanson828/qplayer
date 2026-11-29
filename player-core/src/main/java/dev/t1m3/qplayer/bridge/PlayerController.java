@@ -3901,6 +3901,11 @@ public final class PlayerController {
         }
     }
 
+    /** Override the GitHub releases API endpoint used for update checks. */
+    public void setUpdateReleaseApiUrl(String url) {
+        releaseUpdateChecker.setReleaseApiUrl(url);
+    }
+
     /**
      * Silent (startup) check — no feedback when already up to date or on failure, only the update
      * dialog when a newer release is actually found.
