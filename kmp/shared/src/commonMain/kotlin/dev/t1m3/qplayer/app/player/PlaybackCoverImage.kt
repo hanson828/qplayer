@@ -56,6 +56,7 @@ private val CoverShadow = Shadow(
  * @param baseScale extra scale from the caller (the lyric page's zoom on the lyrics↔cover switch)
  * @param shadowAlpha continuous draw-phase opacity for the soft drop shadow; vinyl ignores this
  * @param transitionFraction lyric expand progress in [0, 1]; interpolates paused scale from 1 to 0.75
+ * @param startCircle morph corner radius from circle (MiniPlayer liquid glass) to rounded square
  */
 @Composable
 fun PlaybackCoverImage(
@@ -71,6 +72,7 @@ fun PlaybackCoverImage(
     baseScale: Float = 1f,
     shadowAlpha: () -> Float = { 0f },
     transitionFraction: () -> Float = { 1f },
+    startCircle: Boolean = false,
 ) {
     val playbackScale = remember { Animatable(if (vinyl || playing) 1f else 0.75f) }
     LaunchedEffect(playing, vinyl) {
@@ -108,6 +110,15 @@ fun PlaybackCoverImage(
         val w = maxWidth
         if (!vinyl) {
             val shape = RoundedCornerShape(radius)
+            val coverClip = if (!startCircle) Modifier else Modifier.graphicsLayer {
+                val p = transitionFraction().coerceIn(0f, 1f)
+                if (p < 0.999f) {
+                    val endR = radius.toPx()
+                    val startR = size.minDimension * 0.5f
+                    clip = true
+                    this.shape = RoundedCornerShape(startR + (endR - startR) * p)
+                }
+            }
             Box(
                 Modifier
                     .fillMaxSize()
@@ -116,7 +127,7 @@ fun PlaybackCoverImage(
             )
             CoverImage(
                 source = source,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().then(coverClip),
                 radius = radius,
                 icon = icon,
                 iconSize = iconSize,

@@ -99,6 +99,7 @@ fun LyricOverlay(
     val bottomInset = system.insets.bottom.dp
     val interactive = LocalLyricInteractive.current
     val shown by remember(motion) { derivedStateOf { motion.slide > 0.001f } }
+    val startCircle = LocalLyricTransition.current?.coverCircle == true
 
     var offsetPanelOpen by remember { mutableStateOf(false) }
     var panelSynced by remember { mutableStateOf(false) }
@@ -158,6 +159,7 @@ fun LyricOverlay(
                 baseScale = pCoverScale.value,
                 shadowAlpha = { ((lyricEase(motion.slide) - 0.55f) / 0.45f).coerceIn(0f, 1f) * pCoverAlpha.value },
                 transitionFraction = { lyricEase(motion.slide) },
+                startCircle = startCircle,
             )
         }
 
@@ -398,6 +400,7 @@ private fun LandscapeChrome(
     val colW = maxOf(cover, minOf(width - 48.dp, 280.dp))
     val colH = cover + 196.dp
     val interactive = LocalLyricInteractive.current
+    val startCircle = LocalLyricTransition.current?.coverCircle == true
     val coverTap = if (interactive) Modifier.clickable(interactionSource = null, indication = null) {
         bridge.lyrics.setCoverMode(false)
     } else Modifier
@@ -423,6 +426,7 @@ private fun LandscapeChrome(
                     animationActive = shown,
                     shadowAlpha = { ((lyricEase(motion.slide) - 0.55f) / 0.45f).coerceIn(0f, 1f) },
                     transitionFraction = { lyricEase(motion.slide) },
+                    startCircle = startCircle,
                 )
                 Spacer(Modifier.height(20.dp))
                 MarqueeText(

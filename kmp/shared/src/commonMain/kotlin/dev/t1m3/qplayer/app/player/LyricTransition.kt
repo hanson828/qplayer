@@ -50,6 +50,7 @@ internal class LyricTransition(val motion: LyricMotion, val coverLayer: Graphics
     val coverTarget = LyricAnchor()
     var barRadius by mutableStateOf(0.dp)
     var barUsesGlass by mutableStateOf(false)
+    var coverCircle by mutableStateOf(false)
     private val sources = LyricPart.entries.map { LyricAnchor() }
     fun source(part: LyricPart): LyricAnchor = sources[part.ordinal]
     val fraction: Float get() = lyricEase(motion.slide)
