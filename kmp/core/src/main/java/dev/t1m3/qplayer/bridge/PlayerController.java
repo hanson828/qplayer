@@ -4004,6 +4004,11 @@ public final class PlayerController {
         }
     }
 
+    /** Override the GitHub releases API endpoint used for update checks. */
+    public void setUpdateReleaseApiUrl(String url) {
+        releaseUpdateChecker.setReleaseApiUrl(url);
+    }
+
     /** True once a newer release than the running version is found; QML watches it
      *  to pop the update dialog. */
     public final Property<Boolean> updateAvailable = new Property<>(false);

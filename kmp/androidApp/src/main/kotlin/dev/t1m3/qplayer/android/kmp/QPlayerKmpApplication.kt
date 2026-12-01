@@ -72,6 +72,9 @@ class QPlayerKmpApplication : Application() {
         controller.setHostPlatform("android")
         controller.setCurrentVersion(BuildConfig.VERSION_NAME)
         controller.setUpdateTarget(UpdateTarget.android(Build.SUPPORTED_ABIS))
+        controller.setUpdateReleaseApiUrl(
+            "https://api.github.com/repos/hanson828/qplayer/releases?per_page=10"
+        )
         // Cover seed for the Monet theme.
         controller.setColorExtractor(AndroidColorExtractor())
         hostServices.installControllerHooks(controller, UpdateInstaller(this, controller))

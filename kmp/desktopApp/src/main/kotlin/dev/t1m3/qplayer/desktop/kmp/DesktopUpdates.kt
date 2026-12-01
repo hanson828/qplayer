@@ -39,6 +39,9 @@ object DesktopUpdates {
     fun install(controller: PlayerController, requestQuit: () -> Unit) {
         val arch = System.getProperty("os.arch", "").lowercase(Locale.ROOT)
         controller.setUpdateTarget(UpdateTarget.desktop(os, arch, ExecutableRuntime.isAppImage()))
+        controller.setUpdateReleaseApiUrl(
+            "https://api.github.com/repos/hanson828/qplayer/releases?per_page=10"
+        )
         controller.setInstaller { urls -> downloadAndInstall(controller, urls, requestQuit) }
         WindowsSilentUpdate.installedExecutable(packaged && ExecutableRuntime.isGraalVmNativeImage, os, arch)?.let { app ->
             controller.setWindowsSilentInstaller { asset, urls ->
