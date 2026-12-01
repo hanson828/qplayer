@@ -126,7 +126,7 @@ internal fun Modifier.lyricTarget(part: LyricPart, motion: LyricMotion): Modifie
                 scaleY = 1f + (from.height / to.height - 1f) * (1f - p)
                 translationX = (from.center.x - to.center.x) * (1f - p)
                 translationY = (from.center.y - to.center.y) * (1f - p)
-                alpha = if (part == LyricPart.Cover) p.reveal(0.04f, 0.24f) else p.reveal(0.03f, 0.24f)
+                alpha = if (part == LyricPart.Cover) 1f else p.reveal(0.03f, 0.24f)
             } else {
                 scaleX = 1f
                 scaleY = 1f
@@ -195,8 +195,8 @@ internal fun LyricCoverFlight(viewport: LyricAnchor, modifier: Modifier = Modifi
     val layer = transition.coverLayer
     Box(modifier.graphicsLayer {
         val p = transition.fraction
-        alpha = if (p > 0f && p < 1f) {
-            1f - if (transition.coverTarget.bounds == null) p.reveal(0.35f, 0.78f) else p.reveal(0.04f, 0.24f)
+        alpha = if (p > 0f && p < 1f && transition.coverTarget.bounds == null) {
+            1f - p.reveal(0.35f, 0.78f)
         } else 0f
         compositingStrategy = CompositingStrategy.ModulateAlpha
     }.drawWithCache {

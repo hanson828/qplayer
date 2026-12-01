@@ -54,7 +54,8 @@ private val CoverShadow = Shadow(
  * spins 0.6° per 32 ms while [playing] and [animationActive]; no scale change.
  *
  * @param baseScale extra scale from the caller (the lyric page's zoom on the lyrics↔cover switch)
- * @param shadow draw the page's soft drop shadow; vinyl draws its own and ignores this
+ * @param shadowAlpha continuous draw-phase opacity for the soft drop shadow; vinyl ignores this
+ * @param transitionFraction lyric expand progress in [0, 1]; interpolates paused scale from 1 to 0.75
  */
 @Composable
 fun PlaybackCoverImage(
@@ -68,7 +69,8 @@ fun PlaybackCoverImage(
     fadeIn: Boolean = false,
     animationActive: Boolean = true,
     baseScale: Float = 1f,
-    shadow: Boolean = false,
+    shadowAlpha: () -> Float = { 0f },
+    transitionFraction: () -> Float = { 1f },
 ) {
     val playbackScale = remember { Animatable(if (vinyl || playing) 1f else 0.75f) }
     LaunchedEffect(playing, vinyl) {
@@ -95,7 +97,9 @@ fun PlaybackCoverImage(
 
     BoxWithConstraints(
         modifier.graphicsLayer {
-            val s = baseScale * playbackScale.value
+            val p = transitionFraction().coerceIn(0f, 1f)
+            val effPlaybackScale = 1f + (playbackScale.value - 1f) * p
+            val s = baseScale * effPlaybackScale
             scaleX = s
             scaleY = s
         },
@@ -104,11 +108,15 @@ fun PlaybackCoverImage(
         val w = maxWidth
         if (!vinyl) {
             val shape = RoundedCornerShape(radius)
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = shadowAlpha().coerceIn(0f, 1f) }
+                    .dropShadow(shape, CoverShadow),
+            )
             CoverImage(
                 source = source,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .then(if (shadow) Modifier.dropShadow(shape, CoverShadow) else Modifier),
+                modifier = Modifier.fillMaxSize(),
                 radius = radius,
                 icon = icon,
                 iconSize = iconSize,
