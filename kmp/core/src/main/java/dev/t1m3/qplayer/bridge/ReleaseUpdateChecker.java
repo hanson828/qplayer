@@ -35,6 +35,12 @@ public final class ReleaseUpdateChecker {
     private final Transport trustedTransport;
     private final Set<Call> activeCalls = new HashSet<>();
     private boolean cancelled;
+    private volatile String releaseApiUrl = RELEASE_API;
+
+    /** Override the GitHub release endpoint (e.g. fork pre-release feed). */
+    public void setReleaseApiUrl(String url) {
+        this.releaseApiUrl = (url == null || url.trim().isEmpty()) ? RELEASE_API : url.trim();
+    }
 
     private static final class DefaultClient {
         static final OkHttpClient INSTANCE =
@@ -198,7 +204,7 @@ public final class ReleaseUpdateChecker {
     /** An invalid successful response must fall back just like a failed request. */
     private JsonObject fetchRelease(boolean preferMirror) throws IOException {
         IOException last = null;
-        for (String url : GitHubDownloadUrls.apiCandidates(RELEASE_API, preferMirror)) {
+        for (String url : GitHubDownloadUrls.apiCandidates(releaseApiUrl, preferMirror)) {
             checkCancelled();
             try {
                 return parseReleaseObject(transport.get(url));
@@ -212,7 +218,7 @@ public final class ReleaseUpdateChecker {
         throw last != null ? last : new IOException("release lookup has no candidates");
     }
 
-    /** Require a GitHub release object with a non-empty tag_name. */
+    /** Require a GitHub release object (or non-draft entry in a releases list) with a tag_name. */
     static JsonObject parseReleaseObject(String json) throws IOException {
         JsonElement root;
         try {
@@ -220,7 +226,26 @@ public final class ReleaseUpdateChecker {
         } catch (RuntimeException e) {
             throw new IOException("release JSON is invalid", e);
         }
-        if (root == null || !root.isJsonObject()) {
+        if (root == null) {
+            throw new IOException("release response is not an object");
+        }
+        if (root.isJsonArray()) {
+            for (JsonElement element : root.getAsJsonArray()) {
+                if (!element.isJsonObject()) continue;
+                JsonObject candidate = element.getAsJsonObject();
+                try {
+                    boolean draft = candidate.has("draft") && !candidate.get("draft").isJsonNull()
+                            && candidate.get("draft").getAsBoolean();
+                    if (!draft && !optString(candidate, "tag_name").isEmpty()) {
+                        return candidate;
+                    }
+                } catch (RuntimeException ignored) {
+                    // Skip malformed entry in list.
+                }
+            }
+            throw new IOException("release list has no published tag");
+        }
+        if (!root.isJsonObject()) {
             throw new IOException("release response is not an object");
         }
         JsonObject release = root.getAsJsonObject();
@@ -301,8 +326,31 @@ public final class ReleaseUpdateChecker {
         boolean leftNumeric = isNumeric(left);
         boolean rightNumeric = isNumeric(right);
         if (leftNumeric != rightNumeric) return leftNumeric ? -1 : 1;
-        if (!leftNumeric) return left.compareTo(right);
+        if (!leftNumeric) {
+            int splitLeft = trailingDigitsIndex(left);
+            int splitRight = trailingDigitsIndex(right);
+            if (splitLeft > 0 && splitRight > 0) {
+                String prefixLeft = left.substring(0, splitLeft);
+                String prefixRight = right.substring(0, splitRight);
+                int prefixCmp = prefixLeft.compareTo(prefixRight);
+                if (prefixCmp != 0) return prefixCmp;
+                return compareUnsignedDigits(left.substring(splitLeft), right.substring(splitRight));
+            }
+            return left.compareTo(right);
+        }
         // Numeric prerelease identifiers can exceed the range of a Java integer.
+        return compareUnsignedDigits(left, right);
+    }
+
+    private static int trailingDigitsIndex(String value) {
+        int i = value.length();
+        while (i > 0 && value.charAt(i - 1) >= '0' && value.charAt(i - 1) <= '9') {
+            i--;
+        }
+        return i < value.length() ? i : -1;
+    }
+
+    private static int compareUnsignedDigits(String left, String right) {
         int lengthComparison = Integer.compare(left.length(), right.length());
         return lengthComparison != 0 ? lengthComparison : left.compareTo(right);
     }

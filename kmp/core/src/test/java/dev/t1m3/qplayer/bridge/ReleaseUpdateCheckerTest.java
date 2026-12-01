@@ -329,6 +329,33 @@ public class ReleaseUpdateCheckerTest {
         }
     }
 
+    @Test
+    public void betaNumericSuffixesAndPrereleaseListWorkForForkPerfReleases() throws Exception {
+        assertTrue(ReleaseUpdateChecker.isNewer("2.3.1-beta3", "2.3.1-beta2"));
+        assertTrue(ReleaseUpdateChecker.isNewer("2.3.1-beta10", "2.3.1-beta2"));
+        assertFalse(ReleaseUpdateChecker.isNewer("2.3.1-beta2", "2.3.1-beta2"));
+        assertFalse(ReleaseUpdateChecker.isNewer("2.3.1-beta2", "2.3.1-beta3"));
+
+        List<String> requested = new ArrayList<>();
+        String forkApi = "https://api.github.com/repos/hanson828/qplayer/releases?per_page=10";
+        String forkApkUrl = "https://github.com/hanson828/qplayer/releases/download/v2.3.1-beta3/QPlayer-android.apk";
+        ReleaseUpdateChecker checker = new ReleaseUpdateChecker(url -> {
+            requested.add(url);
+            return "[{\"tag_name\":\"v2.3.1-draft\",\"draft\":true,\"assets\":[]},"
+                    + "{\"tag_name\":\"v2.3.1-beta3\",\"prerelease\":true,\"body\":\"beta notes\","
+                    + "\"html_url\":\"https://github.com/hanson828/qplayer/releases/tag/v2.3.1-beta3\","
+                    + "\"assets\":[{\"name\":\"QPlayer-android.apk\",\"browser_download_url\":\"" + forkApkUrl + "\"}]}]";
+        });
+        checker.setReleaseApiUrl(forkApi);
+
+        ReleaseUpdateChecker.Update update = checker.check("2.3.1-beta2", false, UpdateTarget.android(new String[]{"arm64-v8a"}))
+                .orElseThrow(() -> new AssertionError("expected beta3 update"));
+        assertEquals(Arrays.asList(forkApi), requested);
+        assertEquals("2.3.1-beta3", update.version());
+        assertEquals("beta notes", update.notes());
+        assertEquals(forkApkUrl, update.assetUrl());
+    }
+
     private static void assertAsset(ReleaseUpdateChecker checker, UpdateTarget target, String name) throws IOException {
         ReleaseUpdateChecker.Update update = checker.check("1.9.2", false, target).orElseThrow();
         assertEquals(assetUrl(name), update.assetUrl());
