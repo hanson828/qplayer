@@ -60,8 +60,10 @@ internal fun LyricFluidRuntime(
         val filter = if (saturation == 1f) null else ColorFilter.colorMatrix(ColorMatrix().apply {
             setToSaturation(saturation)
         })
-        val dw = (size.width * .5f).roundToInt().coerceAtLeast(1)
-        val dh = (size.height * .5f).roundToInt().coerceAtLeast(1)
+        val maxDim = maxOf(size.width, size.height).coerceAtLeast(1f)
+        val renderScale = minOf(0.5f, 512f / maxDim)
+        val dw = (size.width * renderScale).roundToInt().coerceAtLeast(1)
+        val dh = (size.height * renderScale).roundToInt().coerceAtLeast(1)
         val halfSize = IntSize(dw, dh)
         onDrawBehind {
             if (size.width > 0f && size.height > 0f) {

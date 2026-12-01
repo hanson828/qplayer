@@ -98,6 +98,7 @@ fun LyricOverlay(
     val vinyl = vinylCover(settings.values)
     val bottomInset = system.insets.bottom.dp
     val interactive = LocalLyricInteractive.current
+    val shown by remember(motion) { derivedStateOf { motion.slide > 0.001f } }
     val still by remember(motion) { derivedStateOf { motion.slide >= 0.999f } }
 
     var offsetPanelOpen by remember { mutableStateOf(false) }
@@ -157,6 +158,7 @@ fun LyricOverlay(
                 radius = coverSize * 0.06f,
                 iconSize = 72.dp,
                 fadeIn = false,
+                animationActive = shown,
                 baseScale = pCoverScale.value,
                 shadow = still && coverSettled,
             )
@@ -266,6 +268,7 @@ fun LyricOverlay(
                 pageWidth = w,
                 pageHeight = h,
                 onSeek = if (interactive) ::seekRatio else null,
+                shown = shown,
                 still = still,
             )
             if (fullWidthK > 0.005f) {
@@ -388,6 +391,7 @@ private fun LandscapeChrome(
     pageWidth: Dp,
     pageHeight: Dp,
     onSeek: ((Float) -> Unit)?,
+    shown: Boolean,
     still: Boolean,
 ) {
     val k = motion.fullWidth
@@ -422,6 +426,7 @@ private fun LandscapeChrome(
                     radius = cover * 0.06f,
                     iconSize = 64.dp,
                     fadeIn = false,
+                    animationActive = shown,
                     shadow = settled && still,
                 )
                 Spacer(Modifier.height(20.dp))

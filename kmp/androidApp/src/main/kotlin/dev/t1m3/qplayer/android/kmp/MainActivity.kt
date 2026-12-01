@@ -97,7 +97,10 @@ class MainActivity : ComponentActivity() {
     private var immersive = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+        )
         super.onCreate(savedInstanceState)
         disableBarContrastScrim()
         val bridge = app.bridge
@@ -122,12 +125,9 @@ class MainActivity : ComponentActivity() {
                 val dark = settings.resolvedDark
                 val effectiveDark = dark || lyrics.lyricsOpen || lyrics.temperaOpen
                 LaunchedEffect(effectiveDark) {
-                    val style = if (effectiveDark) {
-                        SystemBarStyle.dark(Color.TRANSPARENT)
-                    } else {
-                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
-                    }
-                    enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+                    val bars = WindowCompat.getInsetsController(window, window.decorView)
+                    bars.isAppearanceLightStatusBars = !effectiveDark
+                    bars.isAppearanceLightNavigationBars = !effectiveDark
                     disableBarContrastScrim()
                 }
                 // Fullscreen in landscape and on the two dedicated lyric surfaces.
