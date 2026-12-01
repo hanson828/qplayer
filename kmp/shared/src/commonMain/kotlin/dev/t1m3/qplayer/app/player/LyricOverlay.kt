@@ -160,7 +160,7 @@ fun LyricOverlay(
                 fadeIn = false,
                 animationActive = shown,
                 baseScale = pCoverScale.value,
-                shadowAlpha = { ((lyricEase(motion.slide) - 0.55f) / 0.45f).coerceIn(0f, 1f) * pCoverAlpha.value },
+                shadowAlpha = { ((lyricEase(motion.slide) - 0.20f) / 0.75f).coerceIn(0f, 1f) * pCoverAlpha.value },
                 transitionFraction = { lyricEase(motion.slide) },
                 startCircle = startCircle,
             )
@@ -457,7 +457,7 @@ private fun LandscapeChrome(
                     iconSize = 64.dp,
                     fadeIn = false,
                     animationActive = shown,
-                    shadowAlpha = { ((lyricEase(motion.slide) - 0.55f) / 0.45f).coerceIn(0f, 1f) },
+                    shadowAlpha = { ((lyricEase(motion.slide) - 0.20f) / 0.75f).coerceIn(0f, 1f) },
                     transitionFraction = { lyricEase(motion.slide) },
                     startCircle = startCircle,
                 )

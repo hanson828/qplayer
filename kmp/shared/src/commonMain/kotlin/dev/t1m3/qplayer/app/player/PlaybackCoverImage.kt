@@ -23,11 +23,10 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.dropShadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import dev.t1m3.qplayer.app.components.CoverImage
 
@@ -36,14 +35,6 @@ private val PauseEasing = CubicBezierEasing(0.4f, 0.2f, 0.1f, 1.0f)
 
 /** AMLL resume curve with overshoot: CSS cubic-bezier(0.3, 0.2, 0.2, 1.4). */
 private val ResumeEasing = CubicBezierEasing(0.3f, 0.2f, 0.2f, 1.4f)
-
-/** Cover drop shadow of the lyric page (the QML MultiEffect: #CC000000, blur 0.65 of 48, y 8, opacity 0.46). */
-private val CoverShadow = Shadow(
-    radius = 31.dp,
-    color = Color(0xCC000000),
-    offset = DpOffset(0.dp, 8.dp),
-    alpha = 0.46f,
-)
 
 /**
  * CoverImage with playback motion (`PlaybackCoverImage.qml`).
@@ -122,8 +113,12 @@ fun PlaybackCoverImage(
             Box(
                 Modifier
                     .fillMaxSize()
-                    .graphicsLayer { alpha = shadowAlpha().coerceIn(0f, 1f) }
-                    .dropShadow(shape, CoverShadow),
+                    .dropShadow(shape) {
+                        this.radius = 31.dp.toPx()
+                        this.color = Color(0xCC000000)
+                        this.offset = Offset(0f, 8.dp.toPx())
+                        this.alpha = 0.46f * shadowAlpha().coerceIn(0f, 1f)
+                    },
             )
             CoverImage(
                 source = source,
