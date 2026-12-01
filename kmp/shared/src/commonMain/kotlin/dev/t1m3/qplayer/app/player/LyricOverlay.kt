@@ -156,7 +156,7 @@ fun LyricOverlay(
                     .then(coverTap),
                 radius = coverSize * 0.06f,
                 iconSize = 72.dp,
-                fadeIn = true,
+                fadeIn = false,
                 baseScale = pCoverScale.value,
                 shadow = still && coverSettled,
             )
@@ -393,7 +393,7 @@ private fun LandscapeChrome(
     val k = motion.fullWidth
     val targetWidth = if (coverOnly) pageWidth else pageWidth / 2
     val width by animateDpAsState(targetWidth, tween(Ui.motionEmphasized, easing = Ui.easePop))
-    val targetCover = minOf(width, pageHeight, maxOf(120.dp, minOf(width - 96.dp, pageHeight - 248.dp, 360.dp)))
+    val targetCover = minOf(targetWidth, pageHeight, maxOf(120.dp, minOf(targetWidth - 96.dp, pageHeight - 248.dp, 360.dp)))
     val cover by animateDpAsState(targetCover, tween(Ui.motionEmphasized, easing = Ui.easePop))
     if (k >= 0.995f) return
     val colW = maxOf(cover, minOf(width - 48.dp, 280.dp))
@@ -421,7 +421,7 @@ private fun LandscapeChrome(
                         .then(coverTap),
                     radius = cover * 0.06f,
                     iconSize = 64.dp,
-                    fadeIn = true,
+                    fadeIn = false,
                     shadow = settled && still,
                 )
                 Spacer(Modifier.height(20.dp))
