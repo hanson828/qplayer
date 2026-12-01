@@ -109,7 +109,7 @@ fun LyricPage(
                         bridge = bridge,
                         motion = motion,
                         toasts = toasts,
-                        topPad = if (system.hostWindow.available) 6.dp else insets.top.dp + 6.dp,
+                        topPad = if (system.hostWindow.available) 6.dp else if (insets.top > 0f) insets.top.dp + 6.dp else 12.dp,
                         onCloseRequested = onCloseRequested,
                         modifier = Modifier.padding(start = insets.left.dp, end = insets.right.dp),
                     )
