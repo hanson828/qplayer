@@ -15,11 +15,21 @@ android {
         // v2.3.1 shipped with versionCode 120. CI adds the release workflow run number.
         versionCode = 120 + providers.gradleProperty("qplayer.androidBuildNumber").map(String::toInt).orElse(1).get()
         versionName = providers.gradleProperty("qplayer.version").filter { it.isNotEmpty() }.orElse("3.1.1-dev").get()
+        manifestPlaceholders["appLabel"] = "QPlayer"
     }
     buildTypes {
         debug {
             // Keep local KMP builds installable alongside the signed release.
             applicationIdSuffix = ".kmp"
+        }
+        create("perf") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".perf"
+            versionNameSuffix = "-perf"
+            isDebuggable = false
+            matchingFallbacks += listOf("release")
+            signingConfig = signingConfigs.getByName("debug")
+            manifestPlaceholders["appLabel"] = "QPlayer (perf)"
         }
     }
     buildFeatures {
