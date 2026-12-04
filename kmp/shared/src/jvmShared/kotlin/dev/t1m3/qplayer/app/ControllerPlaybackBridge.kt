@@ -170,7 +170,7 @@ internal class ControllerLyricsBridge(private val core: ControllerBridge) : Lyri
             if (changed || running && now - previous.clock.sampledAtNanos() >= 75_000_000L) {
                 val position = c.lyricClockPosition()
                 if (changed || position != previous.observedMs) {
-                    val clock = previous.clock.sample(position, System.nanoTime(), running, reset)
+                    val clock = previous.clock.sample(position, System.nanoTime(), running, reset, c.playbackSpeed().toDouble())
                     mutableClock.value = LyricRenderClock(clock, position, running, playbackRevision, seekRevision)
                 }
             }
