@@ -1,5 +1,7 @@
 package dev.t1m3.qplayer.app.player
 
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -12,15 +14,20 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.PointerInputModifierNode
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
@@ -76,7 +83,16 @@ fun LyricPage(
         (lyrics.lyricsOpen || lyrics.temperaOpen) && playback.playing && settings.bool(KeepAwakeKey),
     )
 
-    LaunchedEffect(lyrics.lyricsOpen, motion) {
+    var dragging by remember { mutableStateOf(false) }
+    var overlayPanelOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(lyrics.lyricsOpen) {
+        if (!lyrics.lyricsOpen) {
+            dragging = false
+            overlayPanelOpen = false
+        }
+    }
+    LaunchedEffect(lyrics.lyricsOpen, motion, dragging) {
+        if (dragging && lyrics.lyricsOpen) return@LaunchedEffect
         val target = if (lyrics.lyricsOpen) 1f else 0f
         val durationScale = coroutineContext[MotionDurationScale]
         if (durationScale?.scaleFactor == 0f) {
@@ -110,13 +126,77 @@ fun LyricPage(
         overlayWarm = true
     }
 
+    val density = LocalDensity.current
+    val viewConfig = LocalViewConfiguration.current
+    val canDismissDrag by rememberUpdatedState(lyrics.lyricsOpen && !overlayPanelOpen)
+    val latestClose by rememberUpdatedState(onCloseRequested)
+    // Exceed LyricColumn's 12 dp drag threshold so unconsumed Main-pass events never steal lyric scrolling.
+    val dismissSlopPx = maxOf(viewConfig.touchSlop, with(density) { 16.dp.toPx() })
+    val minFlingVelPx = with(density) { 650.dp.toPx() }
+    val minFlingDistPx = with(density) { 24.dp.toPx() }
+
     val input = when {
         lyrics.lyricsOpen -> Modifier.blockPointerInputBelow()
         shown -> LyricExitInput
         else -> Modifier
     }
     Box(modifier.fillMaxSize().then(input)) {
-        Box(Modifier.fillMaxSize().lyricContainer(motion, viewport)) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .lyricContainer(motion, viewport)
+                .pointerInput(motion, dismissSlopPx) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = true)
+                        if (!canDismissDrag || motion.slide <= 0.1f) return@awaitEachGesture
+                        val velocityTracker = VelocityTracker()
+                        velocityTracker.addPosition(down.uptimeMillis, down.position)
+                        var dragStarted = false
+                        var startSlide = motion.slide
+                        var totalDy = 0f
+                        var dismissed = false
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!canDismissDrag) break
+                                if (!dragStarted && change.isConsumed) break
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                if (!change.pressed) {
+                                    if (dragStarted) {
+                                        change.consume()
+                                        val vy = velocityTracker.calculateVelocity().y
+                                        val byDistance = motion.slide <= 0.72f
+                                        val byVelocity = vy > minFlingVelPx && totalDy > minFlingDistPx
+                                        if (byDistance || byVelocity) dismissed = true
+                                    }
+                                    break
+                                }
+                                val dx = change.position.x - down.position.x
+                                val dy = change.position.y - down.position.y
+                                if (!dragStarted) {
+                                    if (abs(dx) > dismissSlopPx && abs(dx) > abs(dy)) break
+                                    if (dy < -dismissSlopPx) break
+                                    if (dy > dismissSlopPx && dy > abs(dx)) {
+                                        dragStarted = true
+                                        startSlide = motion.slide
+                                        dragging = true
+                                        change.consume()
+                                    }
+                                } else {
+                                    totalDy = (dy - dismissSlopPx).coerceAtLeast(0f)
+                                    val dismissDistance = (size.height * 0.55f).coerceAtLeast(minFlingDistPx * 10f)
+                                    motion.slide = (startSlide - totalDy / dismissDistance).coerceIn(0.01f, 1f)
+                                    change.consume()
+                                }
+                            }
+                        } finally {
+                            dragging = false
+                            if (dismissed) latestClose()
+                        }
+                    }
+                },
+        ) {
             // Keep the shared scene composed so it can prepare cover/text before opening.
             if (scene.interpolatesProgress || shown || lyrics.lyricsOpen) {
                 scene.content(playback, lyrics, bridge, motion)
@@ -131,6 +211,7 @@ fun LyricPage(
                         toasts = toasts,
                         topPad = if (system.hostWindow.available) 6.dp else (insets.top.dp + 6.dp).coerceAtLeast(12.dp),
                         onCloseRequested = onCloseRequested,
+                        onPanelOpenChanged = { overlayPanelOpen = it },
                         modifier = Modifier
                             .padding(start = insets.left.dp, end = insets.right.dp)
                             .layout { measurable, constraints ->

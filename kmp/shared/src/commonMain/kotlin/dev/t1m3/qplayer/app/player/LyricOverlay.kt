@@ -87,6 +87,7 @@ fun LyricOverlay(
     toasts: NoticeStackState,
     topPad: Dp,
     onCloseRequested: () -> Unit,
+    onPanelOpenChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val playback by bridge.playback.state.collectAsState()
@@ -103,6 +104,8 @@ fun LyricOverlay(
     var offsetPanelOpen by remember { mutableStateOf(false) }
     var queuePanelOpen by remember { mutableStateOf(false) }
     var panelSynced by remember { mutableStateOf(false) }
+    val anyPanelOpen = offsetPanelOpen || queuePanelOpen || lyrics.songCommentsPanelOpen
+    LaunchedEffect(anyPanelOpen) { onPanelOpenChanged(anyPanelOpen) }
     LaunchedEffect(offsetPanelOpen) {
         if (panelSynced || offsetPanelOpen) bridge.lyrics.setLyricOffsetPanelOpen(offsetPanelOpen)
         panelSynced = true
@@ -158,6 +161,9 @@ fun LyricOverlay(
                 iconSize = 72.dp,
                 animationActive = shown,
                 baseScale = pCoverScale.value,
+                swipeEnabled = interactive && !anyPanelOpen,
+                onSwipeNext = if (interactive) bridge.playback::next else null,
+                onSwipePrev = if (interactive) bridge.playback::prev else null,
                 shadowAlpha = { ((lyricEase(motion.slide) - 0.2f) / 0.75f).coerceIn(0f, 1f) * pCoverAlpha.value },
             )
         }
@@ -289,6 +295,7 @@ fun LyricOverlay(
                 pageHeight = h,
                 onSeek = if (interactive) ::seekRatio else null,
                 shown = shown,
+                swipeEnabled = interactive && !anyPanelOpen,
             )
             if (fullWidthK > 0.005f) {
                 WideChrome(
@@ -419,6 +426,7 @@ private fun LandscapeChrome(
     pageHeight: Dp,
     onSeek: ((Float) -> Unit)?,
     shown: Boolean,
+    swipeEnabled: Boolean,
 ) {
     val k = motion.fullWidth
     val targetWidth = if (coverOnly) pageWidth else pageWidth / 2
@@ -451,6 +459,9 @@ private fun LandscapeChrome(
                     radius = cover * LyricCoverRoundness,
                     iconSize = 64.dp,
                     animationActive = shown,
+                    swipeEnabled = swipeEnabled,
+                    onSwipeNext = if (interactive) bridge.playback::next else null,
+                    onSwipePrev = if (interactive) bridge.playback::prev else null,
                     shadowAlpha = { ((lyricEase(motion.slide) - 0.2f) / 0.75f).coerceIn(0f, 1f) },
                 )
                 Spacer(Modifier.height(20.dp))

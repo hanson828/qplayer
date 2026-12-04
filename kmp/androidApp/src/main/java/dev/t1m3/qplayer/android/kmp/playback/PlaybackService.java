@@ -229,6 +229,7 @@ public final class PlaybackService extends Service {
         // hold at all if this method never runs (see onTaskRemoved / the crash
         // handler in QPlayerKmpApplication for the paths where it might not).
         clearNotification();
+        QPlayerWidgetProvider.updateStoppedAsync(this);
         super.onDestroy();
     }
 
@@ -245,6 +246,10 @@ public final class PlaybackService extends Service {
 
     public static boolean isRunning() {
         return instance != null;
+    }
+
+    public static PlayerController getController() {
+        return controller;
     }
 
     /** Rebuild the media notification if this service is already foregrounded.
@@ -276,6 +281,7 @@ public final class PlaybackService extends Service {
         destroyLyricon();
         OverlayLyricWindow.detach();
         clearNotification();
+        QPlayerWidgetProvider.updateStoppedAsync(this);
         stopSelf();
         super.onTaskRemoved(rootIntent);
     }
@@ -356,6 +362,7 @@ public final class PlaybackService extends Service {
         startForeground(NOTIF_ID, n);
         if (lyricon != null) lyricon.push();
         OverlayLyricWindow.tick(c);
+        QPlayerWidgetProvider.updateAsync(this, t, playing, art);
     }
 
     private void destroyLyricon() {

@@ -117,6 +117,22 @@
             </intent-filter>
         </receiver>
 
+        <!-- Home screen playback AppWidget. -->
+        <receiver
+            android:name=".playback.QPlayerWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="dev.t1m3.qplayer.widget.ACTION_PLAY_PAUSE" />
+                <action android:name="dev.t1m3.qplayer.widget.ACTION_PREV" />
+                <action android:name="dev.t1m3.qplayer.widget.ACTION_NEXT" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/appwidget_info" />
+        </receiver>
+
         <meta-data android:name="lyricon_module" android:value="true" />
         <meta-data android:name="lyricon_module_author" android:value="TIMER-err" />
         <meta-data android:name="lyricon_module_description" android:value="QPlayer 原生歌词提供" />
