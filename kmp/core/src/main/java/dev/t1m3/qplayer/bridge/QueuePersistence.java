@@ -115,42 +115,46 @@ public final class QueuePersistence {
         root.addProperty("playMode", snapshot.playMode);
         JsonArray rows = new JsonArray();
         for (Track track : snapshot.tracks) {
-            JsonObject row = new JsonObject();
-            row.addProperty("source", track.source.name());
-            if (track.mediaId != null && !track.mediaId.isEmpty()) row.addProperty("mediaId", track.mediaId);
-            if (track.neteaseId != 0) row.addProperty("neteaseId", track.neteaseId);
-            optional(row, "customId", track.customId);
-            row.addProperty("title", track.title);
-            row.addProperty("artist", track.artist);
-            if (track.artistId != 0) row.addProperty("artistId", track.artistId);
-            if (track.artistMediaId != null && !track.artistMediaId.isEmpty()) {
-                row.addProperty("artistMediaId", track.artistMediaId);
-            }
-            if (track.artistIdsCsv != null && !track.artistIdsCsv.isEmpty()) {
-                row.addProperty("artistIdsCsv", track.artistIdsCsv);
-                row.addProperty("artistNamesCsv", track.artistNamesCsv);
-            }
-            row.addProperty("album", track.album);
-            row.addProperty("coverUrl", track.coverUrl);
-            row.addProperty("durationMs", track.durationMs);
-            optional(row, "filePath", track.filePath);
-            optional(row, "contentUri", track.contentUri);
-            if (track.coverLocalPath != null) {
-                row.addProperty("coverLocalPath", track.coverLocalPath);
-            } else if (track.coverThumbPath != null && !track.coverThumbPath.startsWith("http")) {
-                row.addProperty("coverLocalPath", track.coverThumbPath);
-            }
-            if (track.source == Track.Source.LOCAL) optional(row, "coverThumbPath", track.coverThumbPath);
-            optional(row, "lyricFilePath", track.lyricFilePath);
-            optional(row, "translationFilePath", track.translationFilePath);
-            optional(row, "romajiFilePath", track.romajiFilePath);
-            rows.add(row);
+            rows.add(toTrackJson(track));
         }
         root.add("tracks", rows);
         return root.toString();
     }
 
-    private static Track readTrack(JsonObject row) {
+    static JsonObject toTrackJson(Track track) {
+        JsonObject row = new JsonObject();
+        row.addProperty("source", track.source.name());
+        if (track.mediaId != null && !track.mediaId.isEmpty()) row.addProperty("mediaId", track.mediaId);
+        if (track.neteaseId != 0) row.addProperty("neteaseId", track.neteaseId);
+        optional(row, "customId", track.customId);
+        row.addProperty("title", track.title);
+        row.addProperty("artist", track.artist);
+        if (track.artistId != 0) row.addProperty("artistId", track.artistId);
+        if (track.artistMediaId != null && !track.artistMediaId.isEmpty()) {
+            row.addProperty("artistMediaId", track.artistMediaId);
+        }
+        if (track.artistIdsCsv != null && !track.artistIdsCsv.isEmpty()) {
+            row.addProperty("artistIdsCsv", track.artistIdsCsv);
+            row.addProperty("artistNamesCsv", track.artistNamesCsv);
+        }
+        row.addProperty("album", track.album);
+        row.addProperty("coverUrl", track.coverUrl);
+        row.addProperty("durationMs", track.durationMs);
+        optional(row, "filePath", track.filePath);
+        optional(row, "contentUri", track.contentUri);
+        if (track.coverLocalPath != null) {
+            row.addProperty("coverLocalPath", track.coverLocalPath);
+        } else if (track.coverThumbPath != null && !track.coverThumbPath.startsWith("http")) {
+            row.addProperty("coverLocalPath", track.coverThumbPath);
+        }
+        if (track.source == Track.Source.LOCAL) optional(row, "coverThumbPath", track.coverThumbPath);
+        optional(row, "lyricFilePath", track.lyricFilePath);
+        optional(row, "translationFilePath", track.translationFilePath);
+        optional(row, "romajiFilePath", track.romajiFilePath);
+        return row;
+    }
+
+    static Track readTrack(JsonObject row) {
         Track track = new Track();
         String source = text(row, "source", "NETEASE");
         boolean plugin = "PLUGIN".equals(source);

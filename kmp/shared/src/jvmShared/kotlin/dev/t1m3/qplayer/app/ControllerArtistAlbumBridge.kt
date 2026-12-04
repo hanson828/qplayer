@@ -4,9 +4,14 @@ import dev.t1m3.qplayer.app.bridge.AlbumDetailState
 import dev.t1m3.qplayer.app.bridge.ArtistAlbumBridge
 import dev.t1m3.qplayer.app.bridge.ArtistAlbumState
 import dev.t1m3.qplayer.app.bridge.ArtistDetailState
+import dev.t1m3.qplayer.app.bridge.ListeningStatsSummary
 import dev.t1m3.qplayer.app.bridge.LocalLibraryBridge
 import dev.t1m3.qplayer.app.bridge.LocalLibraryState
 import dev.t1m3.qplayer.app.bridge.SongItem
+import dev.t1m3.qplayer.app.bridge.SourceStatItem
+import dev.t1m3.qplayer.app.bridge.TopArtistItem
+import dev.t1m3.qplayer.app.bridge.TopPlayedItem
+import dev.t1m3.qplayer.bridge.ListeningStatsStore
 import dev.t1m3.qplayer.media.Album
 import dev.t1m3.qplayer.media.Song
 import dev.t1m3.qplayer.model.Track
@@ -81,16 +86,34 @@ internal class ControllerLocalLibraryBridge(private val core: ControllerBridge) 
     private val tracks = ListMapper(Track::toSongItem)
     private val cached = ListMapper(Track::toSongItem)
     private val history = ListMapper(Track::toSongItem)
+    private var lastCoreStats: ListeningStatsStore.Summary? = null
+    private var mappedStats: ListeningStatsSummary = ListeningStatsSummary()
 
     /** Owner thread, under the controller lock. */
     fun publish() {
+        val coreStats = c.listeningStats.peek()
+        if (coreStats !== lastCoreStats) {
+            lastCoreStats = coreStats
+            mappedStats = coreStats?.toSummary() ?: ListeningStatsSummary()
+        }
         mutable.value = LocalLibraryState(
             tracks = tracks.map(c.tracks.peek()),
             libraryCount = c.libraryCount.peek() ?: 0,
             cachedSongs = cached.map(c.cachedSongs.peek()),
             historyTracks = history.map(c.playbackHistoryTracks.peek()),
+            listeningStats = mappedStats,
+            listeningStatsLoading = c.listeningStatsLoading.peek() == true,
         )
     }
+
+    private fun ListeningStatsStore.Summary.toSummary() = ListeningStatsSummary(
+        totalPlays = totalPlays,
+        uniqueTracks = uniqueTracks,
+        totalDurationMs = totalDurationMs,
+        topArtists = topArtists.map { TopArtistItem(it.name, it.playCount, it.trackCount) },
+        sourceStats = sourceStats.map { SourceStatItem(it.providerId, it.label, it.playCount, it.trackCount) },
+        topPlayed = topPlayed.map { TopPlayedItem(it.track.toSongItem(), it.playCount, it.totalListenedMs) },
+    )
 
     override fun playSelection(tracks: List<SongItem>, index: Int) = core.act {
         c.playLocalSelection(tracks.map(SongItem::filePath), index)
@@ -98,5 +121,6 @@ internal class ControllerLocalLibraryBridge(private val core: ControllerBridge) 
     override fun refreshCachedSongs() = core.act { c.refreshCachedSongs() }
     override fun playCachedSong(index: Int) = core.act { c.playCachedSong(index) }
     override fun loadPlaybackHistory() = core.act { c.loadPlaybackHistory() }
+    override fun loadListeningStats() = core.act { c.loadListeningStats() }
     override fun playHistoryTrack(canonicalId: String) = core.act { c.playHistoryTrack(canonicalId) }
 }

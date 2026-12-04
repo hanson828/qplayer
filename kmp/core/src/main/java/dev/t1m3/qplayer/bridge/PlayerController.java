@@ -41,6 +41,7 @@ import dev.t1m3.qplayer.netease.dto.NeteaseArtist;
 import dev.t1m3.qplayer.netease.dto.NeteaseLyric;
 import dev.t1m3.qplayer.netease.dto.NeteasePlaylist;
 import dev.t1m3.qplayer.netease.dto.NeteaseSong;
+import dev.t1m3.qplayer.playlist.LibraryDataTransfer;
 import dev.t1m3.qplayer.playlist.LocalPlaylist;
 import dev.t1m3.qplayer.playlist.LocalPlaylistStore;
 import dev.t1m3.qplayer.playlist.MyPlaylistOrderStore;
@@ -151,10 +152,13 @@ public final class PlayerController {
             new QueuePersistence(AppDirs.stateFile("queue.json"), ioWorker);
     private final PlaybackHistoryStore playbackHistoryStore =
             new PlaybackHistoryStore(AppDirs.stateFile("playback-history.json"), ioWorker);
+    private final ListeningStatsStore listeningStatsStore =
+            new ListeningStatsStore(AppDirs.stateFile("listening-stats.json"), ioWorker);
     /** Reset only by an actual selection, not a backend reconnect or resume. */
     private boolean historyRecordedForSelection;
     /** Guards against double-scrobbling the same selected track across stop/clear/switch. */
     private boolean scrobbledForSelection;
+    private boolean listeningDurationRecordedForSelection;
     private final AudioCacheCoordinator audioCacheCoordinator;
     private CompletableFuture<Void> sessionSave = CompletableFuture.completedFuture(null);
     private CompletableFuture<Void> shutdownFuture;
@@ -651,6 +655,10 @@ public final class PlayerController {
     /** Latest actual starts across every source, including local files. */
     public final Property<List<Track>> playbackHistoryTracks =
             new Property<>(Collections.<Track>emptyList());
+    /** Asynchronously computed local listening summary & top played tracks. */
+    public final Property<ListeningStatsStore.Summary> listeningStats =
+            new Property<>(ListeningStatsStore.Summary.empty());
+    public final Property<Boolean> listeningStatsLoading = new Property<>(false);
     /** 我的 aggregates every enabled source that can list user playlists, so a
      *  second account's playlists stay visible no matter which source is primary. */
     public final Property<List<Playlist>> sourceMyPlaylists =
@@ -1024,6 +1032,7 @@ public final class PlayerController {
             pluginManager.startEnabled();
             loadQueue();
             playbackHistoryStore.setOnChanged(() -> onMain(this::playbackHistoryResourcesChanged));
+            listeningStatsStore.load();
             loadPlaybackHistory();
 
             // LocalPlaylistStore owns the old custom-playlist file migration.
@@ -3292,6 +3301,7 @@ public final class PlayerController {
         if (!historyRecordedForSelection && started != null) {
             historyRecordedForSelection = true;
             playbackHistoryStore.record(started);
+            listeningStatsStore.recordPlay(started);
             publishPlaybackHistory();
             scrobbleStartedTrack(started);
         }
@@ -5188,6 +5198,68 @@ public final class PlayerController {
         }
     }
 
+    /** Remove duplicate songs (exact id or matching title+artist) from a local playlist. */
+    public void deduplicateLocalPlaylist(String playlistId) {
+        try {
+            synchronized (ControllerLock.MONITOR) {
+                if (!LocalPlaylist.isLocalPlaylistId(playlistId)) return;
+                final int[] removed = {0};
+                boolean changed = localPlaylistStore.mutate(playlistId, playlist -> {
+                    removed[0] = playlist.deduplicate();
+                    return removed[0] > 0;
+                });
+                if (!changed) {
+                    showToast(I18n.tr("toast.playlist.noDuplicates"));
+                    return;
+                }
+                afterLocalPlaylistChange(playlistId).thenAccept(saved -> {
+                    if (saved) showToast(I18n.tr("toast.playlist.deduplicated", removed[0]));
+                });
+            }
+        } catch (IllegalStateException error) {
+            Logger.warn("playlist deduplicate failed: {}", safeMessage(error));
+            showToast(I18n.tr("toast.actionFailed", safeMessage(error)));
+        }
+    }
+
+    /** Remove duplicate songs from the currently open owned mutable source playlist. */
+    public void deduplicateCurrentPlaylist() {
+        synchronized (ControllerLock.MONITOR) {
+            String source = openSourcePlaylistId.peek();
+            if (source == null || source.isEmpty()
+                    || !Boolean.TRUE.equals(playlistOwned.peek())
+                    || !canMutateMediaPlaylist(source)) {
+                return;
+            }
+            List<Song> current = sourcePlaylistTracks.peek();
+            if (current == null || current.size() <= 1) {
+                showToast(I18n.tr("toast.playlist.noDuplicates"));
+                return;
+            }
+            Set<String> keptIds = new HashSet<>();
+            Set<String> seenMeta = new HashSet<>();
+            List<String> duplicateIds = new ArrayList<>();
+            for (Song song : current) {
+                if (song == null || song.id == null || song.id.isEmpty()) continue;
+                String titleText = song.title != null && !song.title.isEmpty() ? song.title : song.name;
+                String metaKey = LocalPlaylist.normalizationKey(titleText, song.artist);
+                if (!metaKey.isEmpty() && seenMeta.contains(metaKey)) {
+                    if (!keptIds.contains(song.id)) {
+                        duplicateIds.add(song.id);
+                    }
+                    continue;
+                }
+                keptIds.add(song.id);
+                if (!metaKey.isEmpty()) seenMeta.add(metaKey);
+            }
+            if (duplicateIds.isEmpty()) {
+                showToast(I18n.tr("toast.playlist.noDuplicates"));
+                return;
+            }
+            removeManyPluginPlaylistTracks(source, duplicateIds);
+        }
+    }
+
     // --- Local playlists: following a source playlist ----------------------
 
     /** Whether a local playlist already follows this source playlist. */
@@ -5866,9 +5938,40 @@ public final class PlayerController {
             playbackHistoryStore.load().whenComplete((unused, error) -> {
                 if (error != null)
                     Logger.warn("loadPlaybackHistory failed: {}", safeMessage(error));
-                onMain(this::playbackHistoryResourcesChanged);
+                onMain(() -> {
+                    playbackHistoryResourcesChanged();
+                    loadListeningStats();
+                });
             });
         }
+    }
+
+    /** Compute listening statistics and Top Played summary asynchronously off the UI thread. */
+    public void loadListeningStats() {
+        synchronized (ControllerLock.MONITOR) {
+            if (appShuttingDown) return;
+            listeningStatsLoading.set(true);
+            List<Track> history = playbackHistoryStore.tracks();
+            listeningStatsStore.computeSummaryAsync(history, this::sourceStatLabel)
+                    .whenComplete((summary, error) -> onMain(() -> {
+                        if (appShuttingDown) return;
+                        listeningStatsLoading.set(false);
+                        if (error != null) {
+                            Logger.warn("compute listening stats failed: {}", safeMessage(error));
+                            return;
+                        }
+                        if (summary != null) listeningStats.set(summary);
+                    }));
+        }
+    }
+
+    private String sourceStatLabel(String providerId) {
+        if ("local".equals(providerId)) return I18n.tr("song.source.local");
+        if ("netease".equals(providerId)) {
+            String pluginName = pluginDisplayName("netease");
+            return !"netease".equals(pluginName) ? pluginName : I18n.tr("source.netease");
+        }
+        return pluginDisplayName(providerId);
     }
 
     private void publishPlaybackHistory() {
@@ -5904,6 +6007,19 @@ public final class PlayerController {
                 if (tracks.get(i).canonicalId().equals(canonicalId)) {
                     playQueue(tracks, i);
                     return;
+                }
+            }
+            ListeningStatsStore.Summary summary = listeningStats.peek();
+            if (summary != null) {
+                List<Track> topTracks = new ArrayList<>(summary.topPlayed.size());
+                int found = -1;
+                for (int i = 0; i < summary.topPlayed.size(); i++) {
+                    Track t = summary.topPlayed.get(i).track;
+                    topTracks.add(QueuePersistence.copyPersistent(t));
+                    if (found < 0 && t.canonicalId().equals(canonicalId)) found = i;
+                }
+                if (found >= 0) {
+                    playQueue(topTracks, found);
                 }
             }
         }
@@ -6167,6 +6283,7 @@ public final class PlayerController {
             if (tracks == null || start < 0 || start >= tracks.size()) return;
             if (blockedByPluginSession(tracks.get(start))) return;
             scrobbleOutgoingTrack(false);
+            recordOutgoingListeningDuration();
             playbackSession.queue.clear();
             playbackSession.queue.addAll(tracks);
             playbackSession.index = -1;
@@ -6183,6 +6300,17 @@ public final class PlayerController {
         MediaId id = MediaId.parse(track.canonicalId());
         if (!pluginHasCapability(id.provider(), ProviderCapability.SCROBBLE)) return;
         queueScrobble(id, 0L, track.durationMs, false, "start");
+    }
+
+    /** Record listened duration for the outgoing track in local listening stats. */
+    private void recordOutgoingListeningDuration() {
+        if (!historyRecordedForSelection || listeningDurationRecordedForSelection) return;
+        Track track = playbackSession.current();
+        if (track == null) return;
+        long played = Math.max(0L, backend.position());
+        if (played < 1000L) return;
+        listeningDurationRecordedForSelection = true;
+        listeningStatsStore.recordListenedDuration(track, played);
     }
 
     /** Report the outgoing source's live played duration through its plugin capability. */
@@ -6224,6 +6352,7 @@ public final class PlayerController {
         Track outgoing = playbackSession.current();
         if (newSelection) {
             scrobbleOutgoingTrack(pendingNaturalEnd);
+            recordOutgoingListeningDuration();
             pendingNaturalEnd = false;
         }
         rememberShufflePredecessor(requestedIndex);
@@ -6238,6 +6367,7 @@ public final class PlayerController {
         if (newSelection) {
             historyRecordedForSelection = false;
             scrobbledForSelection = false;
+            listeningDurationRecordedForSelection = false;
         }
         needsReplay = false;
         long revision = coverRevision.incrementAndGet();
@@ -7282,6 +7412,294 @@ public final class PlayerController {
         return false;
     }
 
+    /** Enabled provider ids advertising {@link ProviderCapability#MATCH_SONG}. */
+    public Set<String> matchSongProviderIds() {
+        synchronized (ControllerLock.MONITOR) {
+            Set<String> ids = new java.util.LinkedHashSet<>();
+            for (PluginManifest manifest : pluginManager.enabledProviders()) {
+                if (manifest.capabilitySet().contains(ProviderCapability.MATCH_SONG)) {
+                    ids.add(manifest.id);
+                }
+            }
+            return Collections.unmodifiableSet(ids);
+        }
+    }
+
+    /** Enabled provider ids advertising {@link ProviderCapability#RESOLVE_STREAM}. */
+    public Set<String> streamProviderIds() {
+        synchronized (ControllerLock.MONITOR) {
+            Set<String> ids = new java.util.LinkedHashSet<>();
+            for (PluginManifest manifest : pluginManager.enabledProviders()) {
+                if (manifest.capabilitySet().contains(ProviderCapability.RESOLVE_STREAM)) {
+                    ids.add(manifest.id);
+                }
+            }
+            return Collections.unmodifiableSet(ids);
+        }
+    }
+
+    /** Export all local playlists and per-track lyric offsets as UTF-8 JSON. */
+    public byte[] exportLibraryBackupJson() {
+        synchronized (ControllerLock.MONITOR) {
+            List<LocalPlaylist> playlists = localPlaylistStore.all();
+            Map<String, Integer> offsets;
+            synchronized (lyricOffsets) {
+                offsets = new LinkedHashMap<>(lyricOffsets);
+            }
+            return LibraryDataTransfer.encode(playlists, offsets);
+        }
+    }
+
+    /**
+     * Restore local playlists and per-track lyric offsets from a decoded backup.
+     *
+     * @return [playlistsImported, offsetsApplied]
+     */
+    public int[] importLibraryBackup(LibraryDataTransfer.BackupData data) {
+        if (data == null) return new int[]{0, 0};
+        synchronized (ControllerLock.MONITOR) {
+            LocalPlaylistStore.BackupImportResult playlistResult =
+                    localPlaylistStore.importBackup(data.playlists);
+            int offsetsApplied = 0;
+            if (!data.lyricOffsets.isEmpty()) {
+                synchronized (lyricOffsets) {
+                    for (Map.Entry<String, Integer> entry : data.lyricOffsets.entrySet()) {
+                        String key = LibraryDataTransfer.canonicalLyricOffsetKey(entry.getKey());
+                        int value = LibraryDataTransfer.clampOffset(entry.getValue());
+                        if (!key.isEmpty() && value != 0) {
+                            lyricOffsets.put(key, value);
+                            offsetsApplied++;
+                        }
+                    }
+                }
+                worker.submit(this::saveLyricOffsets);
+                applyTrackLyricOffset(currentTrack());
+            }
+            if (playlistResult.playlistsImported > 0) {
+                afterLocalPlaylistChange(openLocalPlaylistId.peek());
+            }
+            return new int[]{playlistResult.playlistsImported, offsetsApplied};
+        }
+    }
+
+    private List<String> rematchCandidatesExcluding(String excludedProvider) {
+        String primary = pluginRegistry.primaryProvider();
+        List<String> candidates = new ArrayList<>();
+        for (PluginManifest manifest : pluginManager.enabledProviders()) {
+            if (!manifest.capabilitySet().contains(ProviderCapability.MATCH_SONG)) continue;
+            if (excludedProvider != null && excludedProvider.equals(manifest.id)) continue;
+            if (manifest.id.equals(primary)) candidates.add(0, manifest.id);
+            else candidates.add(manifest.id);
+        }
+        return candidates;
+    }
+
+    private CompletableFuture<Song> matchTrackAcrossProviders(Track source, List<String> candidates) {
+        if (source == null || candidates == null || candidates.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        String titleText = source.title != null ? source.title : "";
+        String artistText = source.artist != null ? source.artist : "";
+        String albumText = source.album != null ? source.album : "";
+        long duration = Math.max(0L, source.durationMs);
+        CompletableFuture<Song> chain = CompletableFuture.completedFuture(null);
+        for (final String providerId : candidates) {
+            chain = chain.thenCompose(found -> {
+                if (found != null) return CompletableFuture.completedFuture(found);
+                return pluginProviders.matchSong(providerId, titleText, artistText, albumText, duration)
+                        .exceptionally(error -> {
+                            Logger.warn("plugin {} matchSong failed: {}", providerId, safeMessage(error));
+                            return null;
+                        });
+            });
+        }
+        return chain;
+    }
+
+    /** Match a song to another enabled provider via {@link ProviderCapability#MATCH_SONG}. */
+    public void rematchMedia(String songMediaId) {
+        synchronized (ControllerLock.MONITOR) {
+            Track source = findTrackForMedia(songMediaId);
+            if (source == null) {
+                showToast(I18n.tr("toast.custom.staleSong"));
+                return;
+            }
+            String excluded = providerOf(source);
+            List<String> candidates = rematchCandidatesExcluding(excluded);
+            if (candidates.isEmpty()) {
+                showToast(I18n.tr("toast.rematch.noProvider"));
+                return;
+            }
+            showToast(I18n.tr("toast.rematch.searching"));
+            matchTrackAcrossProviders(source, candidates).whenComplete((matched, error) -> onMain(() -> {
+                if (appShuttingDown) return;
+                if (error != null || matched == null) {
+                    showToast(I18n.tr("toast.rematch.notFound"));
+                    return;
+                }
+                Track replacement = toTrackPlugin(matched);
+                boolean updatedPlaylist = false;
+                String openLocal = openLocalPlaylistId.peek();
+                if (openLocal != null && !openLocal.isEmpty() && localPlaylistStore.contains(openLocal, songMediaId)) {
+                    PlaylistTrack entry = PlaylistTrack.from(replacement, PlaylistTrack.MANUAL, System.currentTimeMillis());
+                    if (localPlaylistStore.mutate(openLocal, pl -> pl.replaceTrack(songMediaId, entry))) {
+                        afterLocalPlaylistChange(openLocal);
+                        updatedPlaylist = true;
+                    }
+                }
+                int queueIdx = -1;
+                for (int i = 0; i < playbackSession.queue.size(); i++) {
+                    if (songMediaId.equals(playbackSession.queue.get(i).canonicalId())) {
+                        queueIdx = i;
+                        break;
+                    }
+                }
+                if (queueIdx >= 0) {
+                    playbackSession.queue.set(queueIdx, replacement);
+                    queueTracks.set(new ArrayList<>(playbackSession.queue));
+                    saveQueue();
+                    if (queueIdx == playbackSession.index) {
+                        playAt(queueIdx);
+                    }
+                } else if (!updatedPlaylist) {
+                    playQueue(Collections.singletonList(replacement), 0);
+                }
+                String targetProvider = providerDisplayName(providerOf(replacement));
+                showToast(I18n.tr("toast.rematch.matched", replacement.title, targetProvider));
+            }));
+        }
+    }
+
+    /** Rematch one song inside a local playlist and replace it in place. */
+    public void rematchLocalPlaylistTrack(String playlistId, String songMediaId) {
+        synchronized (ControllerLock.MONITOR) {
+            if (!LocalPlaylist.isLocalPlaylistId(playlistId)) return;
+            Track source = findTrackForMedia(songMediaId);
+            if (source == null) {
+                showToast(I18n.tr("toast.custom.staleSong"));
+                return;
+            }
+            List<String> candidates = rematchCandidatesExcluding(providerOf(source));
+            if (candidates.isEmpty()) {
+                showToast(I18n.tr("toast.rematch.noProvider"));
+                return;
+            }
+            showToast(I18n.tr("toast.rematch.searching"));
+            matchTrackAcrossProviders(source, candidates).whenComplete((matched, error) -> onMain(() -> {
+                if (appShuttingDown) return;
+                if (error != null || matched == null) {
+                    showToast(I18n.tr("toast.rematch.notFound"));
+                    return;
+                }
+                Track replacement = toTrackPlugin(matched);
+                PlaylistTrack entry = PlaylistTrack.from(replacement, PlaylistTrack.MANUAL, System.currentTimeMillis());
+                if (localPlaylistStore.mutate(playlistId, pl -> pl.replaceTrack(songMediaId, entry))) {
+                    afterLocalPlaylistChange(playlistId);
+                }
+                showToast(I18n.tr("toast.rematch.matched",
+                        replacement.title, providerDisplayName(providerOf(replacement))));
+            }));
+        }
+    }
+
+    /** Rematch a song at {@code index} in the playback queue using another enabled provider. */
+    public void rematchQueueTrack(int index) {
+        synchronized (ControllerLock.MONITOR) {
+            if (index < 0 || index >= playbackSession.queue.size()) return;
+            Track source = playbackSession.queue.get(index);
+            String oldId = source.canonicalId();
+            List<String> candidates = rematchCandidatesExcluding(providerOf(source));
+            if (candidates.isEmpty()) {
+                showToast(I18n.tr("toast.rematch.noProvider"));
+                return;
+            }
+            showToast(I18n.tr("toast.rematch.searching"));
+            matchTrackAcrossProviders(source, candidates).whenComplete((matched, error) -> onMain(() -> {
+                if (appShuttingDown) return;
+                if (error != null || matched == null) {
+                    showToast(I18n.tr("toast.rematch.notFound"));
+                    return;
+                }
+                Track replacement = toTrackPlugin(matched);
+                int targetIndex = index < playbackSession.queue.size()
+                        && oldId.equals(playbackSession.queue.get(index).canonicalId())
+                        ? index : -1;
+                if (targetIndex < 0) {
+                    for (int i = 0; i < playbackSession.queue.size(); i++) {
+                        if (oldId.equals(playbackSession.queue.get(i).canonicalId())) {
+                            targetIndex = i;
+                            break;
+                        }
+                    }
+                }
+                if (targetIndex < 0) return;
+                playbackSession.queue.set(targetIndex, replacement);
+                queueTracks.set(new ArrayList<>(playbackSession.queue));
+                saveQueue();
+                if (targetIndex == playbackSession.index) {
+                    playAt(targetIndex);
+                }
+                showToast(I18n.tr("toast.rematch.matched",
+                        replacement.title, providerDisplayName(providerOf(replacement))));
+            }));
+        }
+    }
+
+    /** Rematch all unavailable tracks (missing/non-streamable provider) in a local playlist. */
+    public void rematchLocalPlaylistUnavailable(String playlistId) {
+        synchronized (ControllerLock.MONITOR) {
+            if (!LocalPlaylist.isLocalPlaylistId(playlistId)) return;
+            LocalPlaylist playlist = localPlaylistStore.get(playlistId);
+            if (playlist == null || playlist.tracks.isEmpty()) return;
+            Set<String> streamProviders = streamProviderIds();
+            if (matchSongProviderIds().isEmpty()) {
+                showToast(I18n.tr("toast.rematch.noProvider"));
+                return;
+            }
+            List<PlaylistTrack> unavailable = new ArrayList<>();
+            for (PlaylistTrack item : playlist.tracks) {
+                Track t = item.toTrack();
+                if (t.source == Track.Source.LOCAL) continue;
+                String provider = providerOf(t);
+                if (provider.isEmpty() || !streamProviders.contains(provider)) {
+                    unavailable.add(item);
+                }
+            }
+            if (unavailable.isEmpty()) {
+                showToast(I18n.tr("toast.rematch.noUnavailable"));
+                return;
+            }
+            showToast(I18n.tr("toast.rematch.batchStarted", unavailable.size()));
+            CompletableFuture<Integer> chain = CompletableFuture.completedFuture(0);
+            for (final PlaylistTrack entry : unavailable) {
+                final Track source = entry.toTrack();
+                final List<String> candidates = rematchCandidatesExcluding(providerOf(source));
+                if (candidates.isEmpty()) continue;
+                chain = chain.thenCompose(matchedCount ->
+                        matchTrackAcrossProviders(source, candidates).thenApply(matched -> {
+                            if (matched == null) return matchedCount;
+                            Track replacement = toTrackPlugin(matched);
+                            PlaylistTrack updated = PlaylistTrack.from(
+                                    replacement, PlaylistTrack.MANUAL, System.currentTimeMillis());
+                            boolean ok = localPlaylistStore.mutate(
+                                    playlistId, pl -> pl.replaceTrack(entry.mediaId, updated));
+                            return ok ? matchedCount + 1 : matchedCount;
+                        }));
+            }
+            chain.whenComplete((matchedCount, error) -> onMain(() -> {
+                if (appShuttingDown) return;
+                int count = matchedCount != null ? matchedCount : 0;
+                if (count > 0) {
+                    afterLocalPlaylistChange(playlistId).thenAccept(saved -> {
+                        if (saved) showToast(I18n.tr("toast.rematch.batchDone", count));
+                    });
+                } else {
+                    showToast(I18n.tr("toast.rematch.notFound"));
+                }
+            }));
+        }
+    }
+
     /** Account projection is scoped to the actual target, never the primary source. */
     public boolean providerLoggedIn(String providerId) {
         synchronized (ControllerLock.MONITOR) {
@@ -7634,28 +8052,7 @@ public final class PlayerController {
     }
 
     private static String canonicalLyricOffsetKey(String key) {
-        if (key == null || key.isEmpty()) return "";
-        try {
-            return dev.t1m3.qplayer.media.MediaId.parse(key).toString();
-        } catch (IllegalArgumentException ignored) {
-        }
-        if (key.startsWith("netease:")) {
-            return dev.t1m3.qplayer.media.MediaId.of("netease",
-                    dev.t1m3.qplayer.media.MediaKind.SONG,
-                    key.substring("netease:".length())).toString();
-        }
-        if (key.startsWith("custom:")) {
-            return dev.t1m3.qplayer.media.MediaId.of("legacy-custom",
-                    dev.t1m3.qplayer.media.MediaKind.SONG,
-                    key.substring("custom:".length())).toString();
-        }
-        if (key.startsWith("local:")) {
-            Track legacy = new Track();
-            legacy.source = Track.Source.LOCAL;
-            legacy.filePath = key.substring("local:".length());
-            return legacy.canonicalId();
-        }
-        return key;
+        return LibraryDataTransfer.canonicalLyricOffsetKey(key);
     }
 
     private void saveLyricOffsets() {
@@ -10994,8 +11391,11 @@ public final class PlayerController {
         synchronized (ControllerLock.MONITOR) {
             if (shutdownFuture != null) return shutdownFuture;
             scrobbleOutgoingTrack(false);
+            recordOutgoingListeningDuration();
             CompletableFuture<Void> saved = CompletableFuture.allOf(
-                    saveSessionStateAsync(), playbackHistoryStore.pendingWrites());
+                    saveSessionStateAsync(),
+                    playbackHistoryStore.pendingWrites(),
+                    listeningStatsStore.pendingWrites());
             appShuttingDown = true;
             ++sleepTimerGeneration;
             if (sleepTimerTask != null) sleepTimerTask.cancel(false);

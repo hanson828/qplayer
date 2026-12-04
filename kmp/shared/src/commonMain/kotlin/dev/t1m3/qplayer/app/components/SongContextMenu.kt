@@ -70,6 +70,8 @@ private suspend fun buildSongMenu(
     val backLabel = bridge.text("common.back")
     val items = mutableListOf<MenuEntry>()
     val actions = bridge.songActions
+    val actionsState = actions.state.value
+    val openLocalPlaylistId = bridge.navigation.state.value.openLocalPlaylistId
     fun pushQueueMoves() {
         if (!inQueue || queueIndex < 0) return
         val size = bridge.playback.state.value.queue.size
@@ -140,6 +142,15 @@ private suspend fun buildSongMenu(
                 actions.requestDownloadQuality(songId)
                 downloadChosen()
             }
+            if (actionsState.canRematchMedia(songId) || !s.playable || s.restricted || s.fee || !actionsState.isMediaProviderAvailable(songId)) {
+                items += MenuEntry.Item(bridge.text("menu.rematchSong"), "swap_vert") {
+                    when {
+                        inQueue && queueIndex >= 0 -> actions.rematchQueueTrack(queueIndex)
+                        openLocalPlaylistId.isNotEmpty() -> actions.rematchLocalPlaylistTrack(openLocalPlaylistId, songId)
+                        else -> actions.rematchMedia(songId)
+                    }
+                }
+            }
             items += MenuEntry.Item(bridge.text("menu.copyLink"), "link") { actions.shareMedia(songId) }
         }
         SongKind.NeteaseSong -> {
@@ -183,6 +194,16 @@ private suspend fun buildSongMenu(
             items += MenuEntry.Item(bridge.text("menu.downloadSong"), "download") {
                 actions.requestDownloadQuality("netease:song:$songId")
                 downloadChosen()
+            }
+            val canonicalNetease = "netease:song:$songId"
+            if (actionsState.canRematchMedia(canonicalNetease) || !s.playable || s.restricted || s.fee || !actionsState.isMediaProviderAvailable(canonicalNetease)) {
+                items += MenuEntry.Item(bridge.text("menu.rematchSong"), "swap_vert") {
+                    when {
+                        inQueue && queueIndex >= 0 -> actions.rematchQueueTrack(queueIndex)
+                        openLocalPlaylistId.isNotEmpty() -> actions.rematchLocalPlaylistTrack(openLocalPlaylistId, canonicalNetease)
+                        else -> actions.rematchMedia(canonicalNetease)
+                    }
+                }
             }
             items += MenuEntry.Item(bridge.text("menu.copyLink"), "link") { actions.copySongLink(songId) }
         }

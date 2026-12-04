@@ -134,6 +134,7 @@ internal class ControllerPlaylistDetailBridge(private val core: ControllerBridge
     override fun commitSourcePlaylistOrder() = core.act { c.commitSourcePlaylistOrder() }
     override fun removeMediaManyFromCurrentPlaylist(idsText: String) =
         core.act { c.removeMediaManyFromCurrentPlaylist(idsText) }
+    override fun deduplicateCurrentPlaylist() = core.act { c.deduplicateCurrentPlaylist() }
 }
 
 /** [LocalPlaylistBridge] over the local playlist page. */
@@ -176,4 +177,7 @@ internal class ControllerLocalPlaylistBridge(private val core: ControllerBridge)
     override fun pickLocalPlaylistCover(playlistId: String) = core.act { c.pickLocalPlaylistCover(playlistId) }
     override fun clearLocalPlaylistCover(playlistId: String) = core.act { c.clearLocalPlaylistCover(playlistId) }
     override fun requestLocalPlaylistExport(playlistId: String) = core.act { c.requestLocalPlaylistExport(playlistId) }
+    override fun deduplicateLocalPlaylist(playlistId: String) = core.act { c.deduplicateLocalPlaylist(playlistId) }
+    override fun rematchLocalPlaylistUnavailable(playlistId: String) =
+        core.act { c.rematchLocalPlaylistUnavailable(playlistId) }
 }

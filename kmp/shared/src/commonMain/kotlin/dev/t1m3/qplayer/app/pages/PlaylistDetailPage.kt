@@ -297,6 +297,11 @@ fun PlaylistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
                                     bridge.playlistDetail.pickPlaylistCover()
                                 })
                             }
+                            if (detail.owned && hasSource && detail.canMutate && total > 1) {
+                                add(MenuEntry.Item(bridge.text("playlist.deduplicate"), "delete_sweep") {
+                                    bridge.playlistDetail.deduplicateCurrentPlaylist()
+                                })
+                            }
                             if (canDelete) {
                                 add(MenuEntry.Separator)
                                 add(MenuEntry.Item(bridge.text("common.delete"), "delete") { deleteOpen = true })

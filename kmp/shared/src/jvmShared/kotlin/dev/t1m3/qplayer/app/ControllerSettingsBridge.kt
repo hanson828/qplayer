@@ -8,6 +8,7 @@ import dev.t1m3.qplayer.app.bridge.SettingValue
 import dev.t1m3.qplayer.app.bridge.SettingsBridge
 import dev.t1m3.qplayer.app.bridge.SettingsState
 import dev.t1m3.qplayer.app.bridge.SettingsTransferState
+import dev.t1m3.qplayer.playlist.LibraryDataTransfer
 import dev.t1m3.qplayer.settings.SettingsCatalog
 import dev.t1m3.qplayer.settings.SettingsTransfer
 import kotlinx.coroutines.CancellationException
@@ -40,6 +41,8 @@ internal class ControllerSettingsBridge(
     override val state: StateFlow<SettingsState> = mutable.asStateFlow()
     private val transfer = MutableStateFlow(SettingsTransferState.Idle)
     override val transferState: StateFlow<SettingsTransferState> = transfer.asStateFlow()
+    private val libraryBackupBusyMutable = MutableStateFlow(false)
+    override val libraryBackupBusy: StateFlow<Boolean> = libraryBackupBusyMutable.asStateFlow()
     override val maxTransferPasswordLength: Int get() = SettingsTransfer.MAX_PASSWORD_LENGTH
     private var lockedDocument: SettingsTransfer.Document? = null // Owner thread only.
     private val fontFamilies = ListMapper<String, String> { it }
@@ -202,6 +205,59 @@ internal class ControllerSettingsBridge(
             }
         }
     }
+
+    override fun exportLibraryData() {
+        scope.launch {
+            if (libraryBackupBusyMutable.value) return@launch
+            libraryBackupBusyMutable.value = true
+            try {
+                val bytes = core.query { c.exportLibraryBackupJson() }
+                val write = host.pickSettingsExport("qplayer-library-backup.json").await() ?: return@launch
+                withContext(Dispatchers.IO) { write(bytes) }
+                libraryToast("exported")
+            } catch (_: IOException) {
+                libraryToast("ioError")
+            } catch (_: SecurityException) {
+                libraryToast("ioError")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: IllegalStateException) {
+                libraryToast("ioError")
+            } finally {
+                libraryBackupBusyMutable.value = false
+            }
+        }
+    }
+
+    override fun importLibraryData() {
+        scope.launch {
+            if (libraryBackupBusyMutable.value) return@launch
+            libraryBackupBusyMutable.value = true
+            try {
+                val open = host.pickSettingsImport().await() ?: return@launch
+                val data = withContext(Dispatchers.IO) { open().use(LibraryDataTransfer::read) }
+                val counts = core.query { c.importLibraryBackup(data) }
+                core.act {
+                    c.toast.set(core.text("settings.libraryBackup.imported", counts[0], counts[1]))
+                }
+            } catch (_: LibraryDataTransfer.InvalidDocument) {
+                libraryToast("invalid")
+            } catch (_: IOException) {
+                libraryToast("ioError")
+            } catch (_: SecurityException) {
+                libraryToast("ioError")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: IllegalStateException) {
+                libraryToast("ioError")
+            } finally {
+                libraryBackupBusyMutable.value = false
+            }
+        }
+    }
+
+    private fun libraryToast(key: String) =
+        core.act { c.toast.set(core.text("settings.libraryBackup.$key")) }
 
     private suspend fun runTransfer(block: suspend () -> Unit) {
         transfer.value = SettingsTransferState.Busy

@@ -58,4 +58,5 @@ interface PlaylistDetailBridge {
 
     /** @param idsText selected [SongItem.key]s joined by "\n" */
     fun removeMediaManyFromCurrentPlaylist(idsText: String)
+    fun deduplicateCurrentPlaylist()
 }

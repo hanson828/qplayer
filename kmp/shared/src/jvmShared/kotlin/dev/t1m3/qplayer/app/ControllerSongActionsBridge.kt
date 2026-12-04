@@ -20,6 +20,8 @@ internal class ControllerSongActionsBridge(private val core: ControllerBridge) :
     private var likeProvidersPlugins: List<PluginRow>? = null
     private var likeProvidersAccounts: List<SourceAccountRow>? = null
     private var likeProviders: Set<String> = emptySet()
+    private var matchProviders: Set<String> = emptySet()
+    private var streamProviders: Set<String> = emptySet()
 
     /** Owner thread, under the controller lock. */
     fun publish() {
@@ -37,11 +39,15 @@ internal class ControllerSongActionsBridge(private val core: ControllerBridge) :
             likeProviders = plugins.orEmpty()
                 .mapNotNull { row -> row?.id?.takeIf { it.isNotEmpty() && c.isMediaLikeable("$it:song:x") } }
                 .toSet()
+            matchProviders = c.matchSongProviderIds()
+            streamProviders = c.streamProviderIds()
         }
         mutable.value = SongActionsState(
             likedRevision = revision,
             likedIds = likedIds,
             likeProviders = likeProviders,
+            matchProviders = matchProviders,
+            streamProviders = streamProviders,
             downloadHelperEnabled = c.downloadHelperEnabled.peek() == true,
             downloadQualityOpen = c.downloadQualityOpen.peek() == true,
             downloadQualityTitle = c.downloadQualityTitle.peek().orEmpty(),
@@ -92,4 +98,8 @@ internal class ControllerSongActionsBridge(private val core: ControllerBridge) :
     override fun addMediaToNewLocalPlaylist(songMediaId: String) = core.act { c.addMediaToNewLocalPlaylist(songMediaId) }
     override fun addSongToNewLocalPlaylist(songId: Long) = core.act { c.addSongToNewLocalPlaylist(songId) }
     override fun addLocalFileToNewLocalPlaylist(filePath: String) = core.act { c.addLocalFileToNewLocalPlaylist(filePath) }
+    override fun rematchMedia(songMediaId: String) = core.act { c.rematchMedia(songMediaId) }
+    override fun rematchLocalPlaylistTrack(playlistId: String, songMediaId: String) =
+        core.act { c.rematchLocalPlaylistTrack(playlistId, songMediaId) }
+    override fun rematchQueueTrack(index: Int) = core.act { c.rematchQueueTrack(index) }
 }

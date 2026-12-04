@@ -20,6 +20,8 @@ data class SongActionsState(
     val likedRevision: Long = 0L,
     val likedIds: Set<String> = emptySet(),
     val likeProviders: Set<String> = emptySet(),
+    val matchProviders: Set<String> = emptySet(),
+    val streamProviders: Set<String> = emptySet(),
     val downloadHelperEnabled: Boolean = false,
     val downloadQualityOpen: Boolean = false,
     val downloadQualityTitle: String = "",
@@ -31,6 +33,19 @@ data class SongActionsState(
     fun isMediaLikeable(canonicalId: String): Boolean {
         val parts = canonicalId.split(':', limit = 3)
         return parts.size == 3 && parts[1] == "song" && parts[2].isNotEmpty() && parts[0] in likeProviders
+    }
+
+    /** True when another enabled provider advertises `matchSong` for cross-source rematching. */
+    fun canRematchMedia(canonicalId: String): Boolean {
+        if (matchProviders.isEmpty()) return false
+        val provider = canonicalId.substringBefore(':', "")
+        return matchProviders.any { it != provider }
+    }
+
+    /** True when the media id's owning provider is enabled with stream resolution. */
+    fun isMediaProviderAvailable(canonicalId: String): Boolean {
+        val provider = canonicalId.substringBefore(':', "")
+        return provider.isNotEmpty() && provider in streamProviders
     }
 }
 
@@ -91,4 +106,8 @@ interface SongActionsBridge {
     fun addMediaToNewLocalPlaylist(songMediaId: String)
     fun addSongToNewLocalPlaylist(songId: Long)
     fun addLocalFileToNewLocalPlaylist(filePath: String)
+
+    fun rematchMedia(songMediaId: String)
+    fun rematchLocalPlaylistTrack(playlistId: String, songMediaId: String)
+    fun rematchQueueTrack(index: Int)
 }

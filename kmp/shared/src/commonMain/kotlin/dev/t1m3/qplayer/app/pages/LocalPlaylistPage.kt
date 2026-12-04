@@ -37,6 +37,7 @@ import dev.t1m3.qplayer.app.bridge.LocalPlaylistSort
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.bridge.PlaylistSubscription
 import dev.t1m3.qplayer.app.bridge.SongItem
+import dev.t1m3.qplayer.app.bridge.SongKind
 import dev.t1m3.qplayer.app.components.ButtonType
 import dev.t1m3.qplayer.app.components.CoverImage
 import dev.t1m3.qplayer.app.components.EmptyState
@@ -357,6 +358,20 @@ fun LocalPlaylistPage(host: PageHost, modifier: Modifier = Modifier) {
                             if (transferAvailable) {
                                 add(MenuEntry.Item(bridge.text("playlist.local.export"), "file_upload") {
                                     bridge.localPlaylist.requestLocalPlaylistExport(playlistId)
+                                })
+                            }
+                            if (total > 1) {
+                                add(MenuEntry.Item(bridge.text("playlist.deduplicate"), "delete_sweep") {
+                                    bridge.localPlaylist.deduplicateLocalPlaylist(playlistId)
+                                })
+                            }
+                            val hasUnavailable = all.any {
+                                it.kind == SongKind.Media &&
+                                    (!it.playable || it.restricted || !actions.isMediaProviderAvailable(it.mediaId))
+                            }
+                            if (total > 0 && (actions.matchProviders.isNotEmpty() || hasUnavailable)) {
+                                add(MenuEntry.Item(bridge.text("playlist.rematchUnavailable"), "swap_vert") {
+                                    bridge.localPlaylist.rematchLocalPlaylistUnavailable(playlistId)
                                 })
                             }
                             addAll(coverEntries)
