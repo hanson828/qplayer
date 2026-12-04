@@ -135,6 +135,62 @@ fun LyricPage(
     val minFlingVelPx = with(density) { 650.dp.toPx() }
     val minFlingDistPx = with(density) { 24.dp.toPx() }
 
+    val dismissGesture = if (lyrics.lyricsOpen && !overlayPanelOpen) {
+        Modifier.pointerInput(motion, dismissSlopPx) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = true)
+                if (!canDismissDrag || motion.slide <= 0.1f) return@awaitEachGesture
+                val velocityTracker = VelocityTracker()
+                velocityTracker.addPosition(down.uptimeMillis, down.position)
+                var dragStarted = false
+                var startSlide = motion.slide
+                var totalDy = 0f
+                var dismissed = false
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!canDismissDrag) break
+                        if (!dragStarted && change.isConsumed) break
+                        velocityTracker.addPosition(change.uptimeMillis, change.position)
+                        if (!change.pressed) {
+                            if (dragStarted) {
+                                change.consume()
+                                val vy = velocityTracker.calculateVelocity().y
+                                val byDistance = motion.slide <= 0.72f
+                                val byVelocity = vy > minFlingVelPx && totalDy > minFlingDistPx
+                                if (byDistance || byVelocity) dismissed = true
+                            }
+                            break
+                        }
+                        val dx = change.position.x - down.position.x
+                        val dy = change.position.y - down.position.y
+                        if (!dragStarted) {
+                            if (abs(dx) > dismissSlopPx && abs(dx) > abs(dy)) break
+                            if (dy < -dismissSlopPx) break
+                            if (dy > dismissSlopPx && dy > abs(dx)) {
+                                dragStarted = true
+                                startSlide = motion.slide
+                                dragging = true
+                                change.consume()
+                            }
+                        } else {
+                            totalDy = (dy - dismissSlopPx).coerceAtLeast(0f)
+                            val dismissDistance = (size.height * 0.55f).coerceAtLeast(minFlingDistPx * 10f)
+                            motion.slide = (startSlide - totalDy / dismissDistance).coerceIn(0.01f, 1f)
+                            change.consume()
+                        }
+                    }
+                } finally {
+                    dragging = false
+                    if (dismissed) latestClose()
+                }
+            }
+        }
+    } else {
+        Modifier
+    }
+
     val input = when {
         lyrics.lyricsOpen -> Modifier.blockPointerInputBelow()
         shown -> LyricExitInput
@@ -145,57 +201,7 @@ fun LyricPage(
             Modifier
                 .fillMaxSize()
                 .lyricContainer(motion, viewport)
-                .pointerInput(motion, dismissSlopPx) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = true)
-                        if (!canDismissDrag || motion.slide <= 0.1f) return@awaitEachGesture
-                        val velocityTracker = VelocityTracker()
-                        velocityTracker.addPosition(down.uptimeMillis, down.position)
-                        var dragStarted = false
-                        var startSlide = motion.slide
-                        var totalDy = 0f
-                        var dismissed = false
-                        try {
-                            while (true) {
-                                val event = awaitPointerEvent(PointerEventPass.Main)
-                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                if (!canDismissDrag) break
-                                if (!dragStarted && change.isConsumed) break
-                                velocityTracker.addPosition(change.uptimeMillis, change.position)
-                                if (!change.pressed) {
-                                    if (dragStarted) {
-                                        change.consume()
-                                        val vy = velocityTracker.calculateVelocity().y
-                                        val byDistance = motion.slide <= 0.72f
-                                        val byVelocity = vy > minFlingVelPx && totalDy > minFlingDistPx
-                                        if (byDistance || byVelocity) dismissed = true
-                                    }
-                                    break
-                                }
-                                val dx = change.position.x - down.position.x
-                                val dy = change.position.y - down.position.y
-                                if (!dragStarted) {
-                                    if (abs(dx) > dismissSlopPx && abs(dx) > abs(dy)) break
-                                    if (dy < -dismissSlopPx) break
-                                    if (dy > dismissSlopPx && dy > abs(dx)) {
-                                        dragStarted = true
-                                        startSlide = motion.slide
-                                        dragging = true
-                                        change.consume()
-                                    }
-                                } else {
-                                    totalDy = (dy - dismissSlopPx).coerceAtLeast(0f)
-                                    val dismissDistance = (size.height * 0.55f).coerceAtLeast(minFlingDistPx * 10f)
-                                    motion.slide = (startSlide - totalDy / dismissDistance).coerceIn(0.01f, 1f)
-                                    change.consume()
-                                }
-                            }
-                        } finally {
-                            dragging = false
-                            if (dismissed) latestClose()
-                        }
-                    }
-                },
+                .then(dismissGesture),
         ) {
             // Keep the shared scene composed so it can prepare cover/text before opening.
             if (scene.interpolatesProgress || shown || lyrics.lyricsOpen) {
