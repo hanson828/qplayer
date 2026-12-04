@@ -47,6 +47,29 @@ internal fun SettingsBackupCard(bridge: PlayerBridge) {
 }
 
 @Composable
+internal fun LibraryBackupCard(bridge: PlayerBridge) {
+    val busy by bridge.settings.libraryBackupBusy.collectAsState()
+    CaptionedCard(bridge.text("settings.libraryBackup.title")) {
+        SettingRowFrame(
+            title = bridge.text("settings.libraryBackup.export"),
+            summary = bridge.text("settings.libraryBackup.description"),
+            icon = "upload_file",
+            indicator = "chevron_right",
+            rowEnabled = !busy,
+            onClick = bridge.settings::exportLibraryData,
+        )
+        SettingRowFrame(
+            title = bridge.text("settings.libraryBackup.import"),
+            icon = "download",
+            indicator = "chevron_right",
+            separator = true,
+            rowEnabled = !busy,
+            onClick = bridge.settings::importLibraryData,
+        )
+    }
+}
+
+@Composable
 internal fun SettingsBackupUnlockDialog(bridge: PlayerBridge) {
     val transfer by bridge.settings.transferState.collectAsState()
     val incorrect = transfer == SettingsTransferState.IncorrectPassword

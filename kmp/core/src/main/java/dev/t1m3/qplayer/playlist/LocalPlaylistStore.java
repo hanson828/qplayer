@@ -226,6 +226,65 @@ public final class LocalPlaylistStore {
         return copy(imported);
     }
 
+    /** Result of restoring playlists from a library backup. */
+    public static final class BackupImportResult {
+        public final int playlistsImported;
+        public final int tracksAdded;
+
+        BackupImportResult(int playlistsImported, int tracksAdded) {
+            this.playlistsImported = playlistsImported;
+            this.tracksAdded = tracksAdded;
+        }
+    }
+
+    /**
+     * Restore playlists from a full library backup. Playlists whose id matches an
+     * existing playlist merge missing tracks and subscriptions non-destructively;
+     * new playlists are inserted with their id (if valid and unused) and a unique name.
+     */
+    public synchronized BackupImportResult importBackup(List<LocalPlaylist> incoming) {
+        requireWritable();
+        if (incoming == null || incoming.isEmpty()) return new BackupImportResult(0, 0);
+        int playlistsImported = 0;
+        int tracksAdded = 0;
+        long now = System.currentTimeMillis();
+        for (LocalPlaylist candidate : incoming) {
+            if (candidate == null) continue;
+            LocalPlaylist copy = copy(candidate);
+            LocalPlaylist existing = LocalPlaylist.isLocalPlaylistId(copy.id) ? find(copy.id) : null;
+            copy.sanitize();
+            if (existing != null) {
+                int addedHere = 0;
+                for (PlaylistTrack track : copy.tracks) {
+                    if (existing.add(track)) addedHere++;
+                }
+                boolean subChanged = false;
+                for (PlaylistSubscription sub : copy.subscriptions) {
+                    if (existing.subscribe(sub)) subChanged = true;
+                }
+                if (addedHere > 0 || subChanged) {
+                    touch(existing);
+                    playlistsImported++;
+                    tracksAdded += addedHere;
+                }
+            } else {
+                if (!LocalPlaylist.isLocalPlaylistId(candidate.id) || find(candidate.id) != null) {
+                    copy.id = LocalPlaylist.newId();
+                } else {
+                    copy.id = candidate.id;
+                }
+                if (copy.createdAtMs == 0L) copy.createdAtMs = now;
+                copy.updatedAtMs = now;
+                copy.name = uniqueName(copy.name);
+                playlists.add(copy);
+                dirty = true;
+                playlistsImported++;
+                tracksAdded += copy.tracks.size();
+            }
+        }
+        return new BackupImportResult(playlistsImported, tracksAdded);
+    }
+
     /** Returns true only when the current state is durable. Failures remain retryable. */
     public synchronized boolean save() {
         if (readFailure != null) return false;

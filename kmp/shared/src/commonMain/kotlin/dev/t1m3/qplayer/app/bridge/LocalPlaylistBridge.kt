@@ -61,4 +61,6 @@ interface LocalPlaylistBridge {
     fun pickLocalPlaylistCover(playlistId: String)
     fun clearLocalPlaylistCover(playlistId: String)
     fun requestLocalPlaylistExport(playlistId: String)
+    fun deduplicateLocalPlaylist(playlistId: String)
+    fun rematchLocalPlaylistUnavailable(playlistId: String)
 }

@@ -155,6 +155,9 @@ fun SettingsPanel(
             key(group.id) { SettingGroup(group, settings, bridge) }
         }
 
-        if (category == "local") SettingsBackupCard(bridge)
+        if (category == "local") {
+            SettingsBackupCard(bridge)
+            LibraryBackupCard(bridge)
+        }
     }
 }

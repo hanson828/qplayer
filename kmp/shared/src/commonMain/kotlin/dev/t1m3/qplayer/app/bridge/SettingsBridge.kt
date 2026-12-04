@@ -76,12 +76,15 @@ interface SettingsBridge {
     val state: StateFlow<SettingsState>
 
     val transferState: StateFlow<SettingsTransferState>
+    val libraryBackupBusy: StateFlow<Boolean>
     val maxTransferPasswordLength: Int
     /** Password arrays are consumed and cleared by the bridge. Empty means plaintext export. */
     fun exportSettings(password: CharArray)
     fun importSettings()
     fun unlockSettings(password: CharArray)
     fun cancelSettingsImport()
+    fun exportLibraryData()
+    fun importLibraryData()
 
     /** Writes a setting; the core clamps, persists and applies it. */
     fun setValue(key: String, value: Boolean)

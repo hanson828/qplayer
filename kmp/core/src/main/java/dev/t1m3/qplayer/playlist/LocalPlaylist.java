@@ -141,6 +141,94 @@ public final class LocalPlaylist {
         return true;
     }
 
+    /**
+     * Canonical metadata key for cross-source deduplication: normalized lowercase title
+     * paired with sorted normalized artist tokens. Empty when the track has no title.
+     */
+    public static String normalizationKey(String title, String artist) {
+        String normTitle = normalizeText(title);
+        if (normTitle.isEmpty()) return "";
+        String normArtist = normalizeArtists(artist);
+        return normTitle + "\u0000" + normArtist;
+    }
+
+    private static String normalizeText(String value) {
+        if (value == null) return "";
+        String trimmed = value.trim().toLowerCase(java.util.Locale.ROOT);
+        if (trimmed.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(trimmed.length());
+        boolean space = false;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            if (Character.isWhitespace(ch)) {
+                if (!space) {
+                    sb.append(' ');
+                    space = true;
+                }
+            } else {
+                sb.append(ch);
+                space = false;
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String normalizeArtists(String artist) {
+        if (artist == null || artist.trim().isEmpty()) return "";
+        String[] parts = artist.split("[/、,&]");
+        List<String> tokens = new ArrayList<>(parts.length);
+        for (String part : parts) {
+            String normalized = normalizeText(part);
+            if (!normalized.isEmpty()) tokens.add(normalized);
+        }
+        if (tokens.isEmpty()) return "";
+        java.util.Collections.sort(tokens);
+        return String.join("/", tokens);
+    }
+
+    /**
+     * Remove duplicate tracks (exact mediaId or matching normalized title+artist),
+     * keeping the first occurrence in stored order.
+     *
+     * @return the number of removed duplicate tracks
+     */
+    public int deduplicate() {
+        if (tracks.size() <= 1) return 0;
+        Set<String> seenIds = new HashSet<>();
+        Set<String> seenMeta = new HashSet<>();
+        List<PlaylistTrack> kept = new ArrayList<>(tracks.size());
+        for (PlaylistTrack track : tracks) {
+            if (track == null || !track.valid()) continue;
+            if (!seenIds.add(track.mediaId)) continue;
+            String metaKey = normalizationKey(track.title, track.artist);
+            if (!metaKey.isEmpty() && !seenMeta.add(metaKey)) continue;
+            kept.add(track);
+        }
+        int removed = tracks.size() - kept.size();
+        if (removed > 0) tracks = kept;
+        return removed;
+    }
+
+    /**
+     * Replace the entry matching {@code oldMediaId} in place with {@code replacement}.
+     * If {@code replacement.mediaId} is already present elsewhere in the playlist, the old
+     * entry is removed instead of creating a duplicate.
+     */
+    public boolean replaceTrack(String oldMediaId, PlaylistTrack replacement) {
+        if (oldMediaId == null || oldMediaId.isEmpty() || replacement == null || !replacement.valid()) {
+            return false;
+        }
+        int oldIndex = indexOf(oldMediaId);
+        if (oldIndex < 0) return false;
+        int existingIndex = indexOf(replacement.mediaId);
+        if (existingIndex >= 0 && existingIndex != oldIndex) {
+            tracks.remove(oldIndex);
+        } else {
+            tracks.set(oldIndex, replacement);
+        }
+        return true;
+    }
+
     public PlaylistSubscription subscription(String sourcePlaylistId) {
         if (sourcePlaylistId == null || sourcePlaylistId.isEmpty()) return null;
         for (PlaylistSubscription subscription : subscriptions) {
