@@ -9,7 +9,7 @@ plugins {
     alias(libs.plugins.nucleus)
 }
 
-val appVersion = providers.gradleProperty("qplayer.version").filter { it.isNotEmpty() }.orElse("3.1.1-dev").get()
+val appVersion = providers.gradleProperty("qplayer.version").filter { it.isNotEmpty() }.orElse("3.2.2").get()
 val macOs = System.getProperty("os.name").startsWith("Mac")
 
 kotlin {
