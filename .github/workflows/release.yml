@@ -5,146 +5,133 @@ on:
     tags: ['v*']
   workflow_dispatch:
     inputs:
-      platform:
-        description: Platform to build (artifacts only)
-        required: true
-        default: all
-        type: choice
-        options: [all, android, linux, windows, macos]
       source_tag:
-        description: Optional version tag to build using this workflow (artifacts only)
+        description: Optional version tag to build (artifacts only)
         required: false
         type: string
-      rebuild_from_dispatch_ref:
-        description: Build one platform from this ref using source_tag only as the version (artifacts only)
-        required: false
-        default: false
-        type: boolean
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   ANDROID_ABIS: arm64-v8a armeabi-v7a x86 x86_64
 
 concurrency:
-  group: release-${{ github.event_name }}-${{ github.ref }}-${{ inputs.platform || 'all' }}-${{ inputs.source_tag || 'event' }}
+  group: release-${{ github.event_name }}-${{ github.ref }}-${{ inputs.source_tag || 'event' }}
 
 jobs:
-  plan:
+  build-android:
+    name: Build Android (perf)
     if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    outputs:
-      targets: ${{ steps.select.outputs.targets }}
-      version: ${{ steps.select.outputs.version }}
-      asset_prefix: ${{ steps.select.outputs.asset_prefix }}
-      source_ref: ${{ steps.select.outputs.source_ref }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: kmp
+        shell: bash
     steps:
-      - id: select
-        name: Select targets and release version
+      - id: meta
+        name: Resolve release metadata
+        shell: bash
+        working-directory: .
         env:
-          PLATFORM: ${{ inputs.platform || 'all' }}
           SOURCE_TAG: ${{ inputs.source_tag }}
-          REBUILD: ${{ inputs.rebuild_from_dispatch_ref || false }}
         run: |
-          version=
-          source_ref=
           tag="$SOURCE_TAG"
-          if [[ "$REBUILD" == true ]]; then
-            if [[ -z "$tag" || "$PLATFORM" == all ]]; then
-              echo '::error::A recovery build requires source_tag and one platform'
-              exit 1
-            fi
-            source_ref="$GITHUB_SHA"
-          elif [[ -n "$tag" ]]; then
+          source_ref=
+          if [[ -n "$tag" ]]; then
             source_ref="refs/tags/$tag"
           elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
             tag="$GITHUB_REF_NAME"
           fi
+          version=
+          base_version=
           if [[ -n "$tag" ]]; then
             number='(0|[1-9][0-9]*)'
             if [[ ! "$tag" =~ ^v${number}\.${number}\.${number}(-[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?$ ]]; then
-              echo '::error::Expected a tag such as v3.0.0 or v3.0.0-rc.1'
+              echo '::error::Expected a tag such as v3.2.2-perf or v3.2.2'
               exit 1
             fi
             version=${tag#v}
-          fi
-          targets=$(jq -cn --arg platform "$PLATFORM" '[
-            {platform:"android", runner:"ubuntu-latest", artifact:"android"},
-            {platform:"linux", runner:"ubuntu-22.04", artifact:"linux-x64"},
-            {platform:"windows", runner:"windows-latest", artifact:"windows-x64"},
-            {platform:"macos", runner:"macos-15", artifact:"macos-arm64"}
-          ] | map(select($platform == "all" or .platform == $platform)) | select(length > 0)')
-          if [[ -z "$targets" ]]; then
-            echo "::error::Unknown platform: $PLATFORM"
-            exit 1
+            base_version=${version%-perf}
+            asset_name="QPlayer-v${version}-android-coexist.apk"
+          else
+            asset_name="QPlayer-dev-${GITHUB_SHA:0:7}-android-coexist.apk"
           fi
           {
             echo "version=$version"
-            echo "targets=$targets"
+            echo "base_version=$base_version"
             echo "source_ref=$source_ref"
-            echo "asset_prefix=QPlayer-${version:-dev-${GITHUB_SHA:0:7}}"
+            echo "asset_name=$asset_name"
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v5
-        if: github.event_name == 'push' || inputs.platform != 'android' || inputs.rebuild_from_dispatch_ref
         with:
-          ref: ${{ steps.select.outputs.source_ref }}
-          fetch-depth: 0
+          ref: ${{ steps.meta.outputs.source_ref }}
+          fetch-depth: ${{ github.event_name == 'push' && 0 || 1 }}
           persist-credentials: false
 
-      - name: Verify recovery build base
-        if: inputs.rebuild_from_dispatch_ref
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platforms;android-37.2 build-tools;37.0.0
+
+      - name: Build Android perf APK
         env:
-          SOURCE_TAG: ${{ inputs.source_tag }}
+          BASE_VERSION: ${{ steps.meta.outputs.base_version }}
         run: |
-          if ! git merge-base --is-ancestor "refs/tags/$SOURCE_TAG" HEAD; then
-            echo '::error::The selected ref must include the source_tag release commit'
+          ./gradlew --no-daemon --console=plain :androidApp:assemblePerf \
+            "-Pqplayer.version=$BASE_VERSION" "-Pqplayer.androidBuildNumber=$GITHUB_RUN_NUMBER"
+
+      - name: Verify and stage Android perf APK
+        env:
+          ASSET_NAME: ${{ steps.meta.outputs.asset_name }}
+        run: |
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          apk_in="androidApp/build/outputs/apk/perf/androidApp-perf.apk"
+          if [[ ! -s "$apk_in" ]]; then
+            echo "::error::Missing built APK at $apk_in"
             exit 1
           fi
+          actual_abis=$("$tools/aapt" dump badging "$apk_in" |
+            awk -F"'" '/^native-code:/ { for (i = 2; i <= NF; i += 2) print $i }' | LC_ALL=C sort -u)
+          expected_abis=$(tr ' ' '\n' <<< "$ANDROID_ABIS" | LC_ALL=C sort -u)
+          if [[ "$actual_abis" != "$expected_abis" ]]; then
+            echo "::error::Expected Android ABIs: $ANDROID_ABIS. Found: ${actual_abis//$'\n'/ }"
+            exit 1
+          fi
+          glyph=font/material_symbols_rounded.ttf
+          if ! unzip -p "$apk_in" "assets/composeResources/dev.t1m3.qplayer.app.resources/$glyph" |
+            cmp -s - "shared/src/commonMain/composeResources/$glyph"; then
+            echo '::error::The Android APK is missing the shared Material Symbols font or contains a different copy'
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$apk_in" "dist/$ASSET_NAME"
 
-      - name: Prepare the corresponding FFmpeg source
-        if: github.event_name == 'push' || inputs.platform != 'android'
-        env:
-          ASSET_PREFIX: ${{ steps.select.outputs.asset_prefix }}
-        run: |
-          recipe=kmp/desktopAudio/src/main/native/FFmpeg.cmake
-          version=$(awk '$1 == "set(ffmpeg_version" {sub(/\)$/, "", $2); print $2}' "$recipe")
-          checksum=$(awk '$1 == "set(ffmpeg_sha256" {sub(/\)$/, "", $2); print $2}' "$recipe")
-          [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ && "$checksum" =~ ^[a-f0-9]{64}$ ]]
-          tmp=$(mktemp -d)
-          trap 'rm -rf -- "$tmp"' EXIT
-          source_dir="ffmpeg-$version"
-          curl --fail --silent --show-error --location \
-            "https://ffmpeg.org/releases/$source_dir.tar.xz" -o "$tmp/upstream.tar.xz"
-          printf '%s  %s\n' "$checksum" "$tmp/upstream.tar.xz" | sha256sum --check
-          tar -xJf "$tmp/upstream.tar.xz" -C "$tmp"
-          cp "$recipe" "$tmp/$source_dir/QPlayer-FFmpeg.cmake"
-          cp kmp/desktopAudio/src/main/native/FFmpeg-NOTICE.txt "$tmp/$source_dir/"
-          tar -C "$tmp" -cf - "$source_dir" | xz -1 > "$RUNNER_TEMP/$ASSET_PREFIX-ffmpeg-source.tar.xz"
-
-      - uses: actions/upload-artifact@v6
-        if: github.event_name == 'workflow_dispatch' && inputs.platform != 'android'
-        with:
-          name: ${{ steps.select.outputs.asset_prefix }}-ffmpeg-source
-          path: ${{ runner.temp }}/${{ steps.select.outputs.asset_prefix }}-ffmpeg-source.tar.xz
-          if-no-files-found: error
-
-      - name: Prepare a tagged release and attach FFmpeg source
+      - name: Publish GitHub Release asset
         if: github.event_name == 'push'
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-          ASSET_PREFIX: ${{ steps.select.outputs.asset_prefix }}
+          ASSET_NAME: ${{ steps.meta.outputs.asset_name }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if ! gh release view "$RELEASE_TAG" --json isDraft >/dev/null; then
+          if ! gh release view "$RELEASE_TAG" --json id >/dev/null 2>&1; then
             tag="refs/tags/$RELEASE_TAG"
             previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$tag^" 2>/dev/null ||
               git rev-list --first-parent --max-parents=0 "$tag")
             notes="$RUNNER_TEMP/qplayer-release-notes.md"
+            : > "$notes"
             if [[ "$(git cat-file -t "$tag")" == tag ]]; then
               git cat-file tag "$tag" | sed '1,/^$/d; /^-----BEGIN .* SIGNATURE-----$/,$d' > "$notes"
             fi
@@ -160,336 +147,24 @@ jobs:
                 }
               ' > "$notes"
             fi
-            printf '\n桌面版使用 [FFmpeg](https://ffmpeg.org/) 提供的库，许可为 [LGPL 2.1 或更高版本](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html)。[下载对应源码与构建参数](%s/%s/releases/download/%s/%s-ffmpeg-source.tar.xz)。\n' \
-              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$ASSET_PREFIX" >> "$notes"
             printf '\n**Full Changelog**: %s/%s/compare/%s...%s\n' \
               "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$previous" "$RELEASE_TAG" >> "$notes"
-            gh release create "$RELEASE_TAG" --verify-tag --draft --prerelease --latest=false \
-              --title "$RELEASE_TAG" --notes-file "$notes"
-          fi
-          asset="$ASSET_PREFIX-ffmpeg-source.tar.xz"
-          existing=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[] | select(.state == "uploaded" and .size > 0) | .name')
-          if ! grep -Fxq "$asset" <<< "$existing"; then
-            gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/$asset" --clobber
-          fi
-
-  build:
-    name: Build ${{ matrix.artifact }}
-    needs: plan
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: write
-    timeout-minutes: ${{ matrix.platform == 'macos' && 75 || 45 }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.targets) }}
-    defaults:
-      run:
-        working-directory: kmp
-        shell: bash
-    env:
-      QPLAYER_VERSION: ${{ needs.plan.outputs.version }}
-      ASSET_PREFIX: ${{ needs.plan.outputs.asset_prefix }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.plan.outputs.source_ref }}
-          submodules: ${{ matrix.platform != 'android' }}
-          persist-credentials: false
-
-      - id: jdk
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - uses: gradle/actions/setup-gradle@v5
-
-      - name: Set up Android SDK
-        if: matrix.platform == 'android'
-        uses: android-actions/setup-android@v4
-        with:
-          packages: platforms;android-37.2 build-tools;37.0.0
-
-      - name: Build Android APK
-        if: matrix.platform == 'android'
-        run: |
-          ./gradlew --no-daemon --console=plain :androidApp:assembleRelease \
-            "-Pqplayer.version=$QPLAYER_VERSION" "-Pqplayer.androidBuildNumber=$GITHUB_RUN_NUMBER"
-
-      - name: Sign and verify Android APK
-        if: matrix.platform == 'android'
-        env:
-          QPLAYER_KEYSTORE_BASE64: ${{ secrets.QPLAYER_KEYSTORE_BASE64 }}
-          QPLAYER_STORE_PASSWORD: ${{ secrets.QPLAYER_STORE_PASSWORD }}
-          QPLAYER_KEY_ALIAS: ${{ secrets.QPLAYER_KEY_ALIAS }}
-          QPLAYER_KEY_PASSWORD: ${{ secrets.QPLAYER_KEY_PASSWORD }}
-          # Public signing certificate fingerprint from the v2.3.1 release APK.
-          ANDROID_RELEASE_CERT_SHA256: 631396c7dae147eae9055157d4361c5b4c70cc05f87af0715dfd67b0446f7c34
-        run: |
-          : "${QPLAYER_KEYSTORE_BASE64:?Missing Android release keystore}"
-          : "${QPLAYER_STORE_PASSWORD:?Missing Android keystore password}"
-          : "${QPLAYER_KEY_ALIAS:?Missing Android signing key alias}"
-          : "${QPLAYER_KEY_PASSWORD:?Missing Android signing key password}"
-          tmp=$(mktemp -d)
-          trap 'rm -rf -- "$tmp"' EXIT
-          printf '%s' "$QPLAYER_KEYSTORE_BASE64" | base64 -d > "$tmp/release.jks"
-          tools="$ANDROID_HOME/build-tools/37.0.0"
-          mkdir -p dist
-          "$tools/zipalign" -P 16 4 androidApp/build/outputs/apk/release/androidApp-release-unsigned.apk "$tmp/aligned.apk"
-          actual_abis=$("$tools/aapt" dump badging "$tmp/aligned.apk" |
-            awk -F"'" '/^native-code:/ { for (i = 2; i <= NF; i += 2) print $i }' | LC_ALL=C sort -u)
-          expected_abis=$(tr ' ' '\n' <<< "$ANDROID_ABIS" | LC_ALL=C sort -u)
-          if [[ "$actual_abis" != "$expected_abis" ]]; then
-            echo "::error::Expected Android ABIs: $ANDROID_ABIS. Found: ${actual_abis//$'\n'/ }"
-            exit 1
-          fi
-          glyph=font/material_symbols_rounded.ttf
-          if ! unzip -p "$tmp/aligned.apk" "assets/composeResources/dev.t1m3.qplayer.app.resources/$glyph" |
-            cmp -s - "shared/src/commonMain/composeResources/$glyph"; then
-            echo '::error::The Android APK is missing the shared Material Symbols font or contains a different copy'
-            exit 1
-          fi
-          apk="dist/$ASSET_PREFIX-android-universal.apk"
-          "$tools/apksigner" sign --ks "$tmp/release.jks" --ks-key-alias "$QPLAYER_KEY_ALIAS" \
-            --ks-pass env:QPLAYER_STORE_PASSWORD --key-pass env:QPLAYER_KEY_PASSWORD \
-            --v4-signing-enabled false --out "$apk" "$tmp/aligned.apk"
-          if ! "$tools/apksigner" verify --print-certs "$apk" |
-            awk -v expected="$ANDROID_RELEASE_CERT_SHA256" '
-              /certificate SHA-256 digest:/ { found = 1; if ($NF != expected) mismatch = 1 }
-              END { exit (!found || mismatch) }
-            '; then
-            echo '::error::APK signature does not match the published Android release certificate'
-            exit 1
-          fi
-
-      - name: Select Xcode for macOS native packaging
-        if: matrix.platform == 'macos'
-        run: |
-          export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
-          xcodebuild -version
-          printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
-
-      - name: Set up desktop GraalVM
-        if: matrix.platform != 'android'
-        uses: graalvm/setup-graalvm@v1
-        with:
-          distribution: graalvm-community
-          version: '25.4.4.1.1'
-          java-version: '25'
-          check-for-updates: 'false'
-          native-image-job-reports: 'false'
-
-      - name: Set up Node.js for native installers
-        if: matrix.platform == 'linux' || matrix.platform == 'macos'
-        uses: actions/setup-node@v5
-        with:
-          node-version: '24'
-          package-manager-cache: false
-
-      - name: Install Linux WebView and packaging dependencies
-        if: matrix.platform == 'linux'
-        run: |
-          sudo apt-get update --error-on=any
-          sudo apt-get install -y --no-install-recommends \
-            cmake pkg-config build-essential nasm zlib1g-dev libgtk-3-dev libwebkit2gtk-4.1-dev libfuse2
-
-      - name: Set up Windows C++ toolchain
-        if: matrix.platform == 'windows'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Set up MSYS2 for FFmpeg
-        if: matrix.platform == 'windows'
-        id: msys2
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MSYS
-          install: make nasm diffutils
-
-      - name: Install WebView2 SDK
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        run: |
-          $version = '1.0.2592.51'
-          $sdkRoot = Join-Path $env:RUNNER_TEMP 'webview2-sdk'
-          nuget install Microsoft.Web.WebView2 -Version $version -OutputDirectory $sdkRoot -NonInteractive -Source https://api.nuget.org/v3/index.json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "WEBVIEW2_SDK=$sdkRoot\Microsoft.Web.WebView2.$version" >> $env:GITHUB_ENV
-          'CMAKE_GENERATOR=Ninja' >> $env:GITHUB_ENV
-
-      - name: Set up Inno Setup
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        run: |
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (!(Test-Path -LiteralPath $iscc -PathType Leaf)) {
-            choco install innosetup -y --no-progress
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          if (!(Test-Path -LiteralPath $iscc -PathType Leaf)) { throw 'Inno Setup 6 compiler not found' }
-          "QPLAYER_ISCC=$iscc" >> $env:GITHUB_ENV
-
-      - name: Build and stage Linux or macOS packages
-        if: matrix.platform == 'linux' || matrix.platform == 'macos'
-        env:
-          QPLAYER_JAVA21_HOME: ${{ steps.jdk.outputs.path }}
-          TARGET_PLATFORM: ${{ matrix.artifact }}
-          MACOSX_DEPLOYMENT_TARGET: '13.0'
-        run: |
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            tasks=(:desktopApp:packageGraalvmDeb :desktopApp:packageGraalvmAppImage)
-          else
-            tasks=(:desktopApp:packageGraalvmDmg)
-          fi
-          ./gradlew --no-daemon --console=plain -Dorg.gradle.java.installations.fromEnv=QPLAYER_JAVA21_HOME \
-            "-Pqplayer.version=$QPLAYER_VERSION" "${tasks[@]}"
-          shopt -s nullglob
-          mkdir -p dist
-          stage() {
-            local extension=$1
-            local files=(desktopApp/build/compose/binaries/main/graalvm-*/*."$extension")
-            if [[ ${#files[@]} != 1 || ! -s "${files[0]}" ]]; then
-              echo "::error::Expected one nonempty .$extension package"
-              return 1
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              gh release create "$RELEASE_TAG" --verify-tag --prerelease --latest=false \
+                --title "QPlayer $RELEASE_TAG (KMP 个人性能预览版 / 可共存)" --notes-file "$notes"
+            else
+              gh release create "$RELEASE_TAG" --verify-tag \
+                --title "QPlayer $RELEASE_TAG (KMP 个人性能版 / 可共存)" --notes-file "$notes"
             fi
-            cp "${files[0]}" "dist/$ASSET_PREFIX-$TARGET_PLATFORM.$extension"
-          }
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            stage deb
-            stage AppImage
-          else
-            app=desktopApp/build/compose/binaries/main/graalvm-app/QPlayer.app
-            xcrun otool -l "$app/Contents/MacOS/qplayer" |
-              awk '$1 == "path" && $2 == "@executable_path/." { found = 1 } END { exit !found }'
-            codesign --verify --deep --strict "$app"
-            stage dmg
-            hdiutil verify "dist/$ASSET_PREFIX-$TARGET_PLATFORM.dmg"
-          fi
-
-      - name: Smoke-test startup from the macOS disk image
-        if: matrix.platform == 'macos'
-        run: |
-          dmg="$PWD/dist/$ASSET_PREFIX-${{ matrix.artifact }}.dmg"
-          smoke=$(mktemp -d "$RUNNER_TEMP/qplayer-smoke.XXXXXX")
-          mkdir "$smoke/mount"
-          pid=
-          cleanup() {
-            if [[ -n "$pid" ]]; then
-              kill -KILL "$pid" 2>/dev/null || true
-              wait "$pid" 2>/dev/null || true
-            fi
-            hdiutil detach "$smoke/mount" >/dev/null || true
-          }
-          hdiutil attach -readonly -nobrowse -mountpoint "$smoke/mount" "$dmg"
-          trap cleanup EXIT
-          cd "$smoke"
-          "$smoke/mount/QPlayer.app/Contents/MacOS/qplayer" \
-            "-Dqplayer.data.dir=$smoke/profile" "-Dqplayer.logs=$smoke/logs" > "$smoke/console.log" 2>&1 &
-          pid=$!
-          for ((i = 0; i < 60; i++)); do
-            if ! kill -0 "$pid" 2>/dev/null; then break; fi
-            if grep -q "startup first frame ready" "$smoke/logs/latest.log" 2>/dev/null; then
-              cleanup
-              trap - EXIT
-              exit 0
-            fi
-            sleep 1
-          done
-          cat "$smoke/console.log"
-          echo "::error::The packaged macOS application did not render its first frame"
-          exit 1
-
-      - name: Build and stage Windows packages
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        env:
-          QPLAYER_JAVA21_HOME: ${{ steps.jdk.outputs.path }}
-          QPLAYER_MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
-        run: |
-          .\gradlew.bat --no-daemon --console=plain '-Dorg.gradle.java.installations.fromEnv=QPLAYER_JAVA21_HOME' `
-            "-Pqplayer.version=$env:QPLAYER_VERSION" :desktopApp:createGraalvmNativeDistributable
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $app = 'desktopApp/build/compose/binaries/main/graalvm-app/QPlayer'
-          if (!(Test-Path "$app/qplayer.exe" -PathType Leaf)) { throw 'Native QPlayer executable not found' }
-          $dist = (New-Item -ItemType Directory -Path dist -Force).FullName
-          $stem = "${env:ASSET_PREFIX}-windows-x64"
-          $version = if ($env:QPLAYER_VERSION) { $env:QPLAYER_VERSION } else { '3.2.2' }
-          Compress-Archive -Path $app -DestinationPath "$dist/$stem-portable.zip" -CompressionLevel Fastest
-          & $env:QPLAYER_ISCC "/DAppVersion=$version" "/O$dist" "/F$stem-setup" 'desktopApp/windows/qplayer.iss'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Verify Windows upgrades the existing installation
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        run: |
-          $version = if ($env:QPLAYER_VERSION) { $env:QPLAYER_VERSION } else { '3.2.2' }
-          ./desktopApp/windows/verify-upgrade.ps1 -Version $version `
-            -Installer "dist/${env:ASSET_PREFIX}-windows-x64-setup.exe" `
-            -Application 'desktopApp/build/compose/binaries/main/graalvm-app/QPlayer/qplayer.exe'
-
-      - name: Publish this platform as soon as it passes
-        if: github.event_name == 'push'
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          shopt -s nullglob
-          assets=(dist/*)
-          if ((${#assets[@]} == 0)); then
-            echo "::error::No staged platform assets"
-            exit 1
           fi
           existing=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[] | select(.state == "uploaded" and .size > 0) | .name')
-          pending=()
-          for asset in "${assets[@]}"; do
-            [[ -s "$asset" ]]
-            if ! grep -Fxq "${asset##*/}" <<< "$existing"; then
-              pending+=("$asset")
-            fi
-          done
-          if ((${#pending[@]})); then
-            # Only replace incomplete uploads; completed assets were excluded above.
-            gh release upload "$RELEASE_TAG" "${pending[@]}" --clobber
-          fi
-          if [[ $(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft) == true ]]; then
-            gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
+          if ! grep -Fxq "$ASSET_NAME" <<< "$existing"; then
+            gh release upload "$RELEASE_TAG" "dist/$ASSET_NAME" --clobber
           fi
 
       - uses: actions/upload-artifact@v6
         if: github.event_name == 'workflow_dispatch'
         with:
-          name: ${{ env.ASSET_PREFIX }}-${{ matrix.artifact }}
+          name: ${{ steps.meta.outputs.asset_name }}
           path: kmp/dist/*
           if-no-files-found: error
-
-  promote:
-    if: github.event_name == 'push' && !contains(github.ref_name, '-')
-    needs: [plan, build]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      RELEASE_TAG: ${{ github.ref_name }}
-      ASSET_PREFIX: ${{ needs.plan.outputs.asset_prefix }}
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - name: Promote the complete stable release
-        run: |
-          release=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG")
-          existing=$(jq -r '.assets[] | select(.state == "uploaded" and .size > 0) | .name' <<< "$release")
-          for suffix in android-universal.apk linux-x64.deb linux-x64.AppImage macos-arm64.dmg \
-            windows-x64-portable.zip windows-x64-setup.exe ffmpeg-source.tar.xz; do
-            if ! grep -Fxq "$ASSET_PREFIX-$suffix" <<< "$existing"; then
-              echo "::error::Missing $ASSET_PREFIX-$suffix"
-              exit 1
-            fi
-          done
-          if [[ $(jq -r .prerelease <<< "$release") == true ]]; then
-            id=$(jq -r .id <<< "$release")
-            gh api -X PATCH "repos/$GH_REPO/releases/$id" -F prerelease=false -f make_latest=legacy >/dev/null
-          fi
