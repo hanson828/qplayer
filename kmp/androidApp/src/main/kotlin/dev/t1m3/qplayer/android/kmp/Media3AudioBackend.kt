@@ -45,6 +45,24 @@ class Media3AudioBackend(context: Context) : AudioBackend {
     private val thread = HandlerThread("qplayer-audio").apply { start() }
     private val handler = Handler(thread.looper)
     private val httpFactory = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
+
+    // Player-thread state (initialized before `player` so construction observes valid defaults).
+    private var startPending = false
+    private var externallyPaused = false
+    private var playbackSpeed = 1.0f
+    private var eqPreset = 0
+    private var loudnessGainMb = 0
+    private var audioSessionId = C.AUDIO_SESSION_ID_UNSET
+    private var equalizer: Equalizer? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
+
+    @Volatile private var onComplete: Runnable? = null
+    @Volatile private var onStarted: Runnable? = null
+    @Volatile private var onPaused: Runnable? = null
+    @Volatile private var onResumed: Runnable? = null
+    @Volatile private var onError: Runnable? = null
+    @Volatile private var released = false
+
     private val listener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (isPlaying && startPending) {
@@ -118,23 +136,6 @@ class Media3AudioBackend(context: Context) : AudioBackend {
                 }
             }
     }
-
-    // Player-thread state.
-    private var startPending = false
-    private var externallyPaused = false
-    private var playbackSpeed = 1.0f
-    private var eqPreset = 0
-    private var loudnessGainMb = 0
-    private var audioSessionId = C.AUDIO_SESSION_ID_UNSET
-    private var equalizer: Equalizer? = null
-    private var loudnessEnhancer: LoudnessEnhancer? = null
-
-    @Volatile private var onComplete: Runnable? = null
-    @Volatile private var onStarted: Runnable? = null
-    @Volatile private var onPaused: Runnable? = null
-    @Volatile private var onResumed: Runnable? = null
-    @Volatile private var onError: Runnable? = null
-    @Volatile private var released = false
 
     override fun play(source: String, startMs: Long) = play(source, emptyMap(), startMs)
 

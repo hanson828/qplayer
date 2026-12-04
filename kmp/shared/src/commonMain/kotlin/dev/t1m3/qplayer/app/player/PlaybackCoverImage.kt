@@ -224,12 +224,7 @@ internal fun PlaybackCoverImage(
             .lyricCoverTarget(lyricMotion, scale, vinyl, blend)
             .then(swipeInput)
             .graphicsLayer {
-                val tx = if (swipeDragging.value) swipeDragPx.floatValue else swipeSettle.value
-                translationX = tx
-                if (tx != 0f) {
-                    val maxShift = (size.width * 0.45f).coerceAtLeast(1f)
-                    alpha = 1f - 0.35f * (abs(tx) / maxShift).coerceIn(0f, 1f)
-                }
+                translationX = if (swipeDragging.value) swipeDragPx.floatValue else swipeSettle.value
             }
             .graphicsLayer {
                 val s = scale()
@@ -240,15 +235,20 @@ internal fun PlaybackCoverImage(
         contentAlignment = Alignment.Center,
     ) {
         val w = maxWidth
+        val maxShiftPx = with(density) { (w * 0.45f).toPx() }.coerceAtLeast(1f)
+        val swipeAlpha: () -> Float = {
+            val tx = if (swipeDragging.value) swipeDragPx.floatValue else swipeSettle.value
+            if (tx == 0f) 1f else 1f - 0.35f * (abs(tx) / maxShiftPx).coerceIn(0f, 1f)
+        }
         if (!vinyl) {
             val shape = RoundedCornerShape(radius)
             Box(Modifier.requiredSize(w + 96.dp)
-                .graphicsLayer { alpha = shadowAlpha() }
+                .graphicsLayer { alpha = shadowAlpha() * swipeAlpha() }
                 .padding(48.dp)
                 .dropShadow(shape, CoverShadow))
             CoverImage(
                 source = source,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().graphicsLayer { alpha = swipeAlpha() },
                 radius = radius,
                 icon = icon,
                 iconSize = iconSize,
@@ -258,8 +258,19 @@ internal fun PlaybackCoverImage(
             return@BoxWithConstraints
         }
         // Soft circular drop under the disc.
-        Box(Modifier.offset(y = 4.dp).requiredSize(w + 10.dp).background(Color(0x66000000), CircleShape))
-        Box(Modifier.fillMaxSize().graphicsLayer { rotationZ = rotation }, contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.offset(y = 4.dp)
+                .requiredSize(w + 10.dp)
+                .graphicsLayer { alpha = swipeAlpha() }
+                .background(Color(0x66000000), CircleShape),
+        )
+        Box(
+            Modifier.fillMaxSize().graphicsLayer {
+                rotationZ = rotation
+                alpha = swipeAlpha()
+            },
+            contentAlignment = Alignment.Center,
+        ) {
             Box(
                 Modifier
                     .fillMaxSize()
