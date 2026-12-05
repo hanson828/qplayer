@@ -16,6 +16,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
@@ -31,18 +32,22 @@ import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
+import dev.t1m3.qplayer.app.components.collectDerived
 import dev.t1m3.qplayer.app.shell.NoticeStackState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.coroutines.coroutineContext
 
 @Composable
 internal fun LyricBackdrop(bridge: PlayerBridge, scene: LyricScene, motion: LyricMotion) {
-    val playback by bridge.playback.state.collectAsState()
+    val playback by bridge.playback.state.collectDerived { it.copy(positionMs = 0L) }
     val lyrics by bridge.lyrics.state.collectAsState()
     val shown by remember(motion) { derivedStateOf { motion.slide > 0.001f } }
-    val frozen by remember(motion) { derivedStateOf { motion.slide > 0.001f && motion.slide < 0.999f } }
+    val frozen by remember(motion, lyrics.temperaOpen) {
+        derivedStateOf { (motion.slide > 0.001f && motion.slide < 0.999f) || lyrics.temperaOpen }
+    }
     val viewport = remember { LyricAnchor() }
     Box(Modifier.fillMaxSize().lyricContainer(motion, viewport)) {
         scene.backdrop(playback, bridge, lyrics.lyricsOpen || shown, frozen)
@@ -74,7 +79,7 @@ fun LyricPage(
     onCloseRequested: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val playback by bridge.playback.state.collectAsState()
+    val playback by bridge.playback.state.collectDerived { it.copy(positionMs = 0L) }
     val lyrics by bridge.lyrics.state.collectAsState()
     val settings by bridge.settings.state.collectAsState()
     val system by bridge.system.state.collectAsState()
@@ -83,37 +88,49 @@ fun LyricPage(
         (lyrics.lyricsOpen || lyrics.temperaOpen) && playback.playing && settings.bool(KeepAwakeKey),
     )
 
-    var dragging by remember { mutableStateOf(false) }
+    val dragState = remember { mutableStateOf(false) }
     var overlayPanelOpen by remember { mutableStateOf(false) }
     LaunchedEffect(lyrics.lyricsOpen) {
         if (!lyrics.lyricsOpen) {
-            dragging = false
+            dragState.value = false
             overlayPanelOpen = false
         }
     }
-    LaunchedEffect(lyrics.lyricsOpen, motion, dragging) {
-        if (dragging && lyrics.lyricsOpen) return@LaunchedEffect
+    LaunchedEffect(lyrics.lyricsOpen, motion) {
         val target = if (lyrics.lyricsOpen) 1f else 0f
         val durationScale = coroutineContext[MotionDurationScale]
-        if (durationScale?.scaleFactor == 0f) {
-            motion.slide = target
-            return@LaunchedEffect
-        }
-        var previous = 0L
-        while (motion.slide != target) {
-            withFrameNanos { now ->
-                val scale = durationScale?.scaleFactor ?: 1f
-                val frames = if (previous == 0L) 0.5f else ((now - previous) / 16_666_667f).coerceIn(0f, 2f)
-                val next = if (scale == 0f) target else target + (motion.slide - target) * 0.82f.pow(frames / scale)
-                motion.slide = if (abs(next - target) < 0.002f) target else next
-                previous = now
+        while (true) {
+            if (dragState.value && lyrics.lyricsOpen) {
+                snapshotFlow { dragState.value }.first { !it }
+                continue
+            }
+            if (motion.slide == target) {
+                if (!lyrics.lyricsOpen) break
+                snapshotFlow { dragState.value }.first { it }
+                continue
+            }
+            if (durationScale?.scaleFactor == 0f) {
+                motion.slide = target
+                continue
+            }
+            var previous = 0L
+            while (motion.slide != target && !(dragState.value && lyrics.lyricsOpen)) {
+                withFrameNanos { now ->
+                    if (dragState.value && lyrics.lyricsOpen) return@withFrameNanos
+                    val scale = durationScale?.scaleFactor ?: 1f
+                    val frames = if (previous == 0L) 0.5f else ((now - previous) / 16_666_667f).coerceIn(0f, 2f)
+                    val next = if (scale == 0f) target else target + (motion.slide - target) * 0.82f.pow(frames / scale)
+                    motion.slide = if (abs(next - target) < 0.002f) target else next
+                    previous = now
+                }
             }
         }
     }
     if (!scene.interpolatesProgress) {
+        val positionMs by bridge.playback.state.collectDerived { it.positionMs }
         SideEffect {
             motion.progress = if (playback.durationMs > 0) {
-                (playback.positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f)
+                (positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f)
             } else 0f
         }
     }
@@ -132,6 +149,13 @@ fun LyricPage(
     val viewConfig = LocalViewConfiguration.current
     val canDismissDrag by rememberUpdatedState(lyrics.lyricsOpen && !overlayPanelOpen)
     val latestClose by rememberUpdatedState(onCloseRequested)
+    // Safe-zone margins keep swipe-down out of system pull-down / edge-back / nav-bar regions
+    // even when immersive mode drops system.insets.top to 0.
+    val insets = system.insets
+    val topSafePx by rememberUpdatedState(with(density) { (insets.top.dp + 24.dp).coerceAtLeast(56.dp).toPx() })
+    val bottomSafePx by rememberUpdatedState(with(density) { (insets.bottom.dp + 16.dp).coerceAtLeast(36.dp).toPx() })
+    val leftSafePx by rememberUpdatedState(with(density) { (insets.left.dp + 16.dp).coerceAtLeast(28.dp).toPx() })
+    val rightSafePx by rememberUpdatedState(with(density) { (insets.right.dp + 16.dp).coerceAtLeast(28.dp).toPx() })
     // Exceed LyricColumn's 12 dp drag threshold so unconsumed Main-pass events never steal lyric scrolling.
     val dismissSlopPx = maxOf(viewConfig.touchSlop, with(density) { 16.dp.toPx() })
     val minFlingVelPx = with(density) { 650.dp.toPx() }
@@ -141,11 +165,19 @@ fun LyricPage(
         Modifier.pointerInput(motion, dismissSlopPx) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = true)
+                if (
+                    down.position.y < topSafePx ||
+                    down.position.y > size.height - bottomSafePx ||
+                    down.position.x < leftSafePx ||
+                    down.position.x > size.width - rightSafePx
+                ) {
+                    return@awaitEachGesture
+                }
                 if (!canDismissDrag || motion.slide <= 0.1f) return@awaitEachGesture
                 val velocityTracker = VelocityTracker()
                 velocityTracker.addPosition(down.uptimeMillis, down.position)
                 var dragStarted = false
-                var startSlide = motion.slide
+                var startP = lyricEase(motion.slide)
                 var totalDy = 0f
                 var dismissed = false
                 try {
@@ -172,19 +204,20 @@ fun LyricPage(
                             if (dy < -dismissSlopPx) break
                             if (dy > dismissSlopPx && dy > abs(dx)) {
                                 dragStarted = true
-                                startSlide = motion.slide
-                                dragging = true
+                                startP = lyricEase(motion.slide)
+                                dragState.value = true
                                 change.consume()
                             }
                         } else {
                             totalDy = (dy - dismissSlopPx).coerceAtLeast(0f)
                             val dismissDistance = (size.height * 0.55f).coerceAtLeast(minFlingDistPx * 10f)
-                            motion.slide = (startSlide - totalDy / dismissDistance).coerceIn(0.01f, 1f)
+                            val targetP = (startP - totalDy / dismissDistance).coerceIn(0.01f, 1f)
+                            motion.slide = inverseLyricEase(targetP)
                             change.consume()
                         }
                     }
                 } finally {
-                    dragging = false
+                    dragState.value = false
                     if (dismissed) latestClose()
                 }
             }
@@ -211,7 +244,6 @@ fun LyricPage(
             }
             if (shown) LyricCoverFlight(viewport, Modifier.matchParentSize())
             if (overlayWarm || overlayVisible) {
-                val insets = system.insets
                 CompositionLocalProvider(LocalLyricInteractive provides lyrics.lyricsOpen) {
                     LyricOverlay(
                         bridge = bridge,
