@@ -3409,13 +3409,14 @@ public final class PlayerController {
     /** Notice when the current track enters its natural end window. The render pump
      *  only detects this boundary; once started, the independent fade clock above
      *  always carries the ramp to its exact target. */
-    private void tickFade() {
+    private void tickFade(long pos) {
         if (!fadeEnabled) return;
         if (isFadeRunning()) return;
-        if (fadeOutDoneForTrack || !backend.isPlaying()) return;
-        long dur = backend.duration();
+        if (fadeOutDoneForTrack) return;
+        long dur = durationMs.peek();
+        if (dur <= 0) dur = backend.duration();
         if (dur <= 0) return;
-        long remaining = dur - backend.position();
+        long remaining = dur - pos;
         float speed = Math.max(0.5f, playbackSpeed);
         long triggerWindowMs = Math.round(fadeDurationMs * speed);
         if (remaining >= 0 && remaining <= triggerWindowMs) {
@@ -3446,13 +3447,13 @@ public final class PlayerController {
             }
         }
         long now = System.currentTimeMillis();
-        tickFade();
         if (now - lastPositionPush >= 200L) {
             lastPositionPush = now;
             if (backend.isPlaying()) {
                 long pos = backend.position();
                 positionMs.set(pos);
                 updateLyricIndex(pos - LyricConfig.instance.offsetMs.getValue());
+                tickFade(pos);
             }
         }
         // Rebuild the debug log text only while the overlay is open. Otherwise every
@@ -7251,6 +7252,11 @@ public final class PlayerController {
      */
     private void requestPluginStream(MediaId id, String level, long request, Track track,
                                      long expectedCoverRevision) {
+        requestPluginStream(id, level, request, track, expectedCoverRevision, true);
+    }
+
+    private void requestPluginStream(MediaId id, String level, long request, Track track,
+                                     long expectedCoverRevision, boolean allowCrossSourceFallback) {
         final String requestedLevel = level == null || level.isEmpty() ? "standard" : level;
         pluginProviders
                 .resolveStream(id, requestedLevel)
@@ -7270,7 +7276,7 @@ public final class PlayerController {
                                                         "plugin {} resolve failed at {}, retrying at standard",
                                                         id.provider(), requestedLevel);
                                                 requestPluginStream(id, "standard", request, track,
-                                                        expectedCoverRevision);
+                                                        expectedCoverRevision, allowCrossSourceFallback);
                                                 return;
                                             }
                                             completePluginResolution(
@@ -7279,7 +7285,8 @@ public final class PlayerController {
                                                     id,
                                                     stream,
                                                     error,
-                                                    expectedCoverRevision);
+                                                    expectedCoverRevision,
+                                                    allowCrossSourceFallback);
                                         }));
     }
 
@@ -7290,13 +7297,62 @@ public final class PlayerController {
             StreamDescriptor stream,
             Throwable error,
             long expectedCoverRevision) {
+        completePluginResolution(request, track, id, stream, error, expectedCoverRevision, true);
+    }
+
+    private void completePluginResolution(
+            long request,
+            Track track,
+            MediaId id,
+            StreamDescriptor stream,
+            Throwable error,
+            long expectedCoverRevision,
+            boolean allowCrossSourceFallback) {
         if (!playbackSession.accepts(request, track)) return;
         playbackSession.resolving = false;
         if (error != null || stream == null || stream.url == null || stream.url.isEmpty()) {
-            Logger.warn(
-                    "plugin {} stream resolve failed: {}",
-                    id.provider(),
-                    error != null ? safeMessage(error) : "empty URL");
+            String reason = error != null ? safeMessage(error) : "empty URL";
+            if (allowCrossSourceFallback) {
+                List<String> candidates = crossSourcePlaybackCandidates(id.provider());
+                if (!candidates.isEmpty()) {
+                    playbackSession.resolving = true;
+                    Logger.info(
+                            "plugin {} stream resolve failed ({}), trying cross-source fallback ({})",
+                            id.provider(), reason, candidates);
+                    matchTrackAcrossProviders(track, candidates)
+                            .whenComplete((matched, matchErr) -> onMain(() -> {
+                                if (!playbackSession.accepts(request, track)) return;
+                                MediaId fallbackId = null;
+                                if (matchErr == null && matched != null && matched.id != null && !matched.id.isEmpty()) {
+                                    try {
+                                        fallbackId = MediaId.parse(matched.id);
+                                    } catch (IllegalArgumentException ignored) {
+                                        fallbackId = null;
+                                    }
+                                }
+                                if (fallbackId != null && !fallbackId.provider().equals(id.provider())) {
+                                    Logger.info(
+                                            "cross-source fallback {} -> {}: {}",
+                                            id.provider(), fallbackId.provider(), track.title);
+                                    requestPluginStream(
+                                            fallbackId,
+                                            "standard",
+                                            request,
+                                            track,
+                                            expectedCoverRevision,
+                                            false);
+                                } else {
+                                    playbackSession.resolving = false;
+                                    Logger.warn(
+                                            "plugin {} stream resolve failed and cross-source fallback found no match: {}",
+                                            id.provider(), reason);
+                                    skipUnplayable(track, I18n.tr("toast.play.pluginStreamFailed"));
+                                }
+                            }));
+                    return;
+                }
+            }
+            Logger.warn("plugin {} stream resolve failed: {}", id.provider(), reason);
             skipUnplayable(track, I18n.tr("toast.play.pluginStreamFailed"));
             return;
         }
@@ -7557,6 +7613,19 @@ public final class PlayerController {
             }
             return new int[]{playlistResult.playlistsImported, offsetsApplied};
         }
+    }
+
+    private List<String> crossSourcePlaybackCandidates(String excludedProvider) {
+        String primary = pluginRegistry.primaryProvider();
+        List<String> candidates = new ArrayList<>();
+        for (PluginManifest manifest : pluginManager.enabledProviders()) {
+            if (!manifest.capabilitySet().contains(ProviderCapability.MATCH_SONG)) continue;
+            if (!manifest.capabilitySet().contains(ProviderCapability.RESOLVE_STREAM)) continue;
+            if (excludedProvider != null && excludedProvider.equals(manifest.id)) continue;
+            if (manifest.id.equals(primary)) candidates.add(0, manifest.id);
+            else candidates.add(manifest.id);
+        }
+        return candidates;
     }
 
     private List<String> rematchCandidatesExcluding(String excludedProvider) {
