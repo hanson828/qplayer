@@ -1,5 +1,12 @@
 package dev.t1m3.qplayer.app.pages
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -122,94 +129,107 @@ fun RecentPlaybackPage(host: PageHost, modifier: Modifier = Modifier) {
         val listInset = max(0.dp, gutter - 12.dp)
         val topInset = Ui.headerHeight + tabBarHeight
 
-        if (tab == RecentTab.History) {
-            val blockHeight = if (compact) 76.dp else 88.dp
-            val contentY = with(density) { historyListState.contentY.toDp() }
-            val blockProgress = ((contentY - 16.dp) / 28.dp).coerceIn(0f, 1f)
+        val blockHeight = if (compact) 76.dp else 88.dp
+        val contentY = with(density) { historyListState.contentY.toDp() }
+        val blockProgress = ((contentY - 16.dp) / 28.dp).coerceIn(0f, 1f)
+        val headerThresholdPx = with(density) { 1.dp.toPx() }
+        val historyElevated = historyListState.contentY > headerThresholdPx
+        val statsElevated = statsListState.firstVisibleItemIndex > 0 ||
+            statsListState.firstVisibleItemScrollOffset > headerThresholdPx.toInt()
 
-            VirtualSongList(
-                bridge = bridge,
-                songs = rows,
-                modifier = Modifier
-                    .padding(top = topInset, start = listInset, end = listInset)
-                    .fillMaxSize(),
-                state = historyListState,
-                header = if (emptyHistory) null else {
-                    {
-                        Row(Modifier.fillMaxWidth().height(blockHeight)) {
-                            TitleCaption(
-                                title,
-                                bridge.text("common.songCount", rows.size),
-                                compact,
-                                Modifier.weight(1f).padding(start = 12.dp, end = Ui.space3),
-                            )
-                            GlyphIconButton("shuffle", ::shufflePlay, type = IconButtonType.FilledTonal)
-                            Spacer(Modifier.width(Ui.space2))
-                            MiuixButton(
-                                text = bridge.text("list.playAll"),
-                                onClick = ::playAll,
-                                modifier = Modifier.height(Ui.iconButton),
-                                icon = "play_arrow",
-                                type = ButtonType.Filled,
-                                cornerRadius = Ui.radiusFull,
-                            )
-                            Spacer(Modifier.width(12.dp))
-                        }
+        AnimatedContent(
+            targetState = tab,
+            modifier = Modifier.fillMaxSize(),
+            transitionSpec = {
+                val forward = targetState.ordinal > initialState.ordinal
+                (fadeIn(tween(Ui.motionBase, easing = Ui.easeEnter)) +
+                    slideInHorizontally(tween(Ui.motionBase, easing = Ui.easeEnter)) {
+                        if (forward) it / 8 else -it / 8
+                    }) togetherWith
+                    (fadeOut(tween(Ui.motionFast, easing = Ui.easeLeave)) +
+                        slideOutHorizontally(tween(Ui.motionFast, easing = Ui.easeLeave)) {
+                            if (forward) -it / 8 else it / 8
+                        })
+            },
+            label = "Recent tab",
+        ) { activeTab ->
+            if (activeTab == RecentTab.History) {
+                Box(Modifier.fillMaxSize()) {
+                    VirtualSongList(
+                        bridge = bridge,
+                        songs = rows,
+                        modifier = Modifier
+                            .padding(top = topInset, start = listInset, end = listInset)
+                            .fillMaxSize(),
+                        state = historyListState,
+                        header = if (emptyHistory) null else {
+                            {
+                                Row(Modifier.fillMaxWidth().height(blockHeight)) {
+                                    TitleCaption(
+                                        title,
+                                        bridge.text("common.songCount", rows.size),
+                                        compact,
+                                        Modifier.weight(1f).padding(start = 12.dp, end = Ui.space3),
+                                    )
+                                    GlyphIconButton("shuffle", ::shufflePlay, type = IconButtonType.FilledTonal)
+                                    Spacer(Modifier.width(Ui.space2))
+                                    MiuixButton(
+                                        text = bridge.text("list.playAll"),
+                                        onClick = ::playAll,
+                                        modifier = Modifier.height(Ui.iconButton),
+                                        icon = "play_arrow",
+                                        type = ButtonType.Filled,
+                                        cornerRadius = Ui.radiusFull,
+                                    )
+                                    Spacer(Modifier.width(12.dp))
+                                }
+                            }
+                        },
+                        headerHeight = if (emptyHistory) 0.dp else blockHeight,
+                        bottomContentInset = host.bottomContentInset,
+                        highlightCurrent = true,
+                        onActivated = { i -> rows.getOrNull(i)?.let { bridge.localLibrary.playHistoryTrack(it.mediaId) } },
+                    )
+
+                    if (emptyHistory) {
+                        EmptyState(
+                            icon = "history",
+                            title = bridge.text("recent.empty.title"),
+                            message = bridge.text("recent.empty.desc"),
+                            modifier = Modifier
+                                .padding(top = topInset, bottom = host.bottomContentInset)
+                                .fillMaxSize(),
+                        )
                     }
-                },
-                headerHeight = if (emptyHistory) 0.dp else blockHeight,
-                bottomContentInset = host.bottomContentInset,
-                highlightCurrent = true,
-                onActivated = { i -> rows.getOrNull(i)?.let { bridge.localLibrary.playHistoryTrack(it.mediaId) } },
-            )
 
-            if (emptyHistory) {
-                EmptyState(
-                    icon = "history",
-                    title = bridge.text("recent.empty.title"),
-                    message = bridge.text("recent.empty.desc"),
-                    modifier = Modifier
-                        .padding(top = topInset, bottom = host.bottomContentInset)
-                        .fillMaxSize(),
+                    ScrollToTopFab(
+                        historyListState,
+                        Modifier.align(Alignment.BottomEnd).padding(end = gutter, bottom = 16.dp + host.bottomContentInset),
+                    )
+                }
+            } else {
+                ListeningStatsView(
+                    bridge = bridge,
+                    stats = stats,
+                    loading = statsLoading,
+                    compact = compact,
+                    gutter = gutter,
+                    topInset = topInset,
+                    bottomInset = host.bottomContentInset,
+                    listState = statsListState,
+                    onPlayTrack = { canonicalId -> bridge.localLibrary.playHistoryTrack(canonicalId) },
                 )
             }
+        }
 
-            ScrollToTopFab(
-                historyListState,
-                Modifier.align(Alignment.BottomEnd).padding(end = gutter, bottom = 16.dp + host.bottomContentInset),
-            )
-
-            Box(Modifier.align(Alignment.TopStart)) {
-                RouteHeader(
-                    title = title,
-                    onBack = host::popPage,
-                    titleOpacity = if (emptyHistory) 1f else blockProgress,
-                    elevated = historyListState.contentY > with(density) { 1.dp.toPx() },
-                )
-            }
-        } else {
-            val statsElevated = statsListState.firstVisibleItemIndex > 0 ||
-                statsListState.firstVisibleItemScrollOffset > with(density) { 1.dp.toPx() }.toInt()
-
-            ListeningStatsView(
-                bridge = bridge,
-                stats = stats,
-                loading = statsLoading,
-                compact = compact,
-                gutter = gutter,
-                topInset = topInset,
-                bottomInset = host.bottomContentInset,
-                listState = statsListState,
-                onPlayTrack = { canonicalId -> bridge.localLibrary.playHistoryTrack(canonicalId) },
-            )
-
-            Box(Modifier.align(Alignment.TopStart)) {
-                RouteHeader(
-                    title = title,
-                    onBack = host::popPage,
-                    titleOpacity = 1f,
-                    elevated = statsElevated,
-                ) {
+        Box(Modifier.align(Alignment.TopStart)) {
+            RouteHeader(
+                title = title,
+                onBack = host::popPage,
+                titleOpacity = if (tab == RecentTab.Stats || emptyHistory) 1f else blockProgress,
+                elevated = if (tab == RecentTab.History) historyElevated else statsElevated,
+            ) {
+                if (tab == RecentTab.Stats) {
                     GlyphIconButton(
                         "refresh",
                         onClick = { bridge.localLibrary.loadListeningStats() },

@@ -1,5 +1,12 @@
 package dev.t1m3.qplayer.app.pages
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import dev.t1m3.qplayer.app.components.ScrollBarLazyColumn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -210,6 +217,11 @@ fun ArtistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
                             SongRow(
                                 bridge = bridge,
                                 song = song,
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = tween(Ui.motionFast, easing = Ui.easeEnter),
+                                    fadeOutSpec = tween(Ui.motionFast, easing = Ui.easeLeave),
+                                    placementSpec = tween(Ui.motionBase, easing = Ui.easeEnter),
+                                ),
                                 onClick = { bridge.artistAlbum.playArtistAllSong(realIndex) },
                                 highlighted = currentMediaId.isNotEmpty() && song.key == currentMediaId,
                                 contentInset = gutter,
@@ -219,7 +231,13 @@ fun ArtistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
                         item(key = "songsNoMatches", contentType = "empty") {
                             NoMatchesText(
                                 bridge,
-                                Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 20.dp),
+                                Modifier
+                                    .animateItem(
+                                        fadeInSpec = tween(Ui.motionFast, easing = Ui.easeEnter),
+                                        fadeOutSpec = tween(Ui.motionFast, easing = Ui.easeLeave),
+                                    )
+                                    .fillMaxWidth()
+                                    .padding(horizontal = gutter, vertical = 20.dp),
                             )
                         }
                     }
@@ -332,85 +350,109 @@ fun ArtistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
                             }
                         }
                     }
-                    if (activeTab == 0 && (allSongs.isNotEmpty() || artist.supportsAllSongs)) {
-                        items(pageSongCount, key = { "pageSong${pageSongStart + it}" }, contentType = { "song" }) { offset ->
-                            val realIndex = pageSongStart + offset
-                            val song = allSongs[realIndex]
-                            SongRow(
-                                bridge = bridge,
-                                song = song,
-                                onClick = { bridge.artistAlbum.playArtistAllSong(realIndex) },
-                                highlighted = currentMediaId.isNotEmpty() && song.key == currentMediaId,
-                                contentInset = gutter,
-                            )
-                        }
-                        if (songsTotalPages > 1 || artist.songsHasMore || artist.songsLoadingMore) {
-                            item(key = "songsPagination", contentType = "pagination") {
-                                Row(
-                                    Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 14.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    MiuixButton(
-                                        text = bridge.text("artist.prevPage"),
-                                        onClick = {
-                                            pendingNextPage = false
-                                            songsPage = maxOf(0, currentSongsPage - 1)
-                                        },
-                                        icon = "chevron_left",
-                                        type = ButtonType.FilledTonal,
-                                        enabled = currentSongsPage > 0,
-                                        cornerRadius = Ui.radiusFull,
-                                    )
-                                    BasicText(
-                                        text = if (artist.songsLoadingMore) {
-                                            bridge.text("artist.loadingMore")
-                                        } else {
-                                            bridge.text("artist.pageIndicator", currentSongsPage + 1, songsTotalPages)
-                                        },
-                                        style = uiText(Ui.textCallout, color = Ui.colors.textSecondary),
-                                        maxLines = 1,
-                                    )
-                                    MiuixButton(
-                                        text = bridge.text(if (allSongs.isEmpty() && !artist.songsLoadingMore) {
-                                            "common.retry"
-                                        } else "artist.nextPage"),
-                                        onClick = {
-                                            if (allSongs.isEmpty() && artist.songsHasMore) {
-                                                bridge.artistAlbum.loadMoreArtistSongs()
-                                            } else if (currentSongsPage + 1 < songsLoadedPages) {
-                                                songsPage = currentSongsPage + 1
-                                            } else if (artist.songsHasMore) {
-                                                pendingNextPage = true
-                                                bridge.artistAlbum.loadMoreArtistSongs()
+                    if ((allSongs.isNotEmpty() || artist.supportsAllSongs) || albumCount > 0) {
+                        item(key = "artistTabContent", contentType = "tabContent") {
+                            AnimatedContent(
+                                targetState = activeTab,
+                                modifier = Modifier.fillMaxWidth().animateItem(
+                                    fadeInSpec = tween(Ui.motionFast, easing = Ui.easeEnter),
+                                    fadeOutSpec = tween(Ui.motionFast, easing = Ui.easeLeave),
+                                    placementSpec = tween(Ui.motionBase, easing = Ui.easeEnter),
+                                ),
+                                transitionSpec = {
+                                    val forward = targetState > initialState
+                                    (fadeIn(tween(Ui.motionBase, easing = Ui.easeEnter)) +
+                                        slideInHorizontally(tween(Ui.motionBase, easing = Ui.easeEnter)) {
+                                            if (forward) it / 10 else -it / 10
+                                        }) togetherWith
+                                        (fadeOut(tween(Ui.motionFast, easing = Ui.easeLeave)) +
+                                            slideOutHorizontally(tween(Ui.motionFast, easing = Ui.easeLeave)) {
+                                                if (forward) -it / 10 else it / 10
+                                            })
+                                },
+                                label = "Artist tab",
+                            ) { currentTab ->
+                                Column(Modifier.fillMaxWidth()) {
+                                    if (currentTab == 0 && (allSongs.isNotEmpty() || artist.supportsAllSongs)) {
+                                        for (offset in 0 until pageSongCount) {
+                                            val realIndex = pageSongStart + offset
+                                            val song = allSongs[realIndex]
+                                            SongRow(
+                                                bridge = bridge,
+                                                song = song,
+                                                onClick = { bridge.artistAlbum.playArtistAllSong(realIndex) },
+                                                highlighted = currentMediaId.isNotEmpty() && song.key == currentMediaId,
+                                                contentInset = gutter,
+                                            )
+                                        }
+                                        if (songsTotalPages > 1 || artist.songsHasMore || artist.songsLoadingMore) {
+                                            Row(
+                                                Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 14.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                MiuixButton(
+                                                    text = bridge.text("artist.prevPage"),
+                                                    onClick = {
+                                                        pendingNextPage = false
+                                                        songsPage = maxOf(0, currentSongsPage - 1)
+                                                    },
+                                                    icon = "chevron_left",
+                                                    type = ButtonType.FilledTonal,
+                                                    enabled = currentSongsPage > 0,
+                                                    cornerRadius = Ui.radiusFull,
+                                                )
+                                                BasicText(
+                                                    text = if (artist.songsLoadingMore) {
+                                                        bridge.text("artist.loadingMore")
+                                                    } else {
+                                                        bridge.text("artist.pageIndicator", currentSongsPage + 1, songsTotalPages)
+                                                    },
+                                                    style = uiText(Ui.textCallout, color = Ui.colors.textSecondary),
+                                                    maxLines = 1,
+                                                )
+                                                MiuixButton(
+                                                    text = bridge.text(if (allSongs.isEmpty() && !artist.songsLoadingMore) {
+                                                        "common.retry"
+                                                    } else "artist.nextPage"),
+                                                    onClick = {
+                                                        if (allSongs.isEmpty() && artist.songsHasMore) {
+                                                            bridge.artistAlbum.loadMoreArtistSongs()
+                                                        } else if (currentSongsPage + 1 < songsLoadedPages) {
+                                                            songsPage = currentSongsPage + 1
+                                                        } else if (artist.songsHasMore) {
+                                                            pendingNextPage = true
+                                                            bridge.artistAlbum.loadMoreArtistSongs()
+                                                        }
+                                                    },
+                                                    icon = "chevron_right",
+                                                    type = ButtonType.FilledTonal,
+                                                    enabled = !artist.songsLoadingMore &&
+                                                        (currentSongsPage + 1 < songsLoadedPages || artist.songsHasMore),
+                                                    cornerRadius = Ui.radiusFull,
+                                                )
                                             }
-                                        },
-                                        icon = "chevron_right",
-                                        type = ButtonType.FilledTonal,
-                                        enabled = !artist.songsLoadingMore &&
-                                            (currentSongsPage + 1 < songsLoadedPages || artist.songsHasMore),
-                                        cornerRadius = Ui.radiusFull,
-                                    )
+                                        } else {
+                                            Spacer(Modifier.height(24.dp))
+                                        }
+                                    } else if (currentTab == 1 && albumCount > 0) {
+                                        val rows = (albumCount + cols - 1) / cols
+                                        for (r in 0 until rows) {
+                                            AlbumGridRow(r, cols, albumCount, tile, gap, gutter) { i ->
+                                                val album = albums[i]
+                                                AlbumCard(
+                                                    bridge = bridge,
+                                                    album = album,
+                                                    tile = tile,
+                                                    onClick = { bridge.navigation.openMediaAlbum(album.id) },
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.height(16.dp))
+                                    }
                                 }
                             }
-                        } else {
-                            item(key = "songsEnd") { Spacer(Modifier.height(24.dp)) }
                         }
-                    }
-                    if (activeTab == 1 && albumCount > 0) {
-                        val rows = (albumCount + cols - 1) / cols
-                        items(rows, key = { "albums$it" }, contentType = { "albumRow" }) { r ->
-                            AlbumGridRow(r, cols, albumCount, tile, gap, gutter) { i ->
-                                val album = albums[i]
-                                AlbumCard(
-                                    bridge = bridge,
-                                    album = album,
-                                    tile = tile,
-                                    onClick = { bridge.navigation.openMediaAlbum(album.id) },
-                                )
-                            }
-                        }
-                        item(key = "albumsEnd") { Spacer(Modifier.height(16.dp)) }
                     }
                 }
             }
