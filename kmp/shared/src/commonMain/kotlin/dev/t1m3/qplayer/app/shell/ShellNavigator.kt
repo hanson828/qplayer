@@ -411,13 +411,13 @@ class ShellNavigator(
 
     /**
      * Idle prewarm: builds the lazy destinations one at a time, a beat apart, starting
-     * 900 ms after launch, and never inside a transition.
+     * after cold-start launch and overlay prewarm settle, and never inside a transition.
      */
     suspend fun runPrewarm() {
-        delay(900)
+        delay(2800)
         var step = 0
         while (true) {
-            delay(260)
+            delay(450)
             if (motion.isRunning() || transitionActive || pendingLoadIndex >= 0) continue
             step++
             when (step) {

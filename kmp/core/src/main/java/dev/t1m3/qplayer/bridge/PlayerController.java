@@ -942,12 +942,32 @@ public final class PlayerController {
         }
     }
 
+    private volatile boolean startupStateInitialized = false;
+
     public PlayerController(AudioBackend backend, MetadataReader metadataReader) {
-        this(backend, metadataReader, NeteaseClient.INSTANCE);
+        this(backend, metadataReader, NeteaseClient.INSTANCE, false);
     }
 
     public PlayerController(
             AudioBackend backend, MetadataReader metadataReader, NeteaseClient netease) {
+        this(backend, metadataReader, netease, false);
+    }
+
+    /**
+     * Constructs the controller without blocking the caller on disk IO or plugin startup.
+     * Hosts using an owner loop must call {@link #finishDeferredInit()} on the owner thread
+     * before loading settings or pumping state.
+     */
+    public static PlayerController createDeferred(
+            AudioBackend backend, MetadataReader metadataReader) {
+        return new PlayerController(backend, metadataReader, NeteaseClient.INSTANCE, true);
+    }
+
+    private PlayerController(
+            AudioBackend backend,
+            MetadataReader metadataReader,
+            NeteaseClient netease,
+            boolean deferInit) {
         this.backend = backend;
         this.metadataReader = metadataReader;
         this.netease = netease;
@@ -1024,27 +1044,42 @@ public final class PlayerController {
             // (expired VIP link, region lock, etc.). Non-netease or already-retried
             // tracks fall through to autoAdvance.
 
-            worker.submit(this::loadSearchHistory);
-            loadLyricOffsets();
-            mediaMetaIndex.load();
-            mediaPlaylistCacheIndex.load();
-
-            diskCache.loadActivelyCached();
-            pluginManager.startEnabled();
-            loadQueue();
-            playbackHistoryStore.setOnChanged(() -> onMain(this::playbackHistoryResourcesChanged));
-            listeningStatsStore.load();
-            loadPlaybackHistory();
-
-            // LocalPlaylistStore owns the old custom-playlist file migration.
-            localPlaylistStore.load();
-            publishLocalPlaylists();
-            saveLocalPlaylists();
-            myPlaylistOrderStore.load();
-            librarySortMode.set(myPlaylistOrderStore.mode());
-            legacySourceMigrationAvailable.set(detectLegacySourceMigration());
-            publishPlugins();
+            if (!deferInit) {
+                finishDeferredInitLocked();
+            }
         }
+    }
+
+    /** Completes deferred disk/plugin startup once on the owner thread under ControllerLock. */
+    public void finishDeferredInit() {
+        synchronized (ControllerLock.MONITOR) {
+            finishDeferredInitLocked();
+        }
+    }
+
+    private void finishDeferredInitLocked() {
+        if (startupStateInitialized) return;
+        startupStateInitialized = true;
+        worker.submit(this::loadSearchHistory);
+        loadLyricOffsets();
+        mediaMetaIndex.load();
+        mediaPlaylistCacheIndex.load();
+
+        diskCache.loadActivelyCached();
+        pluginManager.startEnabled();
+        loadQueue();
+        playbackHistoryStore.setOnChanged(() -> onMain(this::playbackHistoryResourcesChanged));
+        listeningStatsStore.load();
+        loadPlaybackHistory();
+
+        // LocalPlaylistStore owns the old custom-playlist file migration.
+        localPlaylistStore.load();
+        publishLocalPlaylists();
+        saveLocalPlaylists();
+        myPlaylistOrderStore.load();
+        librarySortMode.set(myPlaylistOrderStore.mode());
+        legacySourceMigrationAvailable.set(detectLegacySourceMigration());
+        publishPlugins();
     }
 
     /** Enable/disable an installed provider without coupling it to a QML scene. */

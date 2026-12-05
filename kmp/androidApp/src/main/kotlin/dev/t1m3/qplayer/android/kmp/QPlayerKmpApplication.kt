@@ -68,7 +68,7 @@ class QPlayerKmpApplication : Application() {
     val bridge: ControllerBridge by lazy {
         // Before the controller reads any stored state, as the old engine start did.
         AppDirs.migrateLegacyLayout()
-        val controller = PlayerController(Media3AudioBackend(this), AndroidMetadataReader(this))
+        val controller = PlayerController.createDeferred(Media3AudioBackend(this), AndroidMetadataReader(this))
         controller.setHostPlatform("android")
         controller.setCurrentVersion(BuildConfig.VERSION_NAME)
         controller.setUpdateTarget(UpdateTarget.android(Build.SUPPORTED_ABIS))

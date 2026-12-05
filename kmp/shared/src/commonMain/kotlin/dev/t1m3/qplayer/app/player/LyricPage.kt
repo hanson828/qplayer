@@ -122,7 +122,9 @@ fun LyricPage(
     val viewport = remember { LyricAnchor() }
     var overlayWarm by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        delay(600L)
+        // Defer overlay prewarm past splash and first-screen settle so launch stays jank-free;
+        // opening the lyric page early still mounts immediately via overlayVisible.
+        delay(2400L)
         overlayWarm = true
     }
 

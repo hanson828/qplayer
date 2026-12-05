@@ -85,7 +85,7 @@ class Media3AudioBackend(context: Context) : AudioBackend {
             if (reason == Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS) {
                 markExternalPause()
             } else if (reason == Player.PLAYBACK_SUPPRESSION_REASON_NONE &&
-                externallyPaused && player.playWhenReady
+                externallyPaused && player?.playWhenReady == true
             ) {
                 externallyPaused = false
                 onResumed?.run()
@@ -110,73 +110,80 @@ class Media3AudioBackend(context: Context) : AudioBackend {
         }
     }
 
-    private val player: ExoPlayer = onPlayer {
-        ExoPlayer.Builder(context.applicationContext)
-            .setLooper(thread.looper)
-            .setMediaSourceFactory(
-                DefaultMediaSourceFactory(DefaultDataSource.Factory(context.applicationContext, httpFactory)),
-            )
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(C.USAGE_MEDIA)
-                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-                    .build(),
-                true,
-            )
-            .setHandleAudioBecomingNoisy(true)
-            .setWakeMode(C.WAKE_MODE_NETWORK)
-            .build()
-            .also {
-                it.addListener(listener)
-                it.playbackParameters = PlaybackParameters(playbackSpeed)
-                val initialSessionId = it.audioSessionId
-                if (isValidSessionId(initialSessionId)) {
-                    audioSessionId = initialSessionId
-                    applyAudioEffects()
+    private var player: ExoPlayer? = null
+
+    init {
+        val appContext = context.applicationContext
+        handler.post {
+            if (released) return@post
+            player = ExoPlayer.Builder(appContext)
+                .setLooper(thread.looper)
+                .setMediaSourceFactory(
+                    DefaultMediaSourceFactory(DefaultDataSource.Factory(appContext, httpFactory)),
+                )
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(C.USAGE_MEDIA)
+                        .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                        .build(),
+                    true,
+                )
+                .setHandleAudioBecomingNoisy(true)
+                .setWakeMode(C.WAKE_MODE_NETWORK)
+                .build()
+                .also {
+                    it.addListener(listener)
+                    it.playbackParameters = PlaybackParameters(playbackSpeed)
+                    val initialSessionId = it.audioSessionId
+                    if (isValidSessionId(initialSessionId)) {
+                        audioSessionId = initialSessionId
+                        applyAudioEffects()
+                    }
                 }
-            }
+        }
     }
 
     override fun play(source: String, startMs: Long) = play(source, emptyMap(), startMs)
 
     override fun play(source: String, headers: Map<String, String>, startMs: Long) = post {
+        val p = player ?: return@post
         // Request headers apply to this source only.
         httpFactory.setDefaultRequestProperties(headers)
         startPending = true
         externallyPaused = false
-        player.setMediaItem(MediaItem.fromUri(Uri.parse(source)), startMs.coerceAtLeast(0L))
-        player.prepare()
-        player.playWhenReady = true
+        p.setMediaItem(MediaItem.fromUri(Uri.parse(source)), startMs.coerceAtLeast(0L))
+        p.prepare()
+        p.playWhenReady = true
     }
 
     override fun pause() = post {
         externallyPaused = false
-        player.playWhenReady = false
+        player?.playWhenReady = false
     }
 
     override fun resume() = post {
         externallyPaused = false
-        player.playWhenReady = true
+        player?.playWhenReady = true
     }
 
-    override fun isPlaying(): Boolean = !released && onPlayer { player.isPlaying }
+    override fun isPlaying(): Boolean = !released && onPlayer { player?.isPlaying == true }
 
-    override fun seek(ms: Long) = post { player.seekTo(ms.coerceAtLeast(0L)) }
+    override fun seek(ms: Long) = post { player?.seekTo(ms.coerceAtLeast(0L)) }
 
-    override fun position(): Long = if (released) 0L else onPlayer { player.currentPosition }
+    override fun position(): Long = if (released) 0L else onPlayer { player?.currentPosition ?: 0L }
 
     override fun duration(): Long = if (released) 0L else onPlayer {
-        player.duration.takeIf { it != C.TIME_UNSET } ?: 0L
+        player?.duration?.takeIf { it != C.TIME_UNSET } ?: 0L
     }
 
-    override fun setVolume(volume: Float) = post { player.volume = volume.coerceIn(0f, 1f) }
+    override fun setVolume(volume: Float) = post { player?.volume = volume.coerceIn(0f, 1f) }
 
     override fun setPlaybackSpeed(speed: Float) = post {
         if (released) return@post
         val clamped = speed.coerceIn(0.5f, 2.0f)
         if (clamped == playbackSpeed) return@post
         playbackSpeed = clamped
-        player.playbackParameters = PlaybackParameters(clamped)
+        player?.playbackParameters = PlaybackParameters(clamped)
     }
 
     override fun setEqualizerPreset(presetIndex: Int) = post {
@@ -206,7 +213,8 @@ class Media3AudioBackend(context: Context) : AudioBackend {
         released = true
         onPlayer {
             releaseAudioEffects()
-            player.release()
+            player?.release()
+            player = null
         }
         thread.quitSafely()
     }

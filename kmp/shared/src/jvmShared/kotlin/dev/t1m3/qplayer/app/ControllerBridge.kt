@@ -129,6 +129,7 @@ class ControllerBridge(
         // snapshot) runs after the settings are loaded.
         owner.execute {
             synchronized(ControllerLock.MONITOR) {
+                controller.finishDeferredInit()
                 registerSettingsHost()
                 settingsCore.attach(controller)
                 settingsCore.load(store, platform)
