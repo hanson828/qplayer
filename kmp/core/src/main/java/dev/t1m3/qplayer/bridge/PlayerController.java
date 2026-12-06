@@ -497,6 +497,13 @@ public final class PlayerController {
     public final Property<Float> volume = new Property<>(0.8f);
     /** Zero disables the session-only sleep timer. Rounded up for its UI label. */
     public final Property<Integer> sleepTimerRemainingMinutes = new Property<>(0);
+    public final Property<Boolean> sleepTimerFinishTrack = new Property<>(false);
+    public final Property<Boolean> sleepTimerWaitingTrackEnd = new Property<>(false);
+    public final Property<String> currentQuality = new Property<>("exhigh");
+    public final Property<String> currentProvider = new Property<>("");
+    public final Property<List<String>> availableCrossSources = new Property<>(Collections.emptyList());
+    public final Property<Long> abLoopStartMs = new Property<>(-1L);
+    public final Property<Long> abLoopEndMs = new Property<>(-1L);
     public final Property<Boolean> currentLiked = new Property<>(false);
     /** Whether the current track can be liked — netease only; local files have no
      *  server-side "我喜欢的音乐", so the player's like button binds enabled to this. */
@@ -3454,6 +3461,11 @@ public final class PlayerController {
                 positionMs.set(pos);
                 updateLyricIndex(pos - LyricConfig.instance.offsetMs.getValue());
                 tickFade(pos);
+                long loopStart = abLoopStartMs.peek();
+                long loopEnd = abLoopEndMs.peek();
+                if (loopStart >= 0 && loopEnd > loopStart && pos >= loopEnd) {
+                    mediaSeek(loopStart);
+                }
             }
         }
         // Rebuild the debug log text only while the overlay is open. Otherwise every
@@ -6431,6 +6443,14 @@ public final class PlayerController {
             clearLyricsPending();
             coverModeManual.set(false);
         }
+        if (outgoing == null || !outgoing.canonicalId().equals(track.canonicalId())) {
+            abLoopStartMs.set(-1L);
+            abLoopEndMs.set(-1L);
+        }
+        String prov = track.source == Track.Source.LOCAL ? "" : providerOf(track);
+        currentProvider.set(prov);
+        currentQuality.set(playLevel);
+        availableCrossSources.set(prov.isEmpty() ? Collections.emptyList() : crossSourcePlaybackCandidates(prov));
         applyTrackLyricOffset(track);
         index.set(requestedIndex);
         currentFilePath.set(track.source == Track.Source.LOCAL ? orEmpty(track.filePath) : "");
@@ -6704,10 +6724,20 @@ public final class PlayerController {
             long generation = ++sleepTimerGeneration;
             if (sleepTimerTask != null) sleepTimerTask.cancel(false);
             sleepTimerTask = null;
+            sleepTimerWaitingTrackEnd.set(false);
             sleepTimerRemainingMinutes.set(minutes);
             if (minutes == 0) return;
             sleepTimerDeadlineNs = System.nanoTime() + TimeUnit.MINUTES.toNanos(minutes);
             scheduleSleepTimerTick(generation, TimeUnit.MINUTES.toNanos(1));
+        }
+    }
+
+    /** When enabled, sleep timer expiry waits until the current track finishes before pausing. */
+    public void setSleepTimerFinishTrack(boolean enabled) {
+        synchronized (ControllerLock.MONITOR) {
+            if (appShuttingDown) return;
+            sleepTimerFinishTrack.set(enabled);
+            if (!enabled) sleepTimerWaitingTrackEnd.set(false);
         }
     }
 
@@ -6723,7 +6753,13 @@ public final class PlayerController {
             if (remainingNs <= 0) {
                 sleepTimerTask = null;
                 sleepTimerRemainingMinutes.set(0);
-                mediaPause();
+                if (Boolean.TRUE.equals(sleepTimerFinishTrack.peek())
+                        && playbackSession.playing
+                        && currentTrack() != null) {
+                    sleepTimerWaitingTrackEnd.set(true);
+                } else {
+                    mediaPause();
+                }
                 return;
             }
             long minuteNs = TimeUnit.MINUTES.toNanos(1);
@@ -6852,6 +6888,18 @@ public final class PlayerController {
     // doesn't fight a user's manual skip. Already on the main thread (onComplete).
     private void autoAdvance() {
         if (playbackSession.queue.isEmpty()) return;
+        long loopStart = abLoopStartMs.peek();
+        long loopEnd = abLoopEndMs.peek();
+        if (loopStart >= 0 && loopEnd > loopStart) {
+            mediaSeek(loopStart);
+            return;
+        }
+        if (Boolean.TRUE.equals(sleepTimerWaitingTrackEnd.peek())) {
+            sleepTimerWaitingTrackEnd.set(false);
+            mediaPause();
+            notifyPlayback();
+            return;
+        }
         Track ending = currentTrack();
         if (ending != null
                 && ending.durationMs > 0
@@ -6992,7 +7040,89 @@ public final class PlayerController {
 
     public void setPlayLevel(String level) {
         synchronized (ControllerLock.MONITOR) {
-            if (level != null && !level.isEmpty()) playLevel = level;
+            if (level != null && !level.isEmpty()) {
+                playLevel = level;
+                currentQuality.set(level);
+            }
+        }
+    }
+
+    /** Set an A-B repeat loop [startMs, endMs] on the current track. */
+    public void setAbLoop(long startMs, long endMs) {
+        synchronized (ControllerLock.MONITOR) {
+            if (appShuttingDown || startMs < 0 || endMs <= startMs + 300L) return;
+            abLoopStartMs.set(startMs);
+            abLoopEndMs.set(endMs);
+            long pos = backend.isPlaying() ? backend.position() : positionMs.peek();
+            if (pos < startMs || pos >= endMs) {
+                mediaSeek(startMs);
+            }
+        }
+    }
+
+    /** Clear any active A-B repeat loop. */
+    public void clearAbLoop() {
+        synchronized (ControllerLock.MONITOR) {
+            abLoopStartMs.set(-1L);
+            abLoopEndMs.set(-1L);
+        }
+    }
+
+    /** Switch streaming quality for the currently playing plugin track, keeping playback position. */
+    public void switchCurrentQuality(String level) {
+        synchronized (ControllerLock.MONITOR) {
+            if (appShuttingDown) return;
+            String sanitized = sanitizeDownloadQuality(level, "standard");
+            playLevel = sanitized;
+            currentQuality.set(sanitized);
+            Track current = currentTrack();
+            if (current == null || current.source == Track.Source.LOCAL) return;
+            final MediaId id;
+            try {
+                id = MediaId.parse(current.canonicalId());
+            } catch (IllegalArgumentException ignored) {
+                return;
+            }
+            if (!pluginHasCapability(id.provider(), ProviderCapability.RESOLVE_STREAM)) return;
+            long pos = Math.max(0L, mediaSessionPosition());
+            playbackSession.startPositionMs = pos;
+            playbackSession.resolving = true;
+            long request = playbackSession.request();
+            requestPluginStream(id, sanitized, request, current, coverRevision.get(), false);
+        }
+    }
+
+    /** Switch the currently playing track to another enabled provider, keeping playback position. */
+    public void switchCurrentSource(String providerId) {
+        synchronized (ControllerLock.MONITOR) {
+            if (appShuttingDown || providerId == null || providerId.isEmpty()) return;
+            Track current = currentTrack();
+            if (current == null) return;
+            long pos = Math.max(0L, mediaSessionPosition());
+            playbackSession.startPositionMs = pos;
+            playbackSession.resolving = true;
+            long request = playbackSession.request();
+            long expectedCoverRev = coverRevision.get();
+            matchTrackAcrossProviders(current, Collections.singletonList(providerId))
+                    .whenComplete((matched, matchErr) -> onMain(() -> {
+                        if (!playbackSession.accepts(request, current)) return;
+                        MediaId fallbackId = null;
+                        if (matchErr == null && matched != null && matched.id != null && !matched.id.isEmpty()) {
+                            try {
+                                fallbackId = MediaId.parse(matched.id);
+                            } catch (IllegalArgumentException ignored) {
+                                fallbackId = null;
+                            }
+                        }
+                        if (fallbackId != null) {
+                            currentProvider.set(fallbackId.provider());
+                            availableCrossSources.set(crossSourcePlaybackCandidates(fallbackId.provider()));
+                            requestPluginStream(fallbackId, playLevel, request, current, expectedCoverRev, false);
+                        } else {
+                            playbackSession.resolving = false;
+                            showToast(I18n.tr("toast.rematch.notFound"));
+                        }
+                    }));
         }
     }
 
@@ -7807,7 +7937,7 @@ public final class PlayerController {
                 Track t = item.toTrack();
                 if (t.source == Track.Source.LOCAL) continue;
                 String provider = providerOf(t);
-                if (provider.isEmpty() || !streamProviders.contains(provider)) {
+                if (provider.isEmpty() || !streamProviders.contains(provider) || t.trial) {
                     unavailable.add(item);
                 }
             }

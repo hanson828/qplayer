@@ -22,9 +22,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -231,6 +233,15 @@ fun QPlayerApp(
                 val overlay = nav.currentOverlay
                 val rootEnabled = overlay == null && !lyrics.lyricsOpen
                 val backdrop = if (liquidGlass) rememberLayerBackdrop() else null
+                var lyricPanelBackdropNeeded by remember { mutableStateOf(false) }
+                LaunchedEffect(lyrics.lyricsOpen) {
+                    if (!lyrics.lyricsOpen) lyricPanelBackdropNeeded = false
+                }
+                val lyricPanelBackdrop = if (lyricPanelBackdropNeeded && isRuntimeShaderSupported()) {
+                    rememberLayerBackdrop()
+                } else {
+                    null
+                }
 
                 // ---- the page layer (recorded for the glass chrome when it is on) -------
                 Box(
@@ -349,7 +360,12 @@ fun QPlayerApp(
                 }
 
                 // Put both sets of transport controls above the animated backdrop.
-                LyricBackdrop(nav.bridge, lyricScene, lyricMotion)
+                LyricBackdrop(
+                    bridge = nav.bridge,
+                    scene = lyricScene,
+                    motion = lyricMotion,
+                    panelBackdrop = lyricPanelBackdrop,
+                )
                 MiniPlayer(
                     host = nav,
                     liquidGlass = liquidGlass,
@@ -366,6 +382,8 @@ fun QPlayerApp(
                     toasts = nav.lyricNotices,
                     onCloseRequested = nav::popPage,
                     modifier = Modifier.fillMaxSize(),
+                    panelBackdrop = lyricPanelBackdrop,
+                    onPanelBackdropNeededChanged = { lyricPanelBackdropNeeded = it },
                 )
 
                 temperaScene?.invoke(lyrics.temperaOpen, lyricMotion)

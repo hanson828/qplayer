@@ -21,6 +21,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import dev.t1m3.qplayer.app.components.GlyphIconButton
 import dev.t1m3.qplayer.app.components.IconButtonType
+import dev.t1m3.qplayer.app.components.collectDerived
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.shell.PageHost
 
@@ -47,7 +48,7 @@ fun TemperaLayer(host: PageHost, motion: LyricMotion, modifier: Modifier = Modif
     val lyrics by bridge.lyrics.state.collectAsState()
     val fading by remember(motion) { derivedStateOf { motion.temperaVisible } }
     if (!lyrics.temperaOpen && !fading) return
-    val playback by bridge.playback.state.collectAsState()
+    val playing by bridge.playback.state.collectDerived { it.playing }
     val settings by bridge.settings.state.collectAsState()
     val system by bridge.system.state.collectAsState()
     val insets = system.insets
@@ -77,12 +78,17 @@ fun TemperaLayer(host: PageHost, motion: LyricMotion, modifier: Modifier = Modif
                 )
             }
             GlyphIconButton(
+                icon = "shuffle",
+                onClick = { motion.temperaSeedRevision++ },
+                contentColor = Ui.colors.textPrimary,
+            )
+            GlyphIconButton(
                 icon = "close",
                 onClick = { bridge.lyrics.setTemperaOpen(false) },
                 contentColor = Ui.colors.textPrimary,
             )
             GlyphIconButton(
-                icon = if (playback.playing) "pause" else "play_arrow",
+                icon = if (playing) "pause" else "play_arrow",
                 onClick = bridge.playback::toggle,
                 type = IconButtonType.Filled,
                 width = 44.dp,

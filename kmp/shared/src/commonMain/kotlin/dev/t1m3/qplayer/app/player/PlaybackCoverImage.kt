@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
@@ -87,6 +88,8 @@ internal fun PlaybackCoverImage(
     swipeEnabled: Boolean = false,
     onSwipeNext: (() -> Unit)? = null,
     onSwipePrev: (() -> Unit)? = null,
+    onTap: (() -> Unit)? = null,
+    onDoubleTap: (() -> Unit)? = null,
     shadowAlpha: () -> Float,
 ) {
     val playbackScale = remember { Animatable(if (vinyl || playing) 1f else 0.75f) }
@@ -126,6 +129,8 @@ internal fun PlaybackCoverImage(
     val latestSwipeEnabled by rememberUpdatedState(swipeEnabled)
     val latestOnSwipeNext by rememberUpdatedState(onSwipeNext)
     val latestOnSwipePrev by rememberUpdatedState(onSwipePrev)
+    val latestOnTap by rememberUpdatedState(onTap)
+    val latestOnDoubleTap by rememberUpdatedState(onDoubleTap)
     val density = LocalDensity.current
     val viewConfig = LocalViewConfiguration.current
     val swipeSlopPx = maxOf(viewConfig.touchSlop, with(density) { 10.dp.toPx() })
@@ -219,10 +224,28 @@ internal fun PlaybackCoverImage(
         }
     }
 
+    val hasTap = onTap != null
+    val hasDoubleTap = onDoubleTap != null
+    val tapInput = if (!hasTap && !hasDoubleTap) {
+        Modifier
+    } else {
+        Modifier.pointerInput(lyricMotion, hasTap, hasDoubleTap) {
+            detectTapGestures(
+                onTap = if (hasTap) {
+                    { if (lyricMotion.slide >= 0.99f) latestOnTap?.invoke() }
+                } else null,
+                onDoubleTap = if (hasDoubleTap) {
+                    { if (lyricMotion.slide >= 0.99f) latestOnDoubleTap?.invoke() }
+                } else null,
+            )
+        }
+    }
+
     BoxWithConstraints(
         modifier
             .lyricCoverTarget(lyricMotion, scale, vinyl, blend)
             .then(swipeInput)
+            .then(tapInput)
             .graphicsLayer {
                 translationX = if (swipeDragging.value) swipeDragPx.floatValue else swipeSettle.value
             }

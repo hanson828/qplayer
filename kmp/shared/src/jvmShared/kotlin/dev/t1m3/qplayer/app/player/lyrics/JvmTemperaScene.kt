@@ -55,14 +55,25 @@ class JvmTemperaScene<G : TemperaGraphics>(
         val latestPlaying by rememberUpdatedState(playing)
         val staticBg by bridge.settings.state.collectDerived { it.int(SettingsCatalog.BG_MODE_KEY, 0) == 1 }
         val latestStatic by rememberUpdatedState(staticBg)
+        val seedRev = motion.temperaSeedRevision
+        val latestSeedRev by rememberUpdatedState(seedRev)
+        LaunchedEffect(seedRev) {
+            if (seedRev > 0) {
+                page.shuffleSeed()
+                frame = System.nanoTime()
+            }
+        }
         LaunchedEffect(open, started, motion) {
             if (!started) return@LaunchedEffect
             // The exit still completes while playback is paused; active playback runs at native VSync.
+            var seenSeedRev = latestSeedRev
             while (hostActive && (open || page.opacity() > 0f)) {
-                if (latestStatic && open && page.opacity() >= 1f && !latestPlaying) {
-                    snapshotFlow { latestPlaying || !latestStatic || !hostActive }.first { it }
+                if (latestStatic && open && page.opacity() >= 1f && !latestPlaying && latestSeedRev == seenSeedRev) {
+                    snapshotFlow { latestPlaying || !latestStatic || !hostActive || latestSeedRev != seenSeedRev }.first { it }
+                    seenSeedRev = latestSeedRev
                     continue
                 }
+                seenSeedRev = latestSeedRev
                 withFrameNanos {
                     if (hostActive) {
                         page.advanceFade(open, it)

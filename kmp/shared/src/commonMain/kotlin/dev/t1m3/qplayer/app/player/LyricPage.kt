@@ -36,12 +36,21 @@ import dev.t1m3.qplayer.app.components.collectDerived
 import dev.t1m3.qplayer.app.shell.NoticeStackState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import top.yukonga.miuix.kmp.blur.Backdrop
+import top.yukonga.miuix.kmp.blur.LayerBackdrop
+import top.yukonga.miuix.kmp.blur.layerBackdrop
 import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.coroutines.coroutineContext
 
 @Composable
-internal fun LyricBackdrop(bridge: PlayerBridge, scene: LyricScene, motion: LyricMotion) {
+internal fun LyricBackdrop(
+    bridge: PlayerBridge,
+    scene: LyricScene,
+    motion: LyricMotion,
+    modifier: Modifier = Modifier,
+    panelBackdrop: LayerBackdrop? = null,
+) {
     val playback by bridge.playback.state.collectDerived { it.copy(positionMs = 0L) }
     val lyrics by bridge.lyrics.state.collectAsState()
     val shown by remember(motion) { derivedStateOf { motion.slide > 0.001f } }
@@ -49,7 +58,12 @@ internal fun LyricBackdrop(bridge: PlayerBridge, scene: LyricScene, motion: Lyri
         derivedStateOf { (motion.slide > 0.001f && motion.slide < 0.999f) || lyrics.temperaOpen }
     }
     val viewport = remember { LyricAnchor() }
-    Box(Modifier.fillMaxSize().lyricContainer(motion, viewport)) {
+    Box(
+        modifier
+            .fillMaxSize()
+            .lyricContainer(motion, viewport)
+            .then(if (panelBackdrop != null) Modifier.layerBackdrop(panelBackdrop) else Modifier),
+    ) {
         scene.backdrop(playback, bridge, lyrics.lyricsOpen || shown, frozen)
     }
 }
@@ -78,6 +92,8 @@ fun LyricPage(
     toasts: NoticeStackState,
     onCloseRequested: () -> Unit,
     modifier: Modifier = Modifier,
+    panelBackdrop: Backdrop? = null,
+    onPanelBackdropNeededChanged: (Boolean) -> Unit = {},
 ) {
     val playback by bridge.playback.state.collectDerived { it.copy(positionMs = 0L) }
     val lyrics by bridge.lyrics.state.collectAsState()
@@ -252,6 +268,8 @@ fun LyricPage(
                         topPad = if (system.hostWindow.available) 6.dp else (insets.top.dp + 6.dp).coerceAtLeast(12.dp),
                         onCloseRequested = onCloseRequested,
                         onPanelOpenChanged = { overlayPanelOpen = it },
+                        panelBackdrop = panelBackdrop,
+                        onPanelBackdropNeededChanged = onPanelBackdropNeededChanged,
                         modifier = Modifier
                             .padding(start = insets.left.dp, end = insets.right.dp)
                             .layout { measurable, constraints ->

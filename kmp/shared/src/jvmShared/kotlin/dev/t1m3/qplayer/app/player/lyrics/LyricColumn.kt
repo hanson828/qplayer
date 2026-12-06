@@ -10,6 +10,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -46,6 +47,7 @@ import dev.t1m3.qplayer.app.bridge.SettingsState
 import dev.t1m3.qplayer.app.player.LyricMotion
 import dev.t1m3.qplayer.lyric.LyricConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.withContext
@@ -68,6 +70,7 @@ internal fun LyricColumn(
     lyricOffsetMs: Int,
     landscapeHalf: Dp,
     seek: (Long) -> Unit,
+    onLongPressLine: ((Long, Long) -> Unit)? = null,
 ) {
     val density = LocalDensity.current
     val direction = LocalLayoutDirection.current
@@ -122,8 +125,19 @@ internal fun LyricColumn(
     DisposableEffect(player) {
         onDispose { player.resetViewport() }
     }
+    var selectionTick by remember(player) { mutableLongStateOf(0L) }
+    LaunchedEffect(player, selectionTick) {
+        if (player.selectedLine >= 0) {
+            delay(3500L)
+            if (player.selectedLine >= 0) {
+                player.clearSelection()
+                frame.interactionTick++
+            }
+        }
+    }
     val offset by rememberUpdatedState(lyricOffsetMs)
     val onSeek by rememberUpdatedState(seek)
+    val onLongPress by rememberUpdatedState(onLongPressLine)
     val enabled by rememberUpdatedState(interactive)
     val spring = !settings.has("lyricSpring") || settings.bool("lyricSpring")
     val glow = !settings.has("lyricGlow") || settings.bool("lyricGlow")
@@ -161,6 +175,7 @@ internal fun LyricColumn(
                         if (!enabled || motion.slide < .99f || event.type != PointerEventType.Scroll) continue
                         val change = event.changes.firstOrNull() ?: continue
                         if (change.isConsumed || abs(change.scrollDelta.x) > abs(change.scrollDelta.y)) continue
+                        if (player.selectedLine >= 0) player.clearSelection()
                         player.queueWheel(change.scrollDelta.y)
                         frame.interactionTick++
                         change.consume()
@@ -179,17 +194,50 @@ internal fun LyricColumn(
                     frame.interactionTick++
                     var dragged = false
                     var released = false
+                    var longPressed = false
+                    val longPressTimeoutMs = 450L
                     try {
                         while (true) {
-                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                            val event = if (!dragged && !longPressed && onLongPress != null) {
+                                val elapsedMs = (System.nanoTime() - downTime) / 1_000_000L
+                                val remainingMs = (longPressTimeoutMs - elapsedMs).coerceAtLeast(1L)
+                                withTimeoutOrNull(remainingMs) { awaitPointerEvent() }
+                            } else {
+                                awaitPointerEvent()
+                            }
+                            if (event == null) {
+                                if (!enabled) break
+                                val hitStart = player.timeAt(downY)
+                                if (hitStart >= 0L) {
+                                    val rows = current.timeline.rows
+                                    val idx = rows.indexOfFirst { it.startMs == hitStart }
+                                    if (idx >= 0) {
+                                        val row = rows[idx]
+                                        val rawEnd = when {
+                                            row.endMs > row.startMs + 300L -> row.endMs
+                                            idx + 1 < rows.size && rows[idx + 1].startMs > row.startMs + 300L -> rows[idx + 1].startMs
+                                            else -> row.startMs + 4000L
+                                        }
+                                        val loopStart = (row.startMs + offset).coerceAtLeast(0L)
+                                        val loopEnd = (rawEnd + offset).coerceAtLeast(loopStart + 300L)
+                                        player.clearSelection()
+                                        frame.interactionTick++
+                                        onLongPress?.invoke(loopStart, loopEnd)
+                                        longPressed = true
+                                    }
+                                }
+                                continue
+                            }
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
                             if (change.isConsumed || !enabled) break
                             val y = change.position.y / density.density
-                            if (!dragged) {
+                            if (!dragged && !longPressed) {
                                 val dx = abs(change.position.x - down.position.x) / density.density
                                 val dy = abs(y - downY)
                                 if (dx > 12f && dx > dy) break
                                 if (dy > 12f) {
                                     dragged = true
+                                    if (player.selectedLine >= 0) player.clearSelection()
                                     player.scroll.pointerDown(downY, downTime)
                                 }
                             }
@@ -211,11 +259,21 @@ internal fun LyricColumn(
                             frame.interactionTick++
                         }
                     }
-                    if (released && !dragged) {
+                    if (released && !dragged && !longPressed) {
                         val time = player.timeAt(downY)
-                        if (time >= 0L) {
-                            player.seekFromTap()
-                            onSeek(time + offset)
+                        val hitIndex = if (time >= 0L) player.lineIndexForTime(time, downY) else -1
+                        if (hitIndex >= 0) {
+                            if (player.selectedLine == hitIndex) {
+                                player.seekFromTap()
+                                onSeek(time + offset)
+                            } else {
+                                player.selectLine(hitIndex)
+                                selectionTick++
+                            }
+                            frame.interactionTick++
+                        } else if (player.selectedLine >= 0) {
+                            player.clearSelection()
+                            frame.interactionTick++
                         }
                     }
                 }
@@ -238,10 +296,12 @@ internal fun LyricColumn(
             layerCache.timeline = null
             val fallbackBlur = if (edgeBlur) blurRadius else 0f
             player.draw(this, ink, spring, zoom, glow, shadow, textWidth, padding, fallbackBlur)
+            player.drawSelected(this, ink, spring, zoom, glow, shadow, textWidth, padding)
         } else {
             val layerSize = size.toIntSize()
             val inTransition = motion.slide > 0.001f && motion.slide < 0.999f
-            val canFreeze = inTransition && layerCache.timeline === current.timeline && layerCache.size == layerSize
+            val canFreeze = inTransition && player.selectedLine < 0 &&
+                layerCache.timeline === current.timeline && layerCache.size == layerSize
             if (!canFreeze) {
                 recorded.record(density, direction, layerSize) {
                     player.draw(this, ink, spring, zoom, glow, shadow, textWidth, padding, 0f)
@@ -261,6 +321,7 @@ internal fun LyricColumn(
             }
             bands.update(player.sharpTop, player.sharpBottom, size.height)
             bands.draw(this, recorded, blurred)
+            player.drawSelected(this, ink, spring, zoom, glow, shadow, textWidth, padding)
         }
     }
 }
