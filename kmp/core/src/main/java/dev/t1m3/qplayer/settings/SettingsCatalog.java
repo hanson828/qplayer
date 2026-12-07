@@ -376,6 +376,11 @@ public final class SettingsCatalog {
                 .unit(" px").dots()
                 .group("lyricText")
                 .build());
+        out.add(SettingSpec.slider("commentFontSize", LYRIC, "settings.commentFontSize.title",
+                        14, 11, 22, 1)
+                .unit(" sp").dots()
+                .group("lyricText")
+                .build());
         out.add(SettingSpec.segmented("lyricFontWeight", LYRIC, "settings.lyricFontWeight.title", 2,
                         "settings.lyricFontWeight.thin", "settings.lyricFontWeight.light",
                         "settings.lyricFontWeight.regular", "settings.lyricFontWeight.medium")

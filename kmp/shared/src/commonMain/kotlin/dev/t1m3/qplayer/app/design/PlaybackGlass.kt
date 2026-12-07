@@ -4,6 +4,7 @@
 
 package dev.t1m3.qplayer.app.design
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -30,6 +31,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -39,11 +41,15 @@ import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.t1m3.qplayer.app.components.hyperPressScale
+import dev.t1m3.qplayer.app.components.stateLayer
+import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.bridge.Appearance
 import dev.t1m3.qplayer.app.components.GlyphIconButton
 import dev.t1m3.qplayer.app.shell.swallowInput
@@ -216,17 +222,21 @@ internal fun PlaybackDockedSheet(
     subtitle: String = "",
     bottomInset: Dp = 0.dp,
     backdrop: Backdrop? = null,
+    anchorX: Dp? = null,
     headerActions: @Composable RowScope.() -> Unit = {},
     content: @Composable ColumnScope.(landscape: Boolean, sheetWidth: Dp) -> Unit,
 ) {
-    val k by animateFloatAsState(
+    val kState = animateFloatAsState(
         targetValue = if (open) 1f else 0f,
-        animationSpec = tween(
-            durationMillis = if (open) Ui.motionSlow else Ui.motionBase,
-            easing = if (open) Ui.easeEnter else Ui.easeLeave,
-        ),
+        animationSpec = if (open) {
+            Ui.springSpatial(visibilityThreshold = 0.001f)
+        } else {
+            Ui.springSnappy(visibilityThreshold = 0.001f)
+        },
+        label = "dockedSheet",
     )
-    if (!open && k <= 0.005f) return
+    val visible by remember(kState) { derivedStateOf { kState.value > 0.005f } }
+    if (!open && !visible) return
 
     BoxWithConstraints(modifier.fillMaxSize()) {
         val landscape = maxWidth > maxHeight
@@ -240,10 +250,12 @@ internal fun PlaybackDockedSheet(
             RoundedCornerShape(topStart = corner, topEnd = corner, bottomStart = 0.dp, bottomEnd = 0.dp)
         }
 
+        val scrimMaxAlpha = playbackPanelScrimAlpha()
         Box(
             Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = playbackPanelScrimAlpha() * k))
+                .graphicsLayer { alpha = scrimMaxAlpha * kState.value.coerceIn(0f, 1f) }
+                .background(Color.Black)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -270,11 +282,18 @@ internal fun PlaybackDockedSheet(
                     backdrop = backdrop,
                     shape = shape,
                     layerBlock = {
-                        alpha = (k * 1.4f).coerceIn(0f, 1f)
+                        val k = kState.value
+                        val v = k.coerceIn(0f, 1.05f)
+                        val s = 0.97f + 0.03f * v
+                        alpha = (k * 1.6f).coerceIn(0f, 1f)
+                        scaleX = s
+                        scaleY = s
                         if (landscape) {
-                            translationX = sheetW.toPx() * (1f - k)
+                            transformOrigin = TransformOrigin(1f, 0.5f)
+                            translationX = sheetW.toPx() * (1f - v)
                         } else {
-                            translationY = sheetH.toPx() * (1f - k)
+                            transformOrigin = TransformOrigin(0.5f, 1f)
+                            translationY = sheetH.toPx() * (1f - v)
                         }
                     },
                 )
@@ -389,7 +408,7 @@ internal fun PlaybackPanelChip(
 ) {
     val dark = Ui.colors.dark
     val shape = RoundedCornerShape(Ui.radiusFull)
-    val bg = if (dark) {
+    val bgTarget = if (dark) {
         when {
             !enabled -> Color.White.copy(alpha = 0.03f)
             selected -> Color.White.copy(alpha = 0.90f)
@@ -402,7 +421,7 @@ internal fun PlaybackPanelChip(
             else -> Color.Black.copy(alpha = 0.06f)
         }
     }
-    val fg = if (dark) {
+    val fgTarget = if (dark) {
         when {
             !enabled -> Color.White.copy(alpha = 0.26f)
             selected -> Color(0xFF111318)
@@ -415,13 +434,18 @@ internal fun PlaybackPanelChip(
             else -> Color(0xFF14161B).copy(alpha = 0.88f)
         }
     }
+    val bg by animateColorAsState(bgTarget, Ui.springSnappy(), label = "panelChipBg")
+    val fg by animateColorAsState(fgTarget, Ui.springSnappy(), label = "panelChipFg")
+    val source = remember { MutableInteractionSource() }
     val hPad = if (compact) 12.dp else 14.dp
     val vPad = if (compact) 6.dp else 8.dp
     Box(
         Modifier
+            .hyperPressScale(source, enabled = enabled, pressedScale = 0.92f, bouncy = true)
             .clip(shape)
             .background(bg, shape)
-            .clickable(enabled = enabled, onClick = onClick)
+            .stateLayer(source, if (dark) Color.White else Color.Black, shape, enabled)
+            .clickable(interactionSource = source, indication = null, enabled = enabled, onClick = onClick)
             .padding(horizontal = hPad, vertical = vPad),
         contentAlignment = Alignment.Center,
     ) {

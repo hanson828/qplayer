@@ -253,6 +253,7 @@ internal fun MiniPlayer(
                             .pop(compactLikePop),
                         enabled = playback.currentLikeable,
                         contentColor = if (playback.currentLiked) Ui.colors.like else onSurfaceVariantColor,
+                        animateIcon = true,
                     )
                 }
                 GlyphIconButton(
@@ -266,6 +267,7 @@ internal fun MiniPlayer(
                     type = IconButtonType.Filled,
                     width = 44.dp,
                     height = 44.dp,
+                    animateIcon = true,
                 )
                 GlyphIconButton(
                     icon = "skip_next",
@@ -424,6 +426,7 @@ private fun WideTransport(
             onClick = bridge.playback::cyclePlayMode,
             modifier = Modifier.offset(rowX, 8.dp).lyricSource(LyricPart.Mode),
             contentColor = onSurfaceVariantColor,
+            animateIcon = true,
         )
         GlyphIconButton(
             icon = "skip_previous",
@@ -440,6 +443,7 @@ private fun WideTransport(
             type = IconButtonType.Filled,
             width = 44.dp,
             height = 44.dp,
+            animateIcon = true,
         )
         GlyphIconButton(
             icon = "skip_next",
@@ -487,17 +491,33 @@ private fun CompactProgressBar(
     onSeek: (Float) -> Unit,
     modifier: Modifier,
 ) {
-    val target by playback.state.collectDerived {
+    val targetState = playback.state.collectDerived {
         if (!active || durationMs <= 0L) 0f else (it.positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
     }
     SeekBar(
-        value = target * progress.settled,
+        value = { targetState.value * progress.settled },
         onSeek = onSeek,
         modifier = modifier,
         sweeping = sweeping,
         sweepPhase = { progress.phase },
         trackHeight = 2.dp,
         showThumb = false,
+    )
+}
+
+@Composable
+private fun WidePositionLabel(
+    playback: PlaybackBridge,
+    durationMs: Long,
+    active: Boolean,
+    scrub: Float?,
+    style: androidx.compose.ui.text.TextStyle,
+) {
+    val positionSec by playback.state.collectDerived { if (active) it.positionMs / 1000L else 0L }
+    BasicText(
+        text = Ui.formatTime(scrub?.let { (it * durationMs).toLong() } ?: (positionSec * 1000L)),
+        style = style.copy(textAlign = TextAlign.End),
+        maxLines = 1,
     )
 }
 
@@ -514,17 +534,14 @@ private fun WideProgressRow(
     onSeek: (Float) -> Unit,
     timeStyle: androidx.compose.ui.text.TextStyle,
 ) {
-    val positionMs by playback.state.collectDerived { if (active) it.positionMs else 0L }
-    val target = if (durationMs > 0L) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+    val targetState = playback.state.collectDerived {
+        if (!active || durationMs <= 0L) 0f else (it.positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
+    }
     Box(Modifier.offset(0.dp, 52.dp).width(44.dp).height(16.dp).miniPlayerFade(), contentAlignment = androidx.compose.ui.Alignment.CenterEnd) {
-        BasicText(
-            text = Ui.formatTime(scrub?.let { (it * durationMs).toLong() } ?: positionMs),
-            style = timeStyle.copy(textAlign = TextAlign.End),
-            maxLines = 1,
-        )
+        WidePositionLabel(playback, durationMs, active, scrub, timeStyle)
     }
     SeekBar(
-        value = target * progress.settled,
+        value = { targetState.value * progress.settled },
         onSeek = onSeek,
         modifier = Modifier.offset(52.dp, 52.dp).width(width - 104.dp).height(16.dp).miniPlayerFade(),
         sweeping = sweeping,
@@ -551,7 +568,7 @@ private fun ProgressRing(
     onLyricsRequested: () -> Unit,
     modifier: Modifier,
 ) {
-    val value by playback.state.collectDerived {
+    val valueState = playback.state.collectDerived {
         if (!active || durationMs <= 0L) 0f else (it.positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
     }
     val track = Ui.colors.textPrimary.copy(alpha = 0.20f)
@@ -577,6 +594,7 @@ private fun ProgressRing(
         },
     ) {
         if (size.minDimension <= 0f) return@Canvas
+        val value = valueState.value
         val stroke = 2.dp.toPx().coerceAtMost(size.minDimension)
         val r = (size.minDimension - stroke) / 2f
         val arcStroke = Stroke(stroke, cap = StrokeCap.Round)

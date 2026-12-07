@@ -1,8 +1,7 @@
 package dev.t1m3.qplayer.app.player
 
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -20,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -27,6 +27,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -61,21 +63,38 @@ fun LyricOffsetPanel(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     backdrop: Backdrop? = null,
+    anchorX: Dp? = null,
 ) {
-    val alpha by animateFloatAsState(if (open) 1f else 0f, tween(150, easing = LinearEasing))
-    val scale by animateFloatAsState(if (open) 1f else 0.8f, tween(250, easing = LinearEasing))
+    val kState = animateFloatAsState(
+        targetValue = if (open) 1f else 0f,
+        animationSpec = if (open) {
+            spring(dampingRatio = 0.78f, stiffness = 350f, visibilityThreshold = 0.001f)
+        } else {
+            spring(dampingRatio = 0.90f, stiffness = 520f, visibilityThreshold = 0.001f)
+        },
+        label = "lyricOffsetBloom",
+    )
     var value by remember { mutableIntStateOf(offsetMs) }
     // Seed once on entry; feeding every core change back would fight an active drag.
     LaunchedEffect(open) { if (open) value = offsetMs }
-    if (!open && alpha <= 0.01f) return
+    val visible by remember(kState) { derivedStateOf { kState.value > 0.005f } }
+    if (!open && !visible) return
 
     val shape = RoundedCornerShape(24.dp)
     val panelWidth = (parentWidth - 24.dp).coerceIn(220.dp, 320.dp)
+    val panelLeft = parentWidth - 14.dp - panelWidth
+    val pivotX = if (anchorX != null && panelWidth > 0.dp) {
+        ((anchorX - panelLeft) / panelWidth).coerceIn(0.15f, 0.95f)
+    } else {
+        0.85f
+    }
+    val scrimMaxAlpha = playbackPanelScrimAlpha()
     Box(modifier.fillMaxSize()) {
         Box(
             Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = playbackPanelScrimAlpha() * alpha))
+                .graphicsLayer { alpha = scrimMaxAlpha * kState.value.coerceIn(0f, 1f) }
+                .background(Color.Black)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -94,14 +113,23 @@ fun LyricOffsetPanel(
                     backdrop = backdrop,
                     shape = shape,
                     layerBlock = {
-                        this.alpha = alpha
-                        scaleX = scale
-                        scaleY = scale
+                        val k = kState.value
+                        val v = k.coerceIn(0f, 1.06f)
+                        transformOrigin = TransformOrigin(pivotX, 0f)
+                        scaleX = 0.24f + 0.76f * v
+                        scaleY = 0.18f + 0.82f * v
+                        translationY = -22.dp.toPx() * (1f - v)
+                        alpha = (k * 2.2f).coerceIn(0f, 1f)
                     },
                 )
                 .swallowInput()
                 .padding(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 10.dp),
         ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer { alpha = ((kState.value - 0.18f) / 0.82f).coerceIn(0f, 1f) },
+            ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 BasicText(
                     text = bridge.text("lyric.offset.title"),
@@ -160,6 +188,7 @@ fun LyricOffsetPanel(
                     cornerRadius = Ui.radiusFull,
                     enabled = value != 0,
                 )
+            }
             }
         }
     }

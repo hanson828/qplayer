@@ -1,5 +1,6 @@
 package dev.t1m3.qplayer.app.player
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
@@ -12,6 +13,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -20,6 +22,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -33,6 +36,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.components.collectDerived
+import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.shell.NoticeStackState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -40,7 +44,7 @@ import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import kotlin.math.abs
-import kotlin.math.pow
+import kotlin.math.sqrt
 import kotlin.coroutines.coroutineContext
 
 @Composable
@@ -52,10 +56,11 @@ internal fun LyricBackdrop(
     panelBackdrop: LayerBackdrop? = null,
 ) {
     val playback by bridge.playback.state.collectDerived { it.copy(positionMs = 0L) }
-    val lyrics by bridge.lyrics.state.collectAsState()
+    val lyricsOpen by bridge.lyrics.state.collectDerived { it.lyricsOpen }
+    val temperaOpen by bridge.lyrics.state.collectDerived { it.temperaOpen }
     val shown by remember(motion) { derivedStateOf { motion.slide > 0.001f } }
-    val frozen by remember(motion, lyrics.temperaOpen) {
-        derivedStateOf { (motion.slide > 0.001f && motion.slide < 0.999f) || lyrics.temperaOpen }
+    val frozen by remember(motion, temperaOpen) {
+        derivedStateOf { (motion.slide > 0.001f && motion.slide < 0.999f) || temperaOpen }
     }
     val viewport = remember { LyricAnchor() }
     Box(
@@ -64,7 +69,7 @@ internal fun LyricBackdrop(
             .lyricContainer(motion, viewport)
             .then(if (panelBackdrop != null) Modifier.layerBackdrop(panelBackdrop) else Modifier),
     ) {
-        scene.backdrop(playback, bridge, lyrics.lyricsOpen || shown, frozen)
+        scene.backdrop(playback, bridge, lyricsOpen || shown, frozen)
     }
 }
 
@@ -105,6 +110,7 @@ fun LyricPage(
     )
 
     val dragState = remember { mutableStateOf(false) }
+    var slideVelocity by remember(motion) { mutableFloatStateOf(0f) }
     var overlayPanelOpen by remember { mutableStateOf(false) }
     LaunchedEffect(lyrics.lyricsOpen) {
         if (!lyrics.lyricsOpen) {
@@ -115,29 +121,58 @@ fun LyricPage(
     LaunchedEffect(lyrics.lyricsOpen, motion) {
         val target = if (lyrics.lyricsOpen) 1f else 0f
         val durationScale = coroutineContext[MotionDurationScale]
+        val stiffness = 380f
+        val damping = 2f * 0.90f * sqrt(stiffness)
         while (true) {
             if (dragState.value && lyrics.lyricsOpen) {
                 snapshotFlow { dragState.value }.first { !it }
                 continue
             }
-            if (motion.slide == target) {
+            if (motion.slide == target && abs(slideVelocity) < 0.01f) {
+                slideVelocity = 0f
                 if (!lyrics.lyricsOpen) break
                 snapshotFlow { dragState.value }.first { it }
                 continue
             }
             if (durationScale?.scaleFactor == 0f) {
                 motion.slide = target
+                slideVelocity = 0f
                 continue
             }
             var previous = 0L
-            while (motion.slide != target && !(dragState.value && lyrics.lyricsOpen)) {
+            while ((motion.slide != target || abs(slideVelocity) >= 0.01f) && !(dragState.value && lyrics.lyricsOpen)) {
                 withFrameNanos { now ->
                     if (dragState.value && lyrics.lyricsOpen) return@withFrameNanos
                     val scale = durationScale?.scaleFactor ?: 1f
-                    val frames = if (previous == 0L) 0.5f else ((now - previous) / 16_666_667f).coerceIn(0f, 2f)
-                    val next = if (scale == 0f) target else target + (motion.slide - target) * 0.82f.pow(frames / scale)
-                    motion.slide = if (abs(next - target) < 0.002f) target else next
+                    val rawDt = if (previous == 0L) (1f / 120f) else ((now - previous) / 1_000_000_000f).coerceIn(0.001f, 0.032f)
                     previous = now
+                    if (scale == 0f) {
+                        motion.slide = target
+                        slideVelocity = 0f
+                        return@withFrameNanos
+                    }
+                    val subDt = ((rawDt / scale) * 0.5f).coerceIn(0.0005f, 0.02f)
+                    var x = motion.slide
+                    var v = slideVelocity
+                    repeat(2) {
+                        val accel = stiffness * (target - x) - damping * v
+                        v += accel * subDt
+                        x += v * subDt
+                        if (x <= 0f) {
+                            x = 0f
+                            if (v < 0f) v = 0f
+                        } else if (x >= 1f) {
+                            x = 1f
+                            if (v > 0f) v = 0f
+                        }
+                    }
+                    if (abs(x - target) < 0.0015f && abs(v) < 0.015f) {
+                        motion.slide = target
+                        slideVelocity = 0f
+                    } else {
+                        motion.slide = x
+                        slideVelocity = v
+                    }
                 }
             }
         }
@@ -207,6 +242,8 @@ fun LyricPage(
                             if (dragStarted) {
                                 change.consume()
                                 val vy = velocityTracker.calculateVelocity().y
+                                val dismissDistance = (size.height * 0.55f).coerceAtLeast(minFlingDistPx * 10f)
+                                slideVelocity = -(vy / dismissDistance).coerceIn(-6f, 6f)
                                 val byDistance = motion.slide <= 0.72f
                                 val byVelocity = vy > minFlingVelPx && totalDy > minFlingDistPx
                                 if (byDistance || byVelocity) dismissed = true
@@ -229,6 +266,7 @@ fun LyricPage(
                             val dismissDistance = (size.height * 0.55f).coerceAtLeast(minFlingDistPx * 10f)
                             val targetP = (startP - totalDy / dismissDistance).coerceIn(0.01f, 1f)
                             motion.slide = inverseLyricEase(targetP)
+                            slideVelocity = 0f
                             change.consume()
                         }
                     }
@@ -247,6 +285,11 @@ fun LyricPage(
         shown -> LyricExitInput
         else -> Modifier
     }
+    val panelDepthScale = animateFloatAsState(
+        targetValue = if (overlayPanelOpen) 0.965f else 1f,
+        animationSpec = Ui.springSmooth(visibilityThreshold = 0.001f),
+        label = "lyricSceneDepthScale",
+    )
     Box(modifier.fillMaxSize().then(input)) {
         Box(
             Modifier
@@ -256,7 +299,17 @@ fun LyricPage(
         ) {
             // Keep the shared scene composed so it can prepare cover/text before opening.
             if (scene.interpolatesProgress || shown || lyrics.lyricsOpen) {
-                scene.content(playback, lyrics, bridge, motion)
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            val s = panelDepthScale.value
+                            scaleX = s
+                            scaleY = s
+                        },
+                ) {
+                    scene.content(playback, lyrics, bridge, motion)
+                }
             }
             if (shown) LyricCoverFlight(viewport, Modifier.matchParentSize())
             if (overlayWarm || overlayVisible) {

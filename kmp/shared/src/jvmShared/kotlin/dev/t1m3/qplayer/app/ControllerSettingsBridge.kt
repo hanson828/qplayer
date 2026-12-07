@@ -10,6 +10,7 @@ import dev.t1m3.qplayer.app.bridge.SettingsState
 import dev.t1m3.qplayer.app.bridge.SettingsTransferState
 import dev.t1m3.qplayer.playlist.LibraryDataTransfer
 import dev.t1m3.qplayer.settings.SettingsCatalog
+import dev.t1m3.qplayer.settings.SettingsStore
 import dev.t1m3.qplayer.settings.SettingsTransfer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -31,12 +32,14 @@ import java.security.GeneralSecurityException
  */
 internal class ControllerSettingsBridge(
     private val core: ControllerBridge,
+    private val store: SettingsStore,
     private val platform: String,
     private val host: HostServices,
     private val scope: CoroutineScope,
 ) : SettingsBridge {
     private val c = core.controller
     private val sc = core.settingsCore
+    private var lastKnownSeedHex: String = store.getString(LAST_COVER_SEED_KEY, "").orEmpty()
     private val mutable = MutableStateFlow(SettingsState())
     override val state: StateFlow<SettingsState> = mutable.asStateFlow()
     private val transfer = MutableStateFlow(SettingsTransferState.Idle)
@@ -65,6 +68,11 @@ internal class ControllerSettingsBridge(
         refreshValues()
         refreshInfos()
         val target = sc.fontPickerTarget.peek().orEmpty()
+        val liveHex = c.coverSeed.peek().orEmpty()
+        if (liveHex.isNotEmpty() && liveHex != lastKnownSeedHex) {
+            lastKnownSeedHex = liveHex
+            store.putString(LAST_COVER_SEED_KEY, liveHex)
+        }
         mutable.value = SettingsState(
             categories = categories,
             groups = groups,
@@ -87,7 +95,7 @@ internal class ControllerSettingsBridge(
                     else -> DarkMode.System
                 },
                 monet = sc.bool("monet"),
-                seedArgb = parseRgb(c.coverSeed.peek()),
+                seedArgb = parseRgb(liveHex.ifEmpty { lastKnownSeedHex }),
             ),
         )
     }
@@ -292,4 +300,8 @@ internal class ControllerSettingsBridge(
     }
 
     private fun toast(key: String) = core.act { c.toast.set(core.text("settings.transfer.$key")) }
+
+    private companion object {
+        const val LAST_COVER_SEED_KEY = "_lastCoverSeed"
+    }
 }

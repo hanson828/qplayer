@@ -1,7 +1,6 @@
 package dev.t1m3.qplayer.app.components
 
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -83,8 +82,9 @@ fun PlaylistCard(
     val titleStyle = uiText(metrics.titleSize, color = colors.textPrimary)
     val subtitleStyle = uiText(metrics.subtitleSize, color = colors.textSecondary)
     val titleLines = cardTitleLines(metrics, titleStyle, subtitleStyle)
+    val desktop = remember(bridge) { bridge.system.state.value.isDesktop }
     val source = remember { MutableInteractionSource() }
-    val hovered by source.collectIsHoveredAsState()
+    val hovered = if (desktop) source.collectIsHoveredAsState().value else false
     val pressed by source.collectIsPressedAsState()
     var menuOpen by remember(playlist.id) { mutableStateOf(false) }
     var menuOffset by remember { mutableStateOf(DpOffset.Zero) }
@@ -93,13 +93,13 @@ fun PlaylistCard(
     val reorderStart by rememberUpdatedState(onReorderStart)
     val scrolling by rememberUpdatedState(isScrolling)
 
-    val scale by animateFloatAsState(
+    val scaleState = animateFloatAsState(
         when {
             dragging -> 1.05f
-            pressed && !reorderable -> 0.97f
+            pressed && !reorderable -> 0.96f
             else -> 1f
         },
-        tween(Ui.motionFast, easing = Ui.easeEnter),
+        Ui.springSnappy(visibilityThreshold = 0.001f),
         label = "playlistCardScale",
     )
     val subtitle = playlistSubtitle(bridge, playlist)
@@ -107,8 +107,12 @@ fun PlaylistCard(
     Box(modifier.size(tile, metrics.cardHeight)) {
         Box(
             Modifier.matchParentSize()
-                .graphicsLayer { scaleX = scale; scaleY = scale }
-                .cardWash(hovered, dragging),
+                .graphicsLayer {
+                    val s = scaleState.value
+                    scaleX = s
+                    scaleY = s
+                }
+                .cardWash(hovered, dragging, enabled = desktop || reorderable),
         ) {
             Column(Modifier.matchParentSize()) {
                 CoverImage(
@@ -138,7 +142,7 @@ fun PlaylistCard(
                 )
             }
             if (!dragging) {
-                val shape = RoundedCornerShape(Ui.radiusMd)
+                val shape = remember { RoundedCornerShape(Ui.radiusMd) }
                 val gestures = if (!reorderable) {
                     Modifier
                         .stateLayer(source, colors.textPrimary, shape)

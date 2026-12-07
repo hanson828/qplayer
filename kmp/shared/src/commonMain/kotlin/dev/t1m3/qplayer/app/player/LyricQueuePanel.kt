@@ -19,7 +19,6 @@ import androidx.compose.ui.unit.dp
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.components.EmptyState
 import dev.t1m3.qplayer.app.components.GlyphIconButton
-import dev.t1m3.qplayer.app.components.IconButtonType
 import dev.t1m3.qplayer.app.components.VirtualSongList
 import dev.t1m3.qplayer.app.components.collectDerived
 import dev.t1m3.qplayer.app.components.rememberVirtualListState
@@ -47,6 +46,7 @@ fun LyricQueuePanel(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     backdrop: Backdrop? = null,
+    anchorX: Dp? = null,
 ) {
     val queue by bridge.playback.state.collectDerived { it.queue }
     val currentIndex by bridge.playback.state.collectDerived { it.currentIndex }
@@ -97,7 +97,9 @@ fun LyricQueuePanel(
         modifier = modifier,
         bottomInset = bottomInset,
         backdrop = backdrop,
+        anchorX = anchorX,
         headerActions = {
+            val actionBg = if (Ui.colors.dark) Color.White.copy(alpha = 0.07f) else Color.Black.copy(alpha = 0.05f)
             val locateEnabled = currentIndex >= 0
             GlyphIconButton(
                 icon = "my_location",
@@ -114,16 +116,22 @@ fun LyricQueuePanel(
                     }
                 },
                 enabled = locateEnabled,
-                type = IconButtonType.Standard,
-                contentColor = if (locateEnabled) Ui.colors.textSecondary else Color.Unspecified,
+                width = 34.dp,
+                height = 34.dp,
+                iconSize = 18.dp,
+                containerColor = if (locateEnabled) actionBg else Color.Transparent,
+                contentColor = if (locateEnabled) Ui.colors.textPrimary else Color.Unspecified,
             )
             val clearEnabled = !empty
             GlyphIconButton(
                 icon = "delete_sweep",
                 onClick = { clearOpen = true },
                 enabled = clearEnabled,
-                type = IconButtonType.Standard,
-                contentColor = if (clearEnabled) Ui.colors.textSecondary else Color.Unspecified,
+                width = 34.dp,
+                height = 34.dp,
+                iconSize = 18.dp,
+                containerColor = if (clearEnabled) actionBg else Color.Transparent,
+                contentColor = if (clearEnabled) Ui.colors.textPrimary else Color.Unspecified,
             )
         },
     ) { _, sheetW ->
@@ -159,7 +167,10 @@ fun LyricQueuePanel(
                     songs = filteredSongs,
                     modifier = Modifier.fillMaxSize(),
                     state = listState,
-                    rowInset = 8.dp,
+                    rowInset = 12.dp,
+                    horizontalPadding = 16.dp,
+                    itemSpacing = 10.dp,
+                    cardStyle = true,
                     bottomContentInset = bottomInset + 20.dp,
                     removable = true,
                     reorderable = query.isEmpty(),

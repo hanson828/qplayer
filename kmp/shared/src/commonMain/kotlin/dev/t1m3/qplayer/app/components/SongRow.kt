@@ -14,6 +14,7 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
@@ -109,19 +110,142 @@ fun SongRow(
     showDownloadButton: Boolean = false,
     onDownload: () -> Unit = {},
     onMenuDownload: () -> Unit = {},
+    knownWidth: Dp = Dp.Unspecified,
+    cardStyle: Boolean = false,
+) {
+    val desktop = remember(bridge) { bridge.system.state.value.isDesktop }
+    val rowModifier = modifier.fillMaxWidth().height(Ui.rowHeight)
+    if (knownWidth != Dp.Unspecified) {
+        Box(rowModifier) {
+            SongRowContent(
+                w = knownWidth,
+                desktop = desktop,
+                bridge = bridge,
+                song = song,
+                onClick = onClick,
+                highlighted = highlighted,
+                contentInset = contentInset,
+                showDuration = showDuration,
+                tag = tag,
+                removable = removable,
+                onRemove = onRemove,
+                selectMode = selectMode,
+                selected = selected,
+                onSelectionToggle = onSelectionToggle,
+                reorderable = reorderable,
+                controlsRevealed = controlsRevealed,
+                revealOnHold = revealOnHold,
+                onRevealToggle = onRevealToggle,
+                onReorderStart = onReorderStart,
+                dragging = dragging,
+                hasMenu = hasMenu,
+                menuEnabled = menuEnabled,
+                inOwnedPlaylist = inOwnedPlaylist,
+                inCacheList = inCacheList,
+                inQueue = inQueue,
+                queueIndex = queueIndex,
+                offlineReady = offlineReady,
+                showLikeButton = showLikeButton,
+                likeable = likeable,
+                liked = liked,
+                onLikeToggle = onLikeToggle,
+                showDownloadButton = showDownloadButton,
+                onDownload = onDownload,
+                onMenuDownload = onMenuDownload,
+                cardStyle = cardStyle,
+            )
+        }
+    } else {
+        BoxWithConstraints(rowModifier) {
+            SongRowContent(
+                w = maxWidth,
+                desktop = desktop,
+                bridge = bridge,
+                song = song,
+                onClick = onClick,
+                highlighted = highlighted,
+                contentInset = contentInset,
+                showDuration = showDuration,
+                tag = tag,
+                removable = removable,
+                onRemove = onRemove,
+                selectMode = selectMode,
+                selected = selected,
+                onSelectionToggle = onSelectionToggle,
+                reorderable = reorderable,
+                controlsRevealed = controlsRevealed,
+                revealOnHold = revealOnHold,
+                onRevealToggle = onRevealToggle,
+                onReorderStart = onReorderStart,
+                dragging = dragging,
+                hasMenu = hasMenu,
+                menuEnabled = menuEnabled,
+                inOwnedPlaylist = inOwnedPlaylist,
+                inCacheList = inCacheList,
+                inQueue = inQueue,
+                queueIndex = queueIndex,
+                offlineReady = offlineReady,
+                showLikeButton = showLikeButton,
+                likeable = likeable,
+                liked = liked,
+                onLikeToggle = onLikeToggle,
+                showDownloadButton = showDownloadButton,
+                onDownload = onDownload,
+                onMenuDownload = onMenuDownload,
+                cardStyle = cardStyle,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SongRowContent(
+    w: Dp,
+    desktop: Boolean,
+    bridge: PlayerBridge,
+    song: SongItem,
+    onClick: () -> Unit,
+    highlighted: Boolean,
+    contentInset: Dp,
+    showDuration: Boolean,
+    tag: String,
+    removable: Boolean,
+    onRemove: () -> Unit,
+    selectMode: Boolean,
+    selected: Boolean,
+    onSelectionToggle: () -> Unit,
+    reorderable: Boolean,
+    controlsRevealed: Boolean,
+    revealOnHold: Boolean,
+    onRevealToggle: () -> Unit,
+    onReorderStart: (grabOffsetY: Float) -> Unit,
+    dragging: Boolean,
+    hasMenu: Boolean,
+    menuEnabled: Boolean,
+    inOwnedPlaylist: Boolean,
+    inCacheList: Boolean,
+    inQueue: Boolean,
+    queueIndex: Int,
+    offlineReady: Boolean,
+    showLikeButton: Boolean,
+    likeable: Boolean,
+    liked: Boolean,
+    onLikeToggle: () -> Unit,
+    showDownloadButton: Boolean,
+    onDownload: () -> Unit,
+    onMenuDownload: () -> Unit,
+    cardStyle: Boolean,
 ) {
     val colors = Ui.colors
-    val desktop = bridge.system.state.collectDerived { it.isDesktop }.value
     val density = LocalDensity.current
     val rowSource = remember { MutableInteractionSource() }
-    val rowHovered by rowSource.collectIsHoveredAsState()
+    val rowHovered = if (desktop) rowSource.collectIsHoveredAsState().value else false
     var menuOpen by remember(song.key) { mutableStateOf(false) }
     var menuOffset by remember { mutableStateOf(DpOffset.Zero) }
     val holdReveals = reorderable && revealOnHold
     val reorderStart by androidx.compose.runtime.rememberUpdatedState(onReorderStart)
 
-    BoxWithConstraints(modifier.fillMaxWidth().height(Ui.rowHeight)) {
-        val w = maxWidth
+    run {
         val h = Ui.rowHeight
         // ---- trailing slot geometry (right to left) --------------------------------
         val wash = maxOf(0.dp, contentInset - 4.dp)
@@ -159,17 +283,23 @@ fun SongRow(
         val textWidth = maxOf(0.dp, textRight - textX)
 
         // ---- wash -------------------------------------------------------------------
-        val washAlpha by animateFloatAsState(
+        val washAlphaState = animateFloatAsState(
             if (dragging || emphasized) 1f else 0f,
             tween(Ui.motionFast, easing = Ui.easeEnter),
             label = "songRowWash",
         )
-        val washShape = RoundedCornerShape(Ui.radiusMd)
+        val washShape = remember(cardStyle) { RoundedCornerShape(if (cardStyle) 16.dp else Ui.radiusMd) }
+        val cardBoundsModifier = if (cardStyle) {
+            Modifier.fillMaxSize()
+        } else {
+            Modifier.offset(wash, 4.dp).size(maxOf(0.dp, w - wash * 2), h - 8.dp)
+        }
+        if (cardStyle) {
+            Box(Modifier.fillMaxSize().background(colors.surfaceRaised, washShape))
+        }
         Box(
-            Modifier
-                .offset(wash, 4.dp)
-                .size(maxOf(0.dp, w - wash * 2), h - 8.dp)
-                .alpha(washAlpha)
+            cardBoundsModifier
+                .graphicsLayer { alpha = washAlphaState.value }
                 .background(if (dragging) colors.surfaceRaised else colors.accentSoft, washShape)
                 .then(if (dragging) Modifier.border(2.dp, colors.accent, washShape) else Modifier),
         )
@@ -244,8 +374,8 @@ fun SongRow(
         )
         val hasArtistLink = song.artistIdsCsv.isNotEmpty() || song.artistLinkId.isNotEmpty()
         val linkEnabled = desktop && !selectMode && hasArtistLink
-        val artistSource = remember { MutableInteractionSource() }
-        val artistHovered by artistSource.collectIsHoveredAsState()
+        val artistSource = if (linkEnabled) remember { MutableInteractionSource() } else null
+        val artistHovered = artistSource?.collectIsHoveredAsState()?.value == true
         val artistStyle = uiText(
             Ui.textCaption,
             color = if (hasArtistLink && linkEnabled && artistHovered) colors.accent else colors.textSecondary,
@@ -298,9 +428,7 @@ fun SongRow(
             }
         }
         Box(
-            Modifier
-                .offset(wash, 4.dp)
-                .size(maxOf(0.dp, w - wash * 2), h - 8.dp)
+            cardBoundsModifier
                 .stateLayer(rowSource, colors.textPrimary, washShape, enabled = !dragging)
                 .rippleGestures(
                     rowSource,
@@ -312,7 +440,7 @@ fun SongRow(
         )
 
         // ---- desktop artist link (only over the painted text) ---------------------------
-        if (linkEnabled) {
+        if (linkEnabled && artistSource != null) {
             val measurer = rememberTextMeasurer()
             val artistWidth = remember(song.artist, artistStyle.fontSize, artistStyle.fontFamily) {
                 with(density) { measurer.measure(song.artist, artistStyle, maxLines = 1).size.width.toDp() }

@@ -1,8 +1,11 @@
 package dev.t1m3.qplayer.app.bridge
 
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import kotlinx.coroutines.flow.StateFlow
 
 /** Immutable text and timing for one displayed lyric line. */
+@Immutable
 data class LyricRow(
     val startMs: Long,
     val text: String,
@@ -15,6 +18,7 @@ data class LyricRow(
     val timed: Boolean = false,
 )
 
+@Immutable
 data class LyricSyllable(val text: String, val startMs: Long, val durationMs: Long)
 
 enum class LyricVocalChannel {
@@ -24,6 +28,7 @@ enum class LyricVocalChannel {
         get() = this == BACKGROUND || this == BACKGROUND_LEFT || this == BACKGROUND_RIGHT
 }
 
+@Immutable
 data class SongCommentItem(
     val id: String = "",
     val author: String = "",
@@ -35,6 +40,18 @@ data class SongCommentItem(
     val ipLocation: String = "",
     val replyToAuthor: String = "",
     val replyToContent: String = "",
+    val replyCount: Long = 0L,
+    val replies: List<SongCommentItem> = emptyList(),
+    val images: List<String> = emptyList(),
+)
+
+@Immutable
+data class SongCommentRepliesState(
+    val items: List<SongCommentItem> = emptyList(),
+    val totalCount: Long = -1L,
+    val hasMore: Boolean = false,
+    val loading: Boolean = false,
+    val error: String = "",
 )
 
 /**
@@ -53,6 +70,7 @@ data class SongCommentItem(
  * @property lyricOffsetPanelOpen the offset panel is open (`lyricOffsetPanelOpen`).
  * @property temperaOpen the Tempera layer is open (`temperaOpen`).
  */
+@Immutable
 data class LyricsState(
     val lyricsOpen: Boolean = false,
     val lyrics: List<LyricRow> = emptyList(),
@@ -72,8 +90,11 @@ data class LyricsState(
     val songCommentsTotal: Long = -1L,
     val songCommentsHasMore: Boolean = false,
     val songComments: List<SongCommentItem> = emptyList(),
+    val songCommentRepliesSupported: Boolean = false,
+    val songCommentReplies: Map<String, SongCommentRepliesState> = emptyMap(),
 )
 
+@Stable
 interface LyricsBridge {
     val state: StateFlow<LyricsState>
 
@@ -93,4 +114,5 @@ interface LyricsBridge {
     fun setSongCommentsSort(sort: String)
     fun reloadSongComments()
     fun loadMoreSongComments()
+    fun loadSongCommentReplies(commentId: String, append: Boolean = false) {}
 }

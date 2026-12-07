@@ -89,6 +89,7 @@ fun PlaybackEffectsPanel(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     backdrop: Backdrop? = null,
+    anchorX: Dp? = null,
 ) {
     val settings by bridge.settings.state.collectAsState()
     val hasSpeed = settings.has(SpeedKey)
@@ -120,6 +121,7 @@ fun PlaybackEffectsPanel(
         modifier = modifier,
         bottomInset = bottomInset,
         backdrop = backdrop,
+        anchorX = anchorX,
     ) { _, _ ->
         Column(
             Modifier

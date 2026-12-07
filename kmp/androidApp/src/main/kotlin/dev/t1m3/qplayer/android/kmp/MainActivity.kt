@@ -25,7 +25,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.captionBar
 import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.runtime.CompositionLocalProvider
@@ -34,7 +36,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
@@ -59,6 +60,7 @@ import dev.t1m3.qplayer.app.LocalLyricFontFamily
 import dev.t1m3.qplayer.app.QPlayerApp
 import dev.t1m3.qplayer.app.QPlayerTheme
 import dev.t1m3.qplayer.app.bridge.Insets
+import dev.t1m3.qplayer.app.components.collectDerived
 import dev.t1m3.qplayer.app.player.lyrics.JvmLyricScene
 import dev.t1m3.qplayer.app.player.lyrics.JvmTemperaScene
 import dev.t1m3.qplayer.app.rememberLyricFontFamily
@@ -67,8 +69,6 @@ import dev.t1m3.qplayer.app.shell.ShellInsets
 import dev.t1m3.qplayer.lyric.tempera.TemperaCompositor
 import dev.t1m3.qplayer.settings.SettingsCatalog
 import java.util.Locale
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -104,12 +104,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
         )
         super.onCreate(savedInstanceState)
         disableBarContrastScrim()
         val bridge = app.bridge
+        val initialDark = bridge.settings.state.value.resolvedDark
+        val bars = WindowCompat.getInsetsController(window, window.decorView)
+        bars.isAppearanceLightStatusBars = !initialDark
+        bars.isAppearanceLightNavigationBars = !initialDark
+        applyImmersive(resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
         app.hostServices.attach(this)
         // Activity-result launchers must be registered before the activity starts.
         AndroidFilePickers.register(this)
@@ -117,19 +122,19 @@ class MainActivity : ComponentActivity() {
         app.attachPlaybackService(bridge.controller)
         registerDebugReceiver()
         setContent {
-            val bundledFont = rememberUiFontFamily { file, weight -> Font(file, weight) }
             // The font setting drives the UI face, as it drove the QML text.
             val fontSelection by AndroidLyricFontHost.selection.collectAsState()
             val fontRevision by AndroidLyricFontHost.revision.collectAsState()
-            val selectedFont by produceState<FontFamily?>(null, fontSelection, fontRevision) {
-                value = withContext(Dispatchers.IO) { AndroidLyricFontHost.uiFontFamily(fontSelection) }
+            val selectedFont = remember(fontSelection, fontRevision) {
+                AndroidLyricFontHost.uiFontFamily(fontSelection)
             }
-            QPlayerTheme(bridge, selectedFont ?: bundledFont) {
+            val uiFont = selectedFont ?: rememberUiFontFamily { file, weight -> Font(file, weight) }
+            QPlayerTheme(bridge, uiFont) {
                 // System bar icons follow the app's resolved theme, not the OS one.
                 val settings by bridge.settings.state.collectAsState()
-                val lyrics by bridge.lyrics.state.collectAsState()
+                val lyricSurfaceOpen by bridge.lyrics.state.collectDerived { it.lyricsOpen || it.temperaOpen }
                 val dark = settings.resolvedDark
-                val effectiveDark = dark || lyrics.lyricsOpen || lyrics.temperaOpen
+                val effectiveDark = dark || lyricSurfaceOpen
                 LaunchedEffect(effectiveDark) {
                     val bars = WindowCompat.getInsetsController(window, window.decorView)
                     bars.isAppearanceLightStatusBars = !effectiveDark
@@ -139,8 +144,8 @@ class MainActivity : ComponentActivity() {
                 // Fullscreen in landscape and on the two dedicated lyric surfaces.
                 // The navigation bar and cutout insets still protect their controls.
                 val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-                val wantImmersive = landscape || lyrics.lyricsOpen || lyrics.temperaOpen
-                LaunchedEffect(wantImmersive, effectiveDark) { applyImmersive(wantImmersive) }
+                val wantImmersive = landscape || lyricSurfaceOpen
+                LaunchedEffect(wantImmersive) { applyImmersive(wantImmersive) }
                 // Every system back press goes through the shell's back order; with
                 // nothing left to close it asks the host to move the task back.
                 BackHandler { bridge.navigation.pressBack() }
@@ -156,7 +161,8 @@ class MainActivity : ComponentActivity() {
                     app.ownerTasks.execute { bridge.controller.setPixelRatio(pixelRatio) }
                 }
                 // Convert physical safe-area pixels at the same density used to lay out the app.
-                val safe = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+                val safe = (if (wantImmersive) WindowInsets.navigationBars.union(WindowInsets.captionBar) else WindowInsets.systemBars)
+                    .union(WindowInsets.displayCutout)
                 val view = LocalView.current
                 val config = LocalConfiguration.current
                 var cornerRadiusPx by remember { mutableIntStateOf(readScreenCornerRadiusPx(view)) }
@@ -316,6 +322,7 @@ class MainActivity : ComponentActivity() {
         override fun run() {
             dispose()
             drawn = true
+            app.onFirstFrameDrawn()
             maybeRunStartup()
         }
 

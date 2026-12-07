@@ -120,7 +120,16 @@ fun LyricOverlay(
     var posterSheetOpen by remember { mutableStateOf(false) }
     var panelSynced by remember { mutableStateOf(false) }
     val anyPanelOpen = offsetPanelOpen || queuePanelOpen || effectsPanelOpen || posterSheetOpen || lyrics.songCommentsPanelOpen
-    val rightChromeAlpha by animateFloatAsState(if (anyPanelOpen) 0f else 1f, tween(Ui.motionFast))
+    val rightChromeAlpha = animateFloatAsState(
+        if (anyPanelOpen) 0f else 1f,
+        Ui.springSnappy(visibilityThreshold = 0.001f),
+        label = "rightChromeAlpha",
+    )
+    val panelDepthScale = animateFloatAsState(
+        if (anyPanelOpen) 0.965f else 1f,
+        Ui.springSmooth(visibilityThreshold = 0.001f),
+        label = "panelDepthScale",
+    )
     val abLoopActive = playback.abLoopStartMs >= 0L && playback.abLoopEndMs > playback.abLoopStartMs
     var panelBackdropNeeded by remember { mutableStateOf(false) }
     LaunchedEffect(anyPanelOpen) { onPanelOpenChanged(anyPanelOpen) }
@@ -177,11 +186,34 @@ fun LyricOverlay(
         val h = maxHeight
         val landscape = w > h
         val fullWidthK = motion.fullWidth
+        val showFullWidth = landscape && !coverOnly && settings.has(FullWidthKey)
+        val effectsAnchorX = w - 46.dp * 1 + 20.dp
+        val offsetAnchorX = w - 46.dp * 2 + 20.dp
+        val queueAnchorX = w - 46.dp * 3 + 20.dp
+        val commentsSlot = 4 + (if (!coverOnly) 1 else 0) + (if (showFullWidth) 1 else 0)
+        val commentsAnchorX = w - 46.dp * commentsSlot + 20.dp
 
         // Portrait only has a cover endpoint in cover mode. Otherwise the small
         // MiniPlayer art flies toward the centre and fades on its own.
-        val pCoverAlpha = animateFloatAsState(if (coverOnly) 1f else 0f, tween(260, easing = Ui.easeEnter))
-        val pCoverScale = animateFloatAsState(if (coverOnly) 1f else 0.95f, tween(260, easing = Ui.easePop))
+        val pCoverAlpha = animateFloatAsState(
+            if (coverOnly) 1f else 0f,
+            Ui.springSmooth(visibilityThreshold = 0.001f),
+            label = "pCoverAlpha",
+        )
+        val pCoverScale = animateFloatAsState(
+            if (coverOnly) 1f else 0.94f,
+            Ui.springSpatial(visibilityThreshold = 0.001f),
+            label = "pCoverScale",
+        )
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val s = panelDepthScale.value
+                    scaleX = s
+                    scaleY = s
+                },
+        ) {
         val coverFading by remember(pCoverAlpha) { derivedStateOf { pCoverAlpha.value > 0.01f } }
         if (!landscape && (coverOnly || coverFading)) {
             val coverSize = minOf(w, h, maxOf(160.dp, minOf(w - 96.dp, h - 360.dp, 420.dp)))
@@ -244,7 +276,13 @@ fun LyricOverlay(
                     if (lyrics.songCommentsPanelOpen) bridge.lyrics.setSongCommentsPanelOpen(false)
                 }
             },
-            modifier = Modifier.offset(w - 46.dp * rightSlot++, topPad).lyricChrome(motion).graphicsLayer { alpha = rightChromeAlpha },
+            modifier = Modifier.offset(w - 46.dp * rightSlot++, topPad).lyricChrome(motion).graphicsLayer {
+                val a = rightChromeAlpha.value
+                alpha = a
+                val s = 0.84f + 0.16f * a
+                scaleX = s
+                scaleY = s
+            },
             enabled = interactive && !anyPanelOpen,
             containerColor = if (effectsPanelOpen || abLoopActive) ChromeActiveFill else Color.Transparent,
             contentColor = ChromeFg,
@@ -261,7 +299,13 @@ fun LyricOverlay(
                     if (lyrics.songCommentsPanelOpen) bridge.lyrics.setSongCommentsPanelOpen(false)
                 }
             },
-            modifier = Modifier.offset(w - 46.dp * rightSlot++, topPad).lyricChrome(motion).graphicsLayer { alpha = rightChromeAlpha },
+            modifier = Modifier.offset(w - 46.dp * rightSlot++, topPad).lyricChrome(motion).graphicsLayer {
+                val a = rightChromeAlpha.value
+                alpha = a
+                val s = 0.84f + 0.16f * a
+                scaleX = s
+                scaleY = s
+            },
             enabled = interactive && !anyPanelOpen,
             containerColor = if (offsetPanelOpen || lyrics.lyricOffsetMs != 0) ChromeActiveFill else Color.Transparent,
             contentColor = ChromeFg,
@@ -278,7 +322,13 @@ fun LyricOverlay(
                     if (lyrics.songCommentsPanelOpen) bridge.lyrics.setSongCommentsPanelOpen(false)
                 }
             },
-            modifier = Modifier.offset(w - 46.dp * rightSlot++, topPad).lyricChrome(motion).graphicsLayer { alpha = rightChromeAlpha },
+            modifier = Modifier.offset(w - 46.dp * rightSlot++, topPad).lyricChrome(motion).graphicsLayer {
+                val a = rightChromeAlpha.value
+                alpha = a
+                val s = 0.84f + 0.16f * a
+                scaleX = s
+                scaleY = s
+            },
             enabled = interactive && !anyPanelOpen,
             containerColor = if (queuePanelOpen) ChromeActiveFill else Color.Transparent,
             contentColor = ChromeFg,
@@ -287,18 +337,29 @@ fun LyricOverlay(
             GlyphIconButton(
                 icon = "image",
                 onClick = { bridge.lyrics.setCoverMode(true) },
-                modifier = Modifier.offset(w - 46.dp * rightSlot++, topPad).lyricChrome(motion).graphicsLayer { alpha = rightChromeAlpha },
+                modifier = Modifier.offset(w - 46.dp * rightSlot++, topPad).lyricChrome(motion).graphicsLayer {
+                    val a = rightChromeAlpha.value
+                    alpha = a
+                    val s = 0.84f + 0.16f * a
+                    scaleX = s
+                    scaleY = s
+                },
                 enabled = interactive && !anyPanelOpen,
                 contentColor = ChromeFg,
             )
         }
-        val showFullWidth = landscape && !coverOnly && settings.has(FullWidthKey)
         if (showFullWidth) {
             val wide = settings.bool(FullWidthKey)
             GlyphIconButton(
                 icon = if (wide) "fullscreen_exit" else "fullscreen",
                 onClick = { bridge.settings.setValue(FullWidthKey, !wide) },
-                modifier = Modifier.offset(w - 46.dp * rightSlot++, topPad).lyricChrome(motion).graphicsLayer { alpha = rightChromeAlpha },
+                modifier = Modifier.offset(w - 46.dp * rightSlot++, topPad).lyricChrome(motion).graphicsLayer {
+                    val a = rightChromeAlpha.value
+                    alpha = a
+                    val s = 0.84f + 0.16f * a
+                    scaleX = s
+                    scaleY = s
+                },
                 enabled = interactive && !anyPanelOpen,
                 containerColor = if (wide) ChromeActiveFill else Color.Transparent,
                 contentColor = ChromeFg,
@@ -317,7 +378,13 @@ fun LyricOverlay(
                     }
                     bridge.lyrics.setSongCommentsPanelOpen(next)
                 },
-                modifier = Modifier.offset(w - 46.dp * rightSlot++, topPad).lyricChrome(motion).graphicsLayer { alpha = rightChromeAlpha },
+                modifier = Modifier.offset(w - 46.dp * rightSlot++, topPad).lyricChrome(motion).graphicsLayer {
+                    val a = rightChromeAlpha.value
+                    alpha = a
+                    val s = 0.84f + 0.16f * a
+                    scaleX = s
+                    scaleY = s
+                },
                 enabled = interactive && !anyPanelOpen,
                 containerColor = if (lyrics.songCommentsPanelOpen) ChromeActiveFill else Color.Transparent,
                 contentColor = ChromeFg,
@@ -330,7 +397,7 @@ fun LyricOverlay(
                     .align(Alignment.TopCenter)
                     .padding(top = topPad + 6.dp)
                     .lyricChrome(motion)
-                    .graphicsLayer { alpha = rightChromeAlpha }
+                    .graphicsLayer { alpha = rightChromeAlpha.value }
                     .clip(pillShape)
                     .background(Color(0x66000000), pillShape)
                     .border(1.dp, Color(0x40FFFFFF), pillShape)
@@ -372,6 +439,7 @@ fun LyricOverlay(
                 playback = playback,
                 motion = motion,
                 wavy = wavy,
+                active = overlayActive,
                 onSeek = if (interactive) ::seekRatio else null,
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -400,6 +468,7 @@ fun LyricOverlay(
                     playback = playback,
                     motion = motion,
                     wavy = wavy,
+                    active = overlayActive,
                     pageWidth = w,
                     marqueeEnabled = marqueeEnabled,
                     onSeek = if (interactive) ::seekRatio else null,
@@ -407,9 +476,21 @@ fun LyricOverlay(
                 )
             }
         }
+        }
 
         // ---- panels ------------------------------------------------------------------
-        if (interactive) {
+        // Defer PlaybackPanelTheme past the ~300ms expand burst, then pre-mount while
+        // open == false so subsequent panel opens still animate from 0f -> 1f.
+        var panelsWarm by remember { mutableStateOf(false) }
+        LaunchedEffect(interactive) {
+            if (interactive) {
+                delay(350L)
+                panelsWarm = true
+            } else {
+                panelsWarm = false
+            }
+        }
+        if (interactive && (panelsWarm || anyPanelOpen || panelBackdropNeeded)) {
             PlaybackPanelTheme(settings.appearance) {
                 LyricOffsetPanel(
                     bridge = bridge,
@@ -419,6 +500,7 @@ fun LyricOverlay(
                     topPad = topPad,
                     onDismiss = { offsetPanelOpen = false },
                     backdrop = panelBackdrop,
+                    anchorX = offsetAnchorX,
                     modifier = Modifier.fillMaxSize(),
                 )
                 SongCommentsPanel(
@@ -428,6 +510,7 @@ fun LyricOverlay(
                     bottomInset = bottomInset,
                     onDismiss = { bridge.lyrics.setSongCommentsPanelOpen(false) },
                     backdrop = panelBackdrop,
+                    anchorX = commentsAnchorX,
                     modifier = Modifier.fillMaxSize(),
                 )
                 LyricQueuePanel(
@@ -437,6 +520,7 @@ fun LyricOverlay(
                     bottomInset = bottomInset,
                     onDismiss = { queuePanelOpen = false },
                     backdrop = panelBackdrop,
+                    anchorX = queueAnchorX,
                     modifier = Modifier.fillMaxSize(),
                 )
                 PlaybackEffectsPanel(
@@ -452,6 +536,7 @@ fun LyricOverlay(
                     },
                     onDismiss = { effectsPanelOpen = false },
                     backdrop = panelBackdrop,
+                    anchorX = effectsAnchorX,
                     modifier = Modifier.fillMaxSize(),
                 )
                 LyricPosterSheet(
@@ -514,6 +599,7 @@ private fun PortraitTransport(
     playback: PlaybackState,
     motion: LyricMotion,
     wavy: Boolean,
+    active: Boolean,
     onSeek: ((Float) -> Unit)?,
     modifier: Modifier,
 ) {
@@ -523,6 +609,7 @@ private fun PortraitTransport(
             motion = motion,
             indeterminate = playback.loading,
             wavy = wavy,
+            active = active,
             modifier = Modifier.offset(0.dp, 18.dp - 10.dp).fillMaxWidth().lyricChrome(motion),
             seekSlop = 10.dp,
             onSeek = onSeek,
@@ -558,9 +645,9 @@ private fun LandscapeChrome(
 ) {
     val k = motion.fullWidth
     val targetWidth = if (coverOnly) pageWidth else pageWidth / 2
-    val width by animateDpAsState(targetWidth, tween(Ui.motionEmphasized, easing = Ui.easePop))
+    val width by animateDpAsState(targetWidth, Ui.springSpatial(visibilityThreshold = 0.5.dp), label = "landscapeWidth")
     val targetCover = minOf(targetWidth, pageHeight, maxOf(120.dp, minOf(targetWidth - 96.dp, pageHeight - 248.dp, 360.dp)))
-    val cover by animateDpAsState(targetCover, tween(Ui.motionEmphasized, easing = Ui.easePop))
+    val cover by animateDpAsState(targetCover, Ui.springSpatial(visibilityThreshold = 0.5.dp), label = "landscapeCover")
     if (k >= 0.995f) return
     val colW = maxOf(cover, minOf(width - 48.dp, 280.dp))
     val colH = cover + 196.dp
@@ -610,6 +697,7 @@ private fun LandscapeChrome(
                     motion = motion,
                     indeterminate = playback.loading,
                     wavy = wavy,
+                    active = shown,
                     modifier = Modifier.fillMaxWidth().lyricChrome(motion),
                     seekSlop = 10.dp,
                     onSeek = onSeek,
@@ -632,6 +720,7 @@ private fun WideChrome(
     playback: PlaybackState,
     motion: LyricMotion,
     wavy: Boolean,
+    active: Boolean,
     pageWidth: Dp,
     marqueeEnabled: Boolean,
     onSeek: ((Float) -> Unit)?,
@@ -673,6 +762,7 @@ private fun WideChrome(
             motion = motion,
             indeterminate = playback.loading,
             wavy = wavy,
+            active = active,
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .padding(start = 28.dp, end = 28.dp, bottom = 30.dp - 12.dp)
@@ -699,7 +789,16 @@ private fun PlayerProgress(
     motion: LyricMotion,
     indeterminate: Boolean,
     wavy: Boolean,
+    active: Boolean,
     modifier: Modifier,
     seekSlop: Dp,
     onSeek: ((Float) -> Unit)?,
-) = LyricProgress(motion.progress, indeterminate, wavy, modifier, seekSlop, onSeek)
+) = LyricProgress(
+    progress = { motion.progress },
+    indeterminate = indeterminate,
+    wavy = wavy,
+    modifier = modifier,
+    seekSlop = seekSlop,
+    active = active,
+    onSeek = onSeek,
+)

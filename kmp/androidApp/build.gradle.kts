@@ -27,6 +27,8 @@ android {
             applicationIdSuffix = ".perf"
             versionNameSuffix = "-perf"
             isDebuggable = false
+            isMinifyEnabled = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             matchingFallbacks += listOf("release")
             signingConfig = signingConfigs.getByName("debug")
             manifestPlaceholders["appLabel"] = "QPlayer (perf)"
