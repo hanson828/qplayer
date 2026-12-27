@@ -121,8 +121,13 @@ actual fun renderLyricPosterPng(
         (padX + coverSize).toFloat(),
         (padTop + coverSize).toFloat(),
     )
-    val coverBitmap = coverBytes?.takeIf { it.isNotEmpty() }?.let {
-        BitmapFactory.decodeByteArray(it, 0, it.size)
+    val coverBitmap = coverBytes?.takeIf { it.isNotEmpty() }?.let { bytes ->
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        var sample = 1
+        val minDim = min(opts.outWidth, opts.outHeight)
+        while (minDim / (sample * 2) >= coverSize) sample *= 2
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
     }
     val clipPath = Path().apply { addRoundRect(coverRect, 24f, 24f, Path.Direction.CW) }
     canvas.save()

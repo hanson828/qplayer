@@ -53,6 +53,7 @@ internal enum class LyricPart { Cover, Mode, Previous, Play, Next, Like }
 /** Source is never moved by the transition. Keep its bounds and the already loaded, small cover recording. */
 internal class LyricTransition(val motion: LyricMotion, val coverLayer: GraphicsLayer) {
     val bar = LyricAnchor()
+    val viewport = LyricAnchor()
     val coverTarget = LyricAnchor()
     var coverSourceRoundness = 0f
     var coverTargetRoundness = 0f
@@ -86,7 +87,7 @@ internal fun Modifier.lyricSource(part: LyricPart): Modifier {
     val transition = LocalLyricTransition.current ?: return this
     val anchor = transition.source(part)
     DisposableEffect(anchor) { onDispose { anchor.bounds = null } }
-    return onGloballyPositioned(anchor::place).graphicsLayer {
+    return onPlaced(anchor::place).graphicsLayer {
         alpha = 1f - transition.fraction.reveal(0f, 0.10f)
     }
 }
@@ -109,7 +110,7 @@ internal fun Modifier.lyricCoverSource(radius: Dp, edge: Dp): Modifier {
     DisposableEffect(anchor) { onDispose { anchor.bounds = null } }
     val density = LocalDensity.current
     val direction = LocalLayoutDirection.current
-    return onGloballyPositioned(anchor::place).graphicsLayer().drawWithCache {
+    return onPlaced(anchor::place).graphicsLayer().drawWithCache {
         val cover = transition.coverLayer
         val path = Path()
         onDrawWithContent {
@@ -243,7 +244,10 @@ internal fun Modifier.lyricBackdropTransition(): Modifier {
 @Composable
 internal fun Modifier.lyricContainer(motion: LyricMotion, viewport: LyricAnchor): Modifier {
     val transition = LocalLyricTransition.current
-    return onPlaced(viewport::place).graphicsLayer {
+    return onPlaced { coordinates ->
+        viewport.place(coordinates)
+        transition?.viewport?.place(coordinates)
+    }.graphicsLayer {
         val p = lyricEase(motion.slide)
         if (motion.slide <= 0.001f || p <= 0f) {
             alpha = 0f
@@ -334,4 +338,29 @@ internal fun Modifier.lyricChrome(motion: LyricMotion): Modifier = graphicsLayer
     alpha = p.reveal(0.16f, 0.76f)
     translationY = 24.dp.toPx() * (1f - p)
     compositingStrategy = CompositingStrategy.ModulateAlpha
+}
+
+/** Top-bar controls ride with the container's moving top/side edges during expand, collapse, and drag-dismiss. */
+@Composable
+internal fun Modifier.lyricTopChrome(motion: LyricMotion, edge: Int = 0): Modifier {
+    val transition = LocalLyricTransition.current
+    return graphicsLayer {
+        val p = lyricEase(motion.slide)
+        alpha = p.reveal(0.12f, 0.68f)
+        val bar = transition?.bar?.bounds
+        val root = transition?.viewport?.bounds
+        if (bar != null && root != null && bar.overlaps(root)) {
+            val inv = 1f - p
+            translationY = (bar.top - root.top) * inv
+            translationX = when {
+                edge < 0 -> (bar.left - root.left) * inv
+                edge > 0 -> (bar.right - root.right) * inv
+                else -> (bar.center.x - root.center.x) * inv
+            }
+        } else {
+            translationX = 0f
+            translationY = 24.dp.toPx() * (1f - p)
+        }
+        compositingStrategy = CompositingStrategy.ModulateAlpha
+    }
 }

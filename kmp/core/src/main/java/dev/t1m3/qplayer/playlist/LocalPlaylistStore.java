@@ -31,6 +31,7 @@ public final class LocalPlaylistStore {
     private static final String LEGACY_FILE = "custom-playlist.json";
 
     private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
+    private final Object writeLock = new Object();
     private final Path file;
     private final Path legacyFile;
     private final List<LocalPlaylist> playlists = new ArrayList<>();
@@ -90,7 +91,7 @@ public final class LocalPlaylistStore {
             if (!legacy.isEmpty()) {
                 LocalPlaylist migrated = LocalPlaylist.create(
                         I18n.tr("playlist.local.migratedName"), System.currentTimeMillis());
-                for (PlaylistTrack track : legacy) migrated.add(track);
+                migrated.addAll(legacy);
                 playlists.add(migrated);
                 Logger.info("migrated {} songs from the previous custom playlist", legacy.size());
             }
@@ -123,6 +124,22 @@ public final class LocalPlaylistStore {
     public synchronized boolean contains(String playlistId, String canonicalId) {
         LocalPlaylist playlist = find(playlistId);
         return playlist != null && playlist.contains(canonicalId);
+    }
+
+    /** Subscription membership query without copying the playlist's track list. */
+    public synchronized boolean isSubscribed(String playlistId, String sourcePlaylistId) {
+        LocalPlaylist playlist = find(playlistId);
+        return playlist != null && playlist.subscribed(sourcePlaylistId);
+    }
+
+    /** Cover path lookup without copying the playlist's track list. */
+    public synchronized String coverPathOf(String playlistId) {
+        LocalPlaylist playlist = find(playlistId);
+        return playlist != null && playlist.coverPath != null ? playlist.coverPath : "";
+    }
+
+    public synchronized boolean isDirty() {
+        return dirty;
     }
 
     /** Detached card metadata; no track/subscription copies are created. */
@@ -254,10 +271,7 @@ public final class LocalPlaylistStore {
             LocalPlaylist existing = LocalPlaylist.isLocalPlaylistId(copy.id) ? find(copy.id) : null;
             copy.sanitize();
             if (existing != null) {
-                int addedHere = 0;
-                for (PlaylistTrack track : copy.tracks) {
-                    if (existing.add(track)) addedHere++;
-                }
+                int addedHere = existing.addAll(copy.tracks);
                 boolean subChanged = false;
                 for (PlaylistSubscription sub : copy.subscriptions) {
                     if (existing.subscribe(sub)) subChanged = true;
@@ -286,18 +300,25 @@ public final class LocalPlaylistStore {
     }
 
     /** Returns true only when the current state is durable. Failures remain retryable. */
-    public synchronized boolean save() {
-        if (readFailure != null) return false;
-        if (!dirty) return true;
-        try {
-            State state = new State();
-            state.items = new ArrayList<>(playlists);
-            StorageFiles.writeUtf8Atomic(file, gson.toJson(state));
-            dirty = false;
-            return true;
-        } catch (Exception error) {
-            Logger.warn("local playlists save failed: {}", error.getMessage());
-            return false;
+    public boolean save() {
+        synchronized (writeLock) {
+            State state;
+            synchronized (this) {
+                if (readFailure != null) return false;
+                if (!dirty) return true;
+                state = new State();
+                state.items = new ArrayList<>(playlists.size());
+                for (LocalPlaylist playlist : playlists) state.items.add(copy(playlist));
+                dirty = false;
+            }
+            try {
+                StorageFiles.writeUtf8Atomic(file, gson.toJson(state));
+                return true;
+            } catch (Exception error) {
+                synchronized (this) { dirty = true; }
+                Logger.warn("local playlists save failed: {}", error.getMessage());
+                return false;
+            }
         }
     }
 
@@ -340,8 +361,70 @@ public final class LocalPlaylistStore {
         return false;
     }
 
-    private LocalPlaylist copy(LocalPlaylist playlist) {
-        return gson.fromJson(gson.toJson(playlist), LocalPlaylist.class);
+    private static LocalPlaylist copy(LocalPlaylist src) {
+        LocalPlaylist out = new LocalPlaylist();
+        out.id = src.id;
+        out.name = src.name;
+        out.description = src.description;
+        out.coverPath = src.coverPath;
+        out.createdAtMs = src.createdAtMs;
+        out.updatedAtMs = src.updatedAtMs;
+        out.sortField = src.sortField;
+        out.sortDescending = src.sortDescending;
+        if (src.tracks != null) {
+            List<PlaylistTrack> tracks = new ArrayList<>(src.tracks.size());
+            for (PlaylistTrack t : src.tracks) {
+                if (t != null) tracks.add(copyTrack(t));
+            }
+            out.tracks = tracks;
+        } else {
+            out.tracks = new ArrayList<>();
+        }
+        if (src.subscriptions != null) {
+            List<PlaylistSubscription> subs = new ArrayList<>(src.subscriptions.size());
+            for (PlaylistSubscription s : src.subscriptions) {
+                if (s != null) subs.add(copySubscription(s));
+            }
+            out.subscriptions = subs;
+        } else {
+            out.subscriptions = new ArrayList<>();
+        }
+        return out;
+    }
+
+    private static PlaylistTrack copyTrack(PlaylistTrack src) {
+        PlaylistTrack out = new PlaylistTrack();
+        out.mediaId = src.mediaId;
+        out.provider = src.provider;
+        out.providerName = src.providerName;
+        out.source = src.source;
+        out.title = src.title;
+        out.artist = src.artist;
+        out.artistMediaId = src.artistMediaId;
+        out.artistIdsCsv = src.artistIdsCsv;
+        out.artistNamesCsv = src.artistNamesCsv;
+        out.album = src.album;
+        out.durationMs = src.durationMs;
+        out.coverUrl = src.coverUrl;
+        out.filePath = src.filePath;
+        out.contentUri = src.contentUri;
+        out.neteaseId = src.neteaseId;
+        out.origin = src.origin;
+        out.addedAtMs = src.addedAtMs;
+        return out;
+    }
+
+    private static PlaylistSubscription copySubscription(PlaylistSubscription src) {
+        PlaylistSubscription out = new PlaylistSubscription();
+        out.sourcePlaylistId = src.sourcePlaylistId;
+        out.provider = src.provider;
+        out.name = src.name;
+        out.providerName = src.providerName;
+        out.artworkUrl = src.artworkUrl;
+        out.lastSyncedAtMs = src.lastSyncedAtMs;
+        out.trackCount = src.trackCount;
+        out.lastError = src.lastError;
+        return out;
     }
 
     /** Read the pre-multi-playlist file. Its records are the same shape modulo

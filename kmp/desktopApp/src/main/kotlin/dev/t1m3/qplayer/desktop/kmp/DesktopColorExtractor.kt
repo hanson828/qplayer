@@ -31,7 +31,7 @@ object DesktopColorExtractor : ColorExtractor {
                     val info = ImageInfo(SAMPLE, SAMPLE, ColorType.RGBA_8888, ColorAlphaType.UNPREMUL, ColorSpace.sRGB)
                     if (!small.allocPixels(info)) return null
                     val scaled = small.peekPixels()?.use { pixels ->
-                        source.scalePixels(pixels, SamplingMode.DEFAULT, false)
+                        source.scalePixels(pixels, SamplingMode.LINEAR, false)
                     } ?: false
                     if (!scaled) return null
                     val bytes = small.readPixels(info, SAMPLE * 4, 0, 0) ?: return null

@@ -60,14 +60,11 @@ object AndroidLyricFontHost : LyricFontHost {
 
     private fun completeIndexScan() {
         val active = selectionState.value
-        val before400 = cachedFile(active, 400)?.absolutePath
-        val before600 = cachedFile(active, 600)?.absolutePath
         imported.reload()
         indexPostProcessed = true
         val custom = active.isNotEmpty() && active != LyricFontHost.BUNDLED && active != LyricFontHost.SYSTEM
-        val after400 = if (custom) file(active, 400)?.absolutePath else null
-        val after600 = if (custom) file(active, 600)?.absolutePath else null
-        if (custom && (after400 != before400 || after600 != before600)) {
+        if (custom) {
+            clearCachedFamily(active)
             revisionState.update { it + 1 }
         }
         familiesChangedCallback?.invoke()
@@ -87,11 +84,19 @@ object AndroidLyricFontHost : LyricFontHost {
     }
 
     override fun reloadFileIndex() {
+        clearCachedFamily(null)
         imported.reload()
         revisionState.update { it + 1 }
     }
 
-    override fun importFont(bytes: ByteArray?, filename: String?): String? = imported.importFont(bytes, filename)
+    override fun importFont(bytes: ByteArray?, filename: String?): String? {
+        val family = imported.importFont(bytes, filename)
+        if (family != null) {
+            clearCachedFamily(family)
+            revisionState.update { it + 1 }
+        }
+        return family
+    }
 
     override fun listFamilies(): Array<String> {
         val seen = HashSet<String>()
@@ -143,10 +148,28 @@ object AndroidLyricFontHost : LyricFontHost {
         prefs.edit().putString(key, path).apply()
     }
 
+    private fun clearCachedFamily(family: String?) {
+        val prefs = cachePrefs ?: return
+        if (family == null) {
+            prefs.edit().clear().apply()
+            return
+        }
+        val prefix = "$family|"
+        val editor = prefs.edit()
+        var modified = false
+        for (key in prefs.all.keys) {
+            if (key.startsWith(prefix)) {
+                editor.remove(key)
+                modified = true
+            }
+        }
+        if (modified) editor.apply()
+    }
+
     private fun file(family: String, weight: Int): File? {
         val resolved = AndroidFontIndex.instance().file(family, weight)
+            ?: imported.fileIfLoaded(family, weight)
             ?: cachedFile(family, weight)
-            ?: imported.file(family, weight)
         if (resolved != null) cacheFile(family, weight, resolved)
         return resolved
     }

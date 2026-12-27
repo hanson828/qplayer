@@ -16,11 +16,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import dev.t1m3.qplayer.app.design.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerIcon
@@ -48,6 +51,8 @@ internal fun SleepTimerDialog(host: PageHost, active: Boolean, onDismiss: () -> 
     val finishTrack by bridge.playback.state.collectDerived { it.sleepTimerFinishTrack }
     val waitingTrackEnd by bridge.playback.state.collectDerived { it.sleepTimerWaitingTrackEnd }
     val running = remaining > 0
+    var customMinutes by remember(active) { mutableStateOf("") }
+    val parsedMinutes = customMinutes.toIntOrNull()?.takeIf { it in 1..480 }
 
     MiuixDialog(
         show = active,
@@ -60,6 +65,7 @@ internal fun SleepTimerDialog(host: PageHost, active: Boolean, onDismiss: () -> 
             else -> bridge.text("sleepTimer.description")
         },
         showAcceptButton = false,
+        maxHeightFraction = 0.85f,
         rejectText = bridge.text("common.close"),
     ) {
         Column(Modifier.fillMaxWidth()) {
@@ -73,6 +79,40 @@ internal fun SleepTimerDialog(host: PageHost, active: Boolean, onDismiss: () -> 
                         }
                     }
                 }
+            }
+            Spacer(Modifier.height(Ui.space3))
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Ui.space2),
+            ) {
+                DialogTextField(
+                    value = customMinutes,
+                    onValueChange = { raw ->
+                        customMinutes = raw.filter { it.isDigit() }.take(3)
+                    },
+                    modifier = Modifier.weight(1f),
+                    label = bridge.text("sleepTimer.customHint"),
+                    leadingIcon = "schedule",
+                    onAccepted = {
+                        if (parsedMinutes != null) {
+                            bridge.playback.setSleepTimer(parsedMinutes)
+                            onDismiss()
+                        }
+                    },
+                )
+                MiuixButton(
+                    text = bridge.text("sleepTimer.customSet"),
+                    onClick = {
+                        if (parsedMinutes != null) {
+                            bridge.playback.setSleepTimer(parsedMinutes)
+                            onDismiss()
+                        }
+                    },
+                    enabled = parsedMinutes != null,
+                    modifier = Modifier.height(48.dp),
+                    type = ButtonType.FilledTonal,
+                )
             }
             Spacer(Modifier.height(Ui.space3))
             Row(

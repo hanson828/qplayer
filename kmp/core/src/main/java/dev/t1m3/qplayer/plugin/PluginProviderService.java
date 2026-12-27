@@ -27,9 +27,30 @@ import java.util.Map;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Validates JSON-like plugin responses and qualifies every native entity id. */
 public final class PluginProviderService {
+    private static final AtomicInteger PARSE_THREAD_SEQ = new AtomicInteger();
+    /** Offloads response DTO validation + DNS URL screening from the single-threaded Rhino actor. */
+    private static final Executor PARSE_EXECUTOR = createParseExecutor();
+
+    private static Executor createParseExecutor() {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                2, 4, 30L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, "qplayer-plugin-parse-" + PARSE_THREAD_SEQ.incrementAndGet());
+                    t.setDaemon(true);
+                    return t;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
     private static final int MAX_LABEL_CHARS = 4096;
     private static final int MAX_DESCRIPTION_CHARS = 1024 * 1024;
     private static final int MAX_CURSOR_CHARS = 8192;
@@ -86,7 +107,7 @@ public final class PluginProviderService {
     public CompletableFuture<ProviderHome> home(String provider, int limit) {
         return manager.invoke(provider, ProviderCapability.HOME.wireName(),
                 Collections.<String, Object>singletonMap("limit", Math.max(1, Math.min(100, limit))))
-                .thenApply(raw -> parseHome(provider, raw));
+                .thenApplyAsync(raw -> parseHome(provider, raw), PARSE_EXECUTOR);
     }
 
     public CompletableFuture<Page<Album>> searchAlbums(String provider, String query,
@@ -115,7 +136,7 @@ public final class PluginProviderService {
         final long startedAtNanos = System.nanoTime();
         return manager.invoke(id.provider(), ProviderCapability.PLAYLIST_DETAILS.wireName(),
                 Collections.<String, Object>singletonMap("id", id.nativeId()))
-                .thenApply(raw -> {
+                .thenApplyAsync(raw -> {
                     long providerMs = (System.nanoTime() - startedAtNanos) / 1_000_000L;
                     long parseStartNanos = System.nanoTime();
                     Playlist playlist = parsePlaylist(id.provider(), map(raw, "playlist"));
@@ -123,7 +144,7 @@ public final class PluginProviderService {
                             id, playlist.songs.size(), providerMs,
                             (System.nanoTime() - parseStartNanos) / 1_000_000L);
                     return playlist;
-                });
+                }, PARSE_EXECUTOR);
     }
 
     public CompletableFuture<List<Song>> songsByIds(String provider, List<String> canonicalIds) {
@@ -207,6 +228,40 @@ public final class PluginProviderService {
                 .thenApply(raw -> parseCommentPage(id.provider(), raw, false));
     }
 
+    /** Post a top-level comment or reply to a song comment via its owning plugin. */
+    public CompletableFuture<SongComment> postSongComment(MediaId id, String content, String replyToCommentId) {
+        id.requireKind(MediaKind.SONG);
+        String trimmedContent = content != null ? content.trim() : "";
+        if (trimmedContent.isEmpty()) {
+            throw new IllegalArgumentException("comment content is required");
+        }
+        if (trimmedContent.length() > 2000) {
+            throw new IllegalArgumentException("comment content exceeds 2000 characters");
+        }
+        String targetReplyId = replyToCommentId != null ? replyToCommentId.trim() : "";
+        Map<String, Object> arguments = new LinkedHashMap<>();
+        arguments.put("id", id.nativeId());
+        arguments.put("content", trimmedContent);
+        arguments.put("replyToCommentId", targetReplyId);
+        return manager.invoke(id.provider(), ProviderCapability.SONG_COMMENT_POST.wireName(), arguments)
+                .thenApply(raw -> parsePostedComment(id.provider(), raw));
+    }
+
+    /** Like or unlike a song comment via its owning plugin. */
+    public CompletableFuture<Boolean> likeSongComment(MediaId id, String commentId, boolean liked) {
+        id.requireKind(MediaKind.SONG);
+        String targetCommentId = commentId != null ? commentId.trim() : "";
+        if (targetCommentId.isEmpty()) {
+            throw new IllegalArgumentException("commentId is required");
+        }
+        Map<String, Object> arguments = new LinkedHashMap<>();
+        arguments.put("id", id.nativeId());
+        arguments.put("commentId", targetCommentId);
+        arguments.put("liked", liked);
+        return manager.invoke(id.provider(), ProviderCapability.SONG_COMMENT_LIKE.wireName(), arguments)
+                .thenApply(PluginProviderService::successValue);
+    }
+
     public CompletableFuture<Album> album(MediaId id) {
         id.requireKind(MediaKind.ALBUM);
         return manager.invoke(id.provider(), ProviderCapability.ALBUM_DETAILS.wireName(),
@@ -275,15 +330,13 @@ public final class PluginProviderService {
         arguments.put("operation", "list");
         return manager.invoke(provider, ProviderCapability.LIKE.wireName(), arguments)
                 .thenApply(raw -> {
-                    Set<String> result = new LinkedHashSet<>();
-                    for (Object value : boundedList(raw, "like list response", 100_000)) {
-                        String nativeId = optionalString(value);
-                        if (!nativeId.isEmpty()) {
-                            result.add(MediaId.of(provider, MediaKind.SONG, nativeId).toString());
-                        }
-                        if (result.size() >= 100_000) {
-                            throw new PluginExecutionException("plugin returned too many liked songs");
-                        }
+                    List<Object> values = boundedList(raw, "like list response", 100_000);
+                    int capacity = Math.max(16, (int) ((values.size() * 4L) / 3L) + 1);
+                    Set<String> result = new LinkedHashSet<>(capacity);
+                    for (Object value : values) {
+                        if (value == null) continue;
+                        if (value instanceof String && ((String) value).isEmpty()) continue;
+                        result.add(qualify(provider, MediaKind.SONG, value));
                     }
                     return Collections.unmodifiableSet(result);
                 });
@@ -507,7 +560,7 @@ public final class PluginProviderService {
         Map<String, Object> object = map(raw, "searchSongs response");
         List<Object> items = boundedList(object.get("items"), "searchSongs.items", 200);
         Page<Song> page = new Page<>();
-        page.items.addAll(parseSongs(provider, items, "searchSongs"));
+        parseSongsInto(provider, items, "searchSongs", page.items);
         page.nextCursor = boundedString(object.get("nextCursor"), MAX_CURSOR_CHARS,
                 "searchSongs.nextCursor", false);
         return page;
@@ -536,8 +589,8 @@ public final class PluginProviderService {
         ProviderHome home = new ProviderHome();
         Object songs = value.get("songs");
         if (songs instanceof List) {
-            home.songs.addAll(parseSongs(provider,
-                    boundedList(songs, "home songs", 100), "home songs"));
+            parseSongsInto(provider,
+                    boundedList(songs, "home songs", 100), "home songs", home.songs);
         }
         Object playlists = value.get("playlists");
         if (playlists instanceof List) {
@@ -603,7 +656,9 @@ public final class PluginProviderService {
      * held to the same network grant.
      */
     private String artworkThumb(String provider, Map<String, Object> object, String full) {
-        String thumb = allowedUrl(provider, optionalString(object.get("artworkThumbUrl")));
+        String rawThumb = optionalString(object.get("artworkThumbUrl"));
+        if (rawThumb.isEmpty() || rawThumb.equals(full)) return full;
+        String thumb = allowedUrl(provider, rawThumb);
         return thumb.isEmpty() ? full : thumb;
     }
 
@@ -625,10 +680,18 @@ public final class PluginProviderService {
      */
     private List<Song> parseSongs(String provider, List<Object> values, String label) {
         List<Song> songs = new ArrayList<>(values.size());
+        parseSongsInto(provider, values, label, songs);
+        return songs;
+    }
+
+    private void parseSongsInto(String provider, List<Object> values, String label, List<Song> target) {
+        if (target instanceof ArrayList) {
+            ((ArrayList<?>) target).ensureCapacity(target.size() + values.size());
+        }
         int dropped = 0;
         for (Object value : values) {
             try {
-                songs.add(parseSong(provider, map(value, "song")));
+                target.add(parseSong(provider, map(value, "song")));
             } catch (PluginExecutionException | IllegalArgumentException malformed) {
                 if (dropped == 0) {
                     Logger.warn("plugin {} {}: dropping unusable song entry: {}",
@@ -641,7 +704,6 @@ public final class PluginProviderService {
             Logger.warn("plugin {} {}: dropped {} unusable song entries in total",
                     provider, label, dropped);
         }
-        return songs;
     }
 
     private Song parseSong(String provider, Map<String, Object> object) {
@@ -719,9 +781,9 @@ public final class PluginProviderService {
                             "playlist.owner.name", false));
         }
         if (object.get("songs") instanceof List) {
-            playlist.songs.addAll(parseSongs(provider,
+            parseSongsInto(provider,
                     boundedList(object.get("songs"), "playlist songs", 20_000),
-                    "playlist songs"));
+                    "playlist songs", playlist.songs);
         }
         return playlist;
     }
@@ -754,8 +816,9 @@ public final class PluginProviderService {
             album.artistMediaId = album.artists.get(0).id;
         }
         if (object.get("songs") instanceof List) {
-            album.songs.addAll(parseSongs(provider,
-                    boundedList(object.get("songs"), "album songs", 5000), "album songs"));
+            parseSongsInto(provider,
+                    boundedList(object.get("songs"), "album songs", 5000),
+                    "album songs", album.songs);
         }
         return album;
     }
@@ -775,8 +838,9 @@ public final class PluginProviderService {
         artist.songCount = (int) boundedLong(object.get("songCount"), 0L,
                 10_000_000L, "artist.songCount");
         if (object.get("songs") instanceof List) {
-            artist.songs.addAll(parseSongs(provider,
-                    boundedList(object.get("songs"), "artist songs", 1000), "artist songs"));
+            parseSongsInto(provider,
+                    boundedList(object.get("songs"), "artist songs", 1000),
+                    "artist songs", artist.songs);
         }
         if (object.get("albums") instanceof List) {
             for (Object item : boundedList(object.get("albums"), "artist albums", 1000)) {
@@ -787,28 +851,43 @@ public final class PluginProviderService {
     }
 
     private static void populateSongArtistAliases(Song song) {
-        StringBuilder names = new StringBuilder();
-        StringBuilder ids = new StringBuilder();
-        for (MediaRef artist : song.artists) {
-            if (names.length() > 0) names.append(" / ");
+        int count = song.artists.size();
+        if (count == 0) {
+            song.artist = "";
+            song.artistIdsCsv = "";
+            song.artistNamesCsv = "";
+            return;
+        }
+        if (count == 1) {
+            MediaRef only = song.artists.get(0);
+            song.artist = only.name;
+            song.artistIdsCsv = only.id;
+            song.artistNamesCsv = only.name;
+            song.artistMediaId = only.id;
+            return;
+        }
+        StringBuilder names = new StringBuilder(count * 16);
+        StringBuilder ids = new StringBuilder(count * 24);
+        StringBuilder rawNames = new StringBuilder(count * 16);
+        for (int i = 0; i < count; i++) {
+            MediaRef artist = song.artists.get(i);
+            if (i > 0) {
+                names.append(" / ");
+                ids.append(',');
+                rawNames.append((char) 1);
+            }
             names.append(artist.name);
-            if (ids.length() > 0) ids.append(',');
             ids.append(artist.id);
+            rawNames.append(artist.name);
         }
         song.artist = names.toString();
         song.artistIdsCsv = ids.toString();
-        song.artistNamesCsv = joinArtistNames(song.artists);
-        if (!song.artists.isEmpty()) song.artistMediaId = song.artists.get(0).id;
+        song.artistNamesCsv = rawNames.toString();
+        song.artistMediaId = song.artists.get(0).id;
     }
 
-    private static String joinArtistNames(List<MediaRef> artists) {
-        StringBuilder value = new StringBuilder();
-        for (MediaRef artist : artists) {
-            if (value.length() > 0) value.append((char) 1);
-            value.append(artist.name);
-        }
-        return value.toString();
-    }
+    private static final java.util.regex.Pattern STREAM_HEADER_NAME =
+            java.util.regex.Pattern.compile("[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}");
 
     private StreamDescriptor parseStream(String provider, Object raw) {
         Map<String, Object> object = map(raw, "resolveStream response");
@@ -825,7 +904,7 @@ public final class PluginProviderService {
             for (Map.Entry<?, ?> header : ((Map<?, ?>) headers).entrySet()) {
                 String name = String.valueOf(header.getKey());
                 String value = String.valueOf(header.getValue());
-                if (!name.matches("[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}")
+                if (!STREAM_HEADER_NAME.matcher(name).matches()
                         || value.length() > 8192 || value.indexOf('\r') >= 0
                         || value.indexOf('\n') >= 0) {
                     throw new PluginExecutionException("stream returned an invalid header");
@@ -889,6 +968,31 @@ public final class PluginProviderService {
         Object supportsLatest = root.get("supportsLatest");
         page.supportsLatest = supportsLatest == null || Boolean.TRUE.equals(supportsLatest);
         return page;
+    }
+
+    @SuppressWarnings("unchecked")
+    private SongComment parsePostedComment(String provider, Object raw) {
+        if (raw instanceof Boolean) {
+            if (Boolean.FALSE.equals(raw)) {
+                throw new IllegalStateException("comment post rejected");
+            }
+            return null;
+        }
+        if (raw instanceof Map<?, ?>) {
+            Map<String, Object> root = (Map<String, Object>) raw;
+            if (Boolean.FALSE.equals(root.get("success"))) {
+                throw new IllegalStateException("comment post rejected");
+            }
+            Object nested = root.get("comment");
+            if (nested instanceof Map<?, ?>) {
+                return parseCommentItem(provider, map(nested, "posted comment"), false);
+            }
+            Object content = root.get("content");
+            if (content instanceof String && !((String) content).trim().isEmpty()) {
+                return parseCommentItem(provider, root, false);
+            }
+        }
+        return null;
     }
 
     private SongComment parseCommentItem(String provider, Map<String, Object> item, boolean allowNestedReplies) {

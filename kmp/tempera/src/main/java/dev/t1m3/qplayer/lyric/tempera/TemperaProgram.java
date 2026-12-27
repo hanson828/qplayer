@@ -1,7 +1,6 @@
 package dev.t1m3.qplayer.lyric.tempera;
 
-import com.ibm.icu.text.BreakIterator;
-import com.ibm.icu.util.ULocale;
+import dev.t1m3.qplayer.lyric.UnicodeBreaks;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -75,17 +74,6 @@ public final class TemperaProgram {
         ParagraphDraft(List<TemperaTypes.CompiledLine> lines, String boundary) {
             this.lines = lines;
             this.boundary = boundary;
-        }
-    }
-
-    /** 段落超长时的候选切点。 */
-    private static final class Cand {
-        final int splitIndex;
-        final double gap;
-
-        Cand(int splitIndex, double gap) {
-            this.splitIndex = splitIndex;
-            this.gap = gap;
         }
     }
 
@@ -167,34 +155,29 @@ public final class TemperaProgram {
             return new ArrayList<>();
         }
         List<TemperaTypes.GraphemeTiming> timeline = TemperaText.buildLineGraphemeTimeline(line);
-        BreakIterator words = BreakIterator.getWordInstance(ULocale.ROOT);
-        words.setText(line.fullText);
         List<TemperaTypes.Segment> segments = new ArrayList<>();
-        int startOffset = words.first();
-        int glyphOffset = startOffset;
-        int glyphStart = 0;
-        int glyphEnd = 0;
-        boolean wordLike = false;
-        for (int endOffset = words.next(); endOffset != BreakIterator.DONE; endOffset = words.next()) {
-            wordLike |= words.getRuleStatus() >= BreakIterator.WORD_NONE_LIMIT;
-            while (glyphOffset < endOffset) {
-                glyphOffset += timeline.get(glyphEnd++).charText.length();
+        int[] state = {0, 0, 0, 0}; // startOffset, glyphOffset, glyphStart, glyphEnd
+        boolean[] wordLikeFlag = {false};
+        UnicodeBreaks.forEachWordBoundary(line.fullText, (endOffset, isWordLike) -> {
+            wordLikeFlag[0] |= isWordLike;
+            while (state[1] < endOffset) {
+                state[1] += timeline.get(state[3]++).charText.length();
             }
             // 分词规则和字素规则的边界可能不同。只在两者重合处生成片段。
-            if (glyphOffset != endOffset) continue;
+            if (state[1] != endOffset) return;
             TemperaTypes.Segment seg = new TemperaTypes.Segment();
-            seg.text = line.fullText.substring(startOffset, endOffset);
-            seg.startOffset = startOffset;
+            seg.text = line.fullText.substring(state[0], endOffset);
+            seg.startOffset = state[0];
             seg.endOffset = endOffset;
-            seg.graphemes = new ArrayList<>(timeline.subList(glyphStart, glyphEnd));
-            seg.startTime = timeline.get(glyphStart).startTime;
-            seg.endTime = timeline.get(glyphEnd - 1).endTime;
-            seg.isWordLike = wordLike;
+            seg.graphemes = new ArrayList<>(timeline.subList(state[2], state[3]));
+            seg.startTime = timeline.get(state[2]).startTime;
+            seg.endTime = timeline.get(state[3] - 1).endTime;
+            seg.isWordLike = wordLikeFlag[0];
             segments.add(seg);
-            startOffset = endOffset;
-            glyphStart = glyphEnd;
-            wordLike = false;
-        }
+            state[0] = endOffset;
+            state[2] = state[3];
+            wordLikeFlag[0] = false;
+        });
 
         // 黏连标点合并：把无时间的标点并到前一个词段后面，让它随下一个词一起出现，
         // 并把本段结尾拖到那个词起点（解析器没覆盖的标点自身无时间）。
@@ -264,19 +247,13 @@ public final class TemperaProgram {
                 System.err.println("splitOversizedDraft: 检测到死循环，跳出");
                 break;
             }
-            List<Cand> candidates = new ArrayList<>();
-            for (int s = 2; s < remaining.size() - 1; s += 1) {
-                double gap = remaining.get(s).startTime - remaining.get(s + 1).renderEndTime;
-                if (!Double.isNaN(gap)) {
-                    candidates.add(new Cand(s, gap));
-                }
-            }
             double bestGap = Double.NEGATIVE_INFINITY;
             int rawSplitIndex = Math.min(4, remaining.size() - 1);
-            for (Cand c : candidates) {
-                if (c.gap > bestGap) {
-                    bestGap = c.gap;
-                    rawSplitIndex = c.splitIndex;
+            for (int s = 2; s < remaining.size() - 1; s += 1) {
+                double gap = remaining.get(s).startTime - remaining.get(s - 1).renderEndTime;
+                if (!Double.isNaN(gap) && gap > bestGap) {
+                    bestGap = gap;
+                    rawSplitIndex = s;
                 }
             }
             int splitIndex = Math.max(1, rawSplitIndex);

@@ -67,6 +67,9 @@ kotlin {
         getByName("desktopMain") {
             dependsOn(jvmShared)
         }
+        getByName("desktopTest").dependencies {
+            implementation(libs.junit)
+        }
         val iosMain = create("iosMain") {
             dependsOn(commonMain.get())
             dependencies {

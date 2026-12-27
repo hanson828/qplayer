@@ -1,7 +1,6 @@
 package dev.t1m3.qplayer.app.shell
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
@@ -24,7 +23,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.text.style.TextOverflow
@@ -62,10 +60,6 @@ fun SidebarItem(
         },
         Ui.springSnappy(),
     )
-    val pressScale by animateFloatAsState(
-        if (pressed) 0.90f else 1f,
-        if (pressed) Ui.springSnappy(visibilityThreshold = 0.001f) else Ui.springBouncy(visibilityThreshold = 0.001f),
-    )
     val glyphColor by animateColorAsState(
         if (selected) colors.accent else colors.textSecondary,
         Ui.springSnappy(),
@@ -93,11 +87,7 @@ fun SidebarItem(
                 color = glyphColor,
                 modifier = Modifier
                     .align(if (expanded) Alignment.CenterStart else Alignment.Center)
-                    .offset(x = if (expanded) 14.dp else 0.dp)
-                    .graphicsLayer {
-                        scaleX = pressScale
-                        scaleY = pressScale
-                    },
+                    .offset(x = if (expanded) 14.dp else 0.dp),
             )
             if (expanded) {
                 BasicText(

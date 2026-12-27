@@ -32,6 +32,7 @@ import androidx.compose.ui.zIndex
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.bridge.SongActionsState
 import dev.t1m3.qplayer.app.bridge.SongItem
+import dev.t1m3.qplayer.app.bridge.SongKind
 import dev.t1m3.qplayer.app.design.Ui
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -194,6 +195,7 @@ fun VirtualSongList(
     }
 
     BoxWithConstraints(modifier.clipToBounds()) {
+        val rowKnownWidth = (maxWidth - horizontalPadding * 2).coerceAtLeast(0.dp)
         val viewport = constraints.maxHeight.toFloat()
         SideEffect { state.viewportHeight = viewport }
         val edge = minOf(with(density) { 64.dp.toPx() }, viewport / 4f)
@@ -233,14 +235,18 @@ fun VirtualSongList(
             }
             items(songs.size, contentType = { "song" }) { index ->
                 val song = songs[index]
-                val dragging = reorder.active
-                val target = when {
-                    !dragging || reorder.dropIndex < 0 -> 0f
-                    reorder.dragFrom < reorder.dropIndex && index > reorder.dragFrom && index <= reorder.dropIndex -> -stridePx
-                    reorder.dragFrom > reorder.dropIndex && index >= reorder.dropIndex && index < reorder.dragFrom -> stridePx
-                    else -> 0f
+                val dragging = reorderable && reorder.active
+                val shift = if (dragging) {
+                    val target = when {
+                        reorder.dropIndex < 0 -> 0f
+                        reorder.dragFrom < reorder.dropIndex && index > reorder.dragFrom && index <= reorder.dropIndex -> -stridePx
+                        reorder.dragFrom > reorder.dropIndex && index >= reorder.dropIndex && index < reorder.dragFrom -> stridePx
+                        else -> 0f
+                    }
+                    reorderShift(target, true)
+                } else {
+                    null
                 }
-                val shift = reorderShift(target, dragging)
                 val eligible = !menuEligibilityFromModel || song.menuEnabled
                 val highlighted = highlightCurrent && if (highlightByFilePath) {
                     currentFilePath.isNotEmpty() && song.filePath == currentFilePath
@@ -252,12 +258,13 @@ fun VirtualSongList(
                     bridge = bridge,
                     song = song,
                     modifier = Modifier.graphicsLayer {
-                        translationY = if (reorder.active) shift.value else 0f
+                        translationY = shift?.value ?: 0f
                         alpha = if (reorder.dragFrom == index) 0f else 1f
                     },
                     onClick = { onActivated(index) },
                     highlighted = highlighted,
                     contentInset = rowInset,
+                    knownWidth = rowKnownWidth,
                     offlineReady = showOfflineBadge && song.cachedOffline,
                     removable = removable && !selectMode,
                     onRemove = { onRemove(index) },
@@ -292,7 +299,12 @@ fun VirtualSongList(
                     },
                     showDownloadButton = actionsState.downloadHelperEnabled && songMenu && !selectMode,
                     onDownload = {
-                        bridge.songActions.requestDownloadQuality(song.key)
+                        when (song.kind) {
+                            SongKind.LocalFile -> bridge.songActions.downloadLocalFile(song.filePath)
+                            SongKind.Media -> bridge.songActions.requestDownloadQuality(song.mediaId)
+                            SongKind.NeteaseSong -> bridge.songActions.requestDownloadQuality("netease:song:${song.songId}")
+                            SongKind.None -> Unit
+                        }
                         onDownloadClicked()
                     },
                     onMenuDownload = onDownloadClicked,

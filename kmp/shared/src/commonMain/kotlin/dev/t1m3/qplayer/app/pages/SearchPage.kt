@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -196,7 +197,7 @@ fun SearchPage(host: PageHost, modifier: Modifier = Modifier) {
                         loadMoreEnabled = state.hasMore && !state.loading,
                         onLoadMore = { search.loadMoreSearch() },
                         onActivated = { i ->
-                            search.playSearchRow(i)
+                            state.rows.getOrNull(i)?.let { search.playSearchRow(it) }
                             recordCurrentSearch()
                         },
                         onLikeClicked = { recordCurrentSearch() },
@@ -315,11 +316,15 @@ fun SearchPage(host: PageHost, modifier: Modifier = Modifier) {
                 SearchModePill(text = bridge.text(key), selected = mode == value, onClick = { selectMode(value) })
             }
         }
-        val hairline = if (idle) idleScroll.value > 1 else when (mode) {
-            SearchMode.SONG -> songState.contentY > 1f
-            SearchMode.ALBUM -> albumState.scrolledPastTop()
-            SearchMode.ARTIST -> artistState.scrolledPastTop()
-            else -> playlistState.scrolledPastTop()
+        val hairline by remember(idle, mode, idleScroll, songState, albumState, artistState, playlistState) {
+            derivedStateOf {
+                if (idle) idleScroll.value > 1 else when (mode) {
+                    SearchMode.SONG -> songState.contentY > 1f
+                    SearchMode.ALBUM -> albumState.scrolledPastTop()
+                    SearchMode.ARTIST -> artistState.scrolledPastTop()
+                    else -> playlistState.scrolledPastTop()
+                }
+            }
         }
         if (hairline) {
             Box(Modifier.offset(y = headerH - 1.dp).fillMaxWidth().height(1.dp).background(colors.hairline))

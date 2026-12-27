@@ -130,12 +130,7 @@ fun RecentPlaybackPage(host: PageHost, modifier: Modifier = Modifier) {
         val topInset = Ui.headerHeight + tabBarHeight
 
         val blockHeight = if (compact) 76.dp else 88.dp
-        val contentY = with(density) { historyListState.contentY.toDp() }
-        val blockProgress = ((contentY - 16.dp) / 28.dp).coerceIn(0f, 1f)
         val headerThresholdPx = with(density) { 1.dp.toPx() }
-        val historyElevated = historyListState.contentY > headerThresholdPx
-        val statsElevated = statsListState.firstVisibleItemIndex > 0 ||
-            statsListState.firstVisibleItemScrollOffset > headerThresholdPx.toInt()
 
         AnimatedContent(
             targetState = tab,
@@ -226,8 +221,18 @@ fun RecentPlaybackPage(host: PageHost, modifier: Modifier = Modifier) {
             RouteHeader(
                 title = title,
                 onBack = host::popPage,
-                titleOpacity = if (tab == RecentTab.Stats || emptyHistory) 1f else blockProgress,
-                elevated = if (tab == RecentTab.History) historyElevated else statsElevated,
+                titleOpacityProvider = {
+                    if (tab == RecentTab.Stats || emptyHistory) 1f
+                    else ((with(density) { historyListState.contentY.toDp() } - 16.dp) / 28.dp).coerceIn(0f, 1f)
+                },
+                elevatedProvider = {
+                    if (tab == RecentTab.History) {
+                        historyListState.contentY > headerThresholdPx
+                    } else {
+                        statsListState.firstVisibleItemIndex > 0 ||
+                            statsListState.firstVisibleItemScrollOffset > headerThresholdPx.toInt()
+                    }
+                },
             ) {
                 if (tab == RecentTab.Stats) {
                     GlyphIconButton(

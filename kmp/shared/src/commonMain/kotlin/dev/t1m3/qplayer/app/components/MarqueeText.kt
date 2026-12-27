@@ -13,7 +13,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -97,30 +97,42 @@ fun MarqueeText(
                     .height(lineHeight)
                     .clipToBounds()
                     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                    .drawWithContent {
-                        val x = scrollX.value
-                        translate(left = x, top = (size.height - loop.size.height) / 2f) {
-                            drawText(loop)
-                        }
+                    .drawWithCache {
                         val w = size.width
                         val edge = (fadePx / w.coerceAtLeast(1f)).coerceAtMost(0.5f)
-                        val fadeLeft = x < 0f && x + textWidth > 0f
-                        val next = x + cycle
-                        val fadeRight = (x < w && x + textWidth > w) || (next < w && next + textWidth > w)
                         val clear = Color.White.copy(alpha = 0f)
-                        drawRect(
-                            Brush.horizontalGradient(
-                                0f to if (fadeLeft) clear else Color.White,
-                                edge to Color.White,
-                                1f - edge to Color.White,
-                                1f to if (fadeRight) clear else Color.White,
-                                startX = 0f,
-                                endX = w,
-                            ),
-                            topLeft = Offset.Zero,
-                            size = size,
-                            blendMode = BlendMode.DstIn,
+                        val fadeLeftOnly = Brush.horizontalGradient(
+                            0f to clear, edge to Color.White, 1f to Color.White, startX = 0f, endX = w,
                         )
+                        val fadeRightOnly = Brush.horizontalGradient(
+                            0f to Color.White, 1f - edge to Color.White, 1f to clear, startX = 0f, endX = w,
+                        )
+                        val fadeBoth = Brush.horizontalGradient(
+                            0f to clear, edge to Color.White, 1f - edge to Color.White, 1f to clear, startX = 0f, endX = w,
+                        )
+                        onDrawWithContent {
+                            val x = scrollX.value
+                            translate(left = x, top = (size.height - loop.size.height) / 2f) {
+                                drawText(loop)
+                            }
+                            val fadeLeft = x < 0f && x + textWidth > 0f
+                            val next = x + cycle
+                            val fadeRight = (x < w && x + textWidth > w) || (next < w && next + textWidth > w)
+                            val mask = when {
+                                fadeLeft && fadeRight -> fadeBoth
+                                fadeLeft -> fadeLeftOnly
+                                fadeRight -> fadeRightOnly
+                                else -> null
+                            }
+                            if (mask != null) {
+                                drawRect(
+                                    mask,
+                                    topLeft = Offset.Zero,
+                                    size = size,
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                        }
                     },
             )
         }

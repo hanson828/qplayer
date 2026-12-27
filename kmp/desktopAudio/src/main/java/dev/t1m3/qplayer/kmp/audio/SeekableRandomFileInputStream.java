@@ -20,17 +20,17 @@ import java.io.IOException;
 final class SeekableRandomFileInputStream extends RandomFileInputStream {
 
     private final SeekableByteSource src;
+    private final byte[] one = new byte[1];
 
     SeekableRandomFileInputStream(SeekableByteSource src) throws IOException {
-        super(src.backingFile());
+        super((java.io.RandomAccessFile) null);
         this.src = src;
     }
 
     @Override
     public int read() throws IOException {
-        byte[] b = new byte[1];
-        int n = src.read(b, 0, 1);
-        return n < 0 ? -1 : (b[0] & 0xff);
+        int n = src.read(one, 0, 1);
+        return n < 0 ? -1 : (one[0] & 0xff);
     }
 
     @Override
@@ -64,6 +64,6 @@ final class SeekableRandomFileInputStream extends RandomFileInputStream {
 
     @Override
     public void close() throws IOException {
-        super.close();
+        // Super holds no RandomAccessFile; src is closed by the owning PcmSource.
     }
 }

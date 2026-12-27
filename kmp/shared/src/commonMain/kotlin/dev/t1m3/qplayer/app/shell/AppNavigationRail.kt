@@ -3,7 +3,6 @@ package dev.t1m3.qplayer.app.shell
 import dev.t1m3.qplayer.app.components.ScrollBarBox
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -135,18 +134,21 @@ fun AppNavigationRail(
                 } else {
                     toolListY + PITCH * (shownIndex - rootCount) + 2.dp
                 }
-                val pillY by animateDpAsState(targetY, tween(160, easing = Ui.easeEnter))
+                val pillY by animateDpAsState(targetY, Ui.springSnappy(visibilityThreshold = 0.5.dp))
                 val pillAlpha by animateFloatAsState(
                     if (selectionIndex >= 0) 1f else 0f,
-                    tween(140, easing = Ui.easeEnter),
+                    Ui.springSnappy(visibilityThreshold = 0.001f),
                 )
                 val pillWidth = if (expanded) railWidth - 24.dp else 56.dp
                 if (pillAlpha > 0.01f) {
                     Box(
                         Modifier
-                            .offset(x = if (expanded) 12.dp else (railWidth - pillWidth) / 2, y = pillY)
+                            .offset(x = if (expanded) 12.dp else (railWidth - pillWidth) / 2)
                             .size(pillWidth.coerceAtLeast(0.dp), 40.dp)
-                            .graphicsLayer { alpha = pillAlpha }
+                            .graphicsLayer {
+                                translationY = pillY.toPx()
+                                alpha = pillAlpha.coerceIn(0f, 1f)
+                            }
                             .clip(RoundedCornerShape(Ui.radiusMd))
                             .background(colors.accentSoft),
                     )

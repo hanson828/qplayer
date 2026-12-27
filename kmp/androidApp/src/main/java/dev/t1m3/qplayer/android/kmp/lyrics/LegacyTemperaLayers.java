@@ -56,6 +56,11 @@ final class LegacyTemperaLayers {
     void begin(Canvas target, int width, int height) {
         this.target = target;
         if (this.width != width || this.height != height) {
+            // Plane 0 may still be referenced by Android's hardware display list;
+            // deeper scratch planes are private software surfaces and can be recycled immediately.
+            for (int i = 1; i < planes.size(); i++) {
+                planes.get(i).bitmap.recycle();
+            }
             planes.clear();
             this.width = width;
             this.height = height;
@@ -137,6 +142,9 @@ final class LegacyTemperaLayers {
 
     void close() {
         // The last root bitmap may still be used by Android's hardware display list.
+        for (int i = 1; i < planes.size(); i++) {
+            planes.get(i).bitmap.recycle();
+        }
         planes.clear();
         target = null;
     }

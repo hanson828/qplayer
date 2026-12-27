@@ -1,6 +1,9 @@
 package dev.t1m3.qplayer.lyric.skia;
 
+import dev.t1m3.qplayer.i18n.I18n;
+import dev.t1m3.qplayer.lyric.LyricConfig;
 import dev.t1m3.qplayer.lyric.LyricTimeline;
+import dev.t1m3.qplayer.lyric.LyricTranslator;
 import dev.t1m3.qplayer.lyric.Syllable;
 import org.jetbrains.skia.Canvas;
 import org.jetbrains.skia.Font;
@@ -11,6 +14,7 @@ import org.jetbrains.skia.TextBlob;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Compact, fixed three-row lyric renderer for a transparent desktop overlay.
@@ -52,8 +56,11 @@ public final class DesktopLyricRenderer implements AutoCloseable {
     private long transitionStartNanos;
     private int transitionDirection = 1;
     private int cachedFontSize = -1;
+    private int cachedMainConfigSize = -1;
+    private int cachedTransFontSize = -1;
     private Fonts.Weight cachedWeight;
     private String cachedFamily = "";
+    private long cachedFontsGeneration = -1L;
 
     public void render(Canvas canvas, float left, float top, float width, float height,
                        LyricTimeline.Frame frame, String fallbackText,
@@ -62,13 +69,23 @@ public final class DesktopLyricRenderer implements AutoCloseable {
                        long positionMs, long nowNanos) {
         if (canvas == null || width <= 0f || height <= 0f || colors == null) return;
         int safeSize = Math.max(18, Math.min(38, fontSize));
+        int mainConfigSize = LyricConfig.instance.lyricFontSize.getValue() != null
+                ? LyricConfig.instance.lyricFontSize.getValue() : 28;
+        int transConfigSize = LyricConfig.instance.translationFontSize.getValue() != null
+                ? LyricConfig.instance.translationFontSize.getValue() : 14;
         Fonts.Weight weight = toWeight(fontWeight);
         String family = fontFamily == null ? "" : fontFamily;
-        if (safeSize != cachedFontSize || weight != cachedWeight || !family.equals(cachedFamily)) {
+        long fontsGen = Fonts.generation();
+        if (safeSize != cachedFontSize || mainConfigSize != cachedMainConfigSize
+                || transConfigSize != cachedTransFontSize || weight != cachedWeight
+                || !family.equals(cachedFamily) || fontsGen != cachedFontsGeneration) {
             closeVisuals();
             cachedFontSize = safeSize;
+            cachedMainConfigSize = mainConfigSize;
+            cachedTransFontSize = transConfigSize;
             cachedWeight = weight;
             cachedFamily = family;
+            cachedFontsGeneration = fontsGen;
         }
 
         LyricTimeline.Frame safeFrame = frame;
@@ -119,23 +136,24 @@ public final class DesktopLyricRenderer implements AutoCloseable {
         String previous = frame != null ? safe(frame.previous) : "";
         String currentText = frame != null ? safe(frame.current) : "";
         String next = frame != null ? safe(frame.next) : "";
-        String translation = frame != null ? safe(frame.translation) : "";
+        String translation = Boolean.TRUE.equals(LyricConfig.instance.showTranslation.getValue()) && frame != null
+                ? LyricTranslator.formatTranslationLine(safe(frame.translation), I18n.tr("lyric.translate.prefix")) : "";
         if (currentText.isEmpty()) currentText = fallback;
 
         Font currentFont = Fonts.get(family, weight, fontSize);
         Font sideFont = Fonts.get(family, weight, fontSize * SIDE_SIZE_RATIO);
+        Integer mainCfg = LyricConfig.instance.lyricFontSize.getValue();
+        Integer transCfg = LyricConfig.instance.translationFontSize.getValue();
+        float transRatio = (mainCfg != null && mainCfg > 0 && transCfg != null && transCfg > 0)
+                ? Math.max(0.35f, Math.min(0.85f, transCfg.floatValue() / mainCfg.floatValue()))
+                : TRANSLATION_SIZE_RATIO;
         Font translationFont = Fonts.get(family, weight,
-                Math.max(12f, fontSize * TRANSLATION_SIZE_RATIO));
+                Math.max(11f, fontSize * transRatio));
         LyricTextShaper.configureForAnimation(currentFont);
         LyricTextShaper.configureForAnimation(sideFont);
         LyricTextShaper.configureForAnimation(translationFont);
 
-        List<Syllable> syllables = frame != null ? frame.currentSyllables : null;
-        if (syllables == null || syllables.isEmpty() || frame.current.isEmpty()) {
-            syllables = currentText.isEmpty()
-                    ? Collections.<Syllable>emptyList()
-                    : Collections.singletonList(new Syllable(currentText, 0L, 0L));
-        }
+        List<Syllable> syllables = effectiveSyllables(frame, currentText);
         LyricTextShaper.ShapedRow main = shaper.shapeMainRow(
                 syllables, 0, syllables.size(), currentFont);
         return new Visual(
@@ -156,7 +174,7 @@ public final class DesktopLyricRenderer implements AutoCloseable {
                             boolean outline, Colors colors, boolean outgoingVisual) {
         if (visual == null || alpha <= 0.001f) return;
         float slot = height / 3f;
-        drawStatic(canvas, visual.previous, visual.sideFont,
+        drawStatic(canvas, visual.previous, visual.sideVerticalCenter, visual.sideFontSize,
                 left, top + slot * 0.5f + translateY, width, 1f,
                 colors.previous, alpha, shadow, outline, colors.shadow);
 
@@ -166,20 +184,20 @@ public final class DesktopLyricRenderer implements AutoCloseable {
         float mainCenter = currentCenter;
         float translationCenter = currentCenter;
         if (hasTranslation) {
-            mainCenter -= (visual.translationFont.getSpacing()
+            mainCenter -= (visual.translationSpacing
                     + TRANSLATION_OPTICAL_GAP) * 0.5f;
-            translationCenter += (visual.currentFont.getSpacing()
+            translationCenter += (visual.currentSpacing
                     + TRANSLATION_OPTICAL_GAP) * 0.5f;
         }
         drawCurrent(canvas, visual, left, mainCenter, width,
                 alpha, shadow, outline, colors, outgoingVisual);
         if (hasTranslation) {
-            drawStatic(canvas, visual.translation, visual.translationFont,
+            drawStatic(canvas, visual.translation, visual.translationVerticalCenter, visual.translationFontSize,
                     left, translationCenter, width, visual.progress,
                     colors.next, alpha * 0.88f, shadow, outline, colors.shadow);
         }
 
-        drawStatic(canvas, visual.next, visual.sideFont,
+        drawStatic(canvas, visual.next, visual.sideVerticalCenter, visual.sideFontSize,
                 left, top + slot * 2.5f + translateY, width, 0f,
                 colors.next, alpha, shadow, outline, colors.shadow);
     }
@@ -189,14 +207,14 @@ public final class DesktopLyricRenderer implements AutoCloseable {
                              boolean outline, Colors colors, boolean forceComplete) {
         LyricTextShaper.ShapedRow row = visual.current;
         if (row == null || row.blob == null || row.width <= 0f) return;
-        float baseline = baseline(visual.currentFont, centerY);
+        float baseline = centerY - visual.currentVerticalCenter;
         float x = textX(left, viewportWidth, row.width, visual.progress);
         if (shadow) drawBlob(canvas, row.blob, x + 0.75f, baseline + 1.25f,
                 colors.shadow, alpha * SHADOW_OPACITY, shadowPaint);
         // The outline traces the whole row once, before the sung/unsung split:
         // it is a separation edge against the wallpaper, not part of the sweep.
         if (outline) drawOutline(canvas, row.blob, x, baseline,
-                visual.currentFont.getSize(), colors.current, alpha);
+                visual.currentFontSize, colors.current, alpha);
 
         float sweep = forceComplete ? row.width : sweepWidth(visual, row);
         if (sweep >= row.width - 0.01f) {
@@ -207,8 +225,8 @@ public final class DesktopLyricRenderer implements AutoCloseable {
         if (sweep <= 0.01f) return;
         int save = canvas.save();
         try {
-            canvas.clipRect(Rect.makeLTRB(x, centerY - visual.currentFont.getSpacing(),
-                    x + sweep, centerY + visual.currentFont.getSpacing()));
+            canvas.clipRect(Rect.makeLTRB(x, centerY - visual.currentSpacing,
+                    x + sweep, centerY + visual.currentSpacing));
             drawBlob(canvas, row.blob, x, baseline, colors.current, alpha, textPaint);
         } finally {
             canvas.restoreToCount(save);
@@ -237,16 +255,17 @@ public final class DesktopLyricRenderer implements AutoCloseable {
         return row.width;
     }
 
-    private void drawStatic(Canvas canvas, LyricTextShaper.ShapedText text, Font font,
+    private void drawStatic(Canvas canvas, LyricTextShaper.ShapedText text,
+                            float verticalCenter, float fontSize,
                             float left, float centerY, float viewportWidth, float progress,
                             int color, float alpha, boolean shadow, boolean outline,
                             int shadowColor) {
         if (text == null || text.blob == null || text.width <= 0f) return;
         float x = textX(left, viewportWidth, text.width, progress);
-        float baseline = baseline(font, centerY);
+        float baseline = centerY - verticalCenter;
         if (shadow) drawBlob(canvas, text.blob, x + 0.75f, baseline + 1.25f,
                 shadowColor, alpha * SHADOW_OPACITY, shadowPaint);
-        if (outline) drawOutline(canvas, text.blob, x, baseline, font.getSize(), color, alpha);
+        if (outline) drawOutline(canvas, text.blob, x, baseline, fontSize, color, alpha);
         drawBlob(canvas, text.blob, x, baseline, color, alpha, textPaint);
     }
 
@@ -289,10 +308,6 @@ public final class DesktopLyricRenderer implements AutoCloseable {
         return paint;
     }
 
-    private static float baseline(Font font, float centerY) {
-        return centerY - SkiaInterop.verticalCenter(font);
-    }
-
     private static float textX(float left, float viewportWidth, float textWidth, float progress) {
         return textWidth <= viewportWidth
                 ? left + (viewportWidth - textWidth) * 0.5f
@@ -318,6 +333,16 @@ public final class DesktopLyricRenderer implements AutoCloseable {
 
     private static float clamp01(float value) {
         return Math.max(0f, Math.min(1f, value));
+    }
+
+    private static List<Syllable> effectiveSyllables(LyricTimeline.Frame frame, String currentText) {
+        List<Syllable> syllables = frame != null ? frame.currentSyllables : null;
+        if (syllables == null || syllables.isEmpty() || safe(frame.current).isEmpty()) {
+            return currentText.isEmpty()
+                    ? Collections.<Syllable>emptyList()
+                    : Collections.singletonList(new Syllable(currentText, 0L, 0L));
+        }
+        return syllables;
     }
 
     private static String safe(String value) {
@@ -383,6 +408,14 @@ public final class DesktopLyricRenderer implements AutoCloseable {
         final Font sideFont;
         final Font currentFont;
         final Font translationFont;
+        final float sideVerticalCenter;
+        final float currentVerticalCenter;
+        final float translationVerticalCenter;
+        final float currentSpacing;
+        final float translationSpacing;
+        final float sideFontSize;
+        final float currentFontSize;
+        final float translationFontSize;
         float progress;
         long positionMs;
 
@@ -406,17 +439,52 @@ public final class DesktopLyricRenderer implements AutoCloseable {
             this.sideFont = sideFont;
             this.currentFont = currentFont;
             this.translationFont = translationFont;
+            this.sideVerticalCenter = SkiaInterop.verticalCenter(sideFont);
+            this.currentVerticalCenter = SkiaInterop.verticalCenter(currentFont);
+            this.translationVerticalCenter = SkiaInterop.verticalCenter(translationFont);
+            this.currentSpacing = currentFont.getSpacing();
+            this.translationSpacing = translationFont.getSpacing();
+            this.sideFontSize = sideFont.getSize();
+            this.currentFontSize = currentFont.getSize();
+            this.translationFontSize = translationFont.getSize();
             this.progress = clamp01(progress);
         }
 
         boolean matches(LyricTimeline.Frame frame, String fallback) {
             String frameCurrent = frame != null ? safe(frame.current) : "";
             if (frameCurrent.isEmpty()) frameCurrent = fallback;
+            boolean frameAnimatable = frame != null && frame.animatablePerToken;
+            List<Syllable> frameSyllables = effectiveSyllables(frame, frameCurrent);
+            boolean showTrans = Boolean.TRUE.equals(LyricConfig.instance.showTranslation.getValue());
+            String nextTranslation = showTrans && frame != null
+                    ? LyricTranslator.formatTranslationLine(safe(frame.translation), I18n.tr("lyric.translate.prefix"))
+                    : "";
             return groupIndex == (frame != null ? frame.groupIndex : -1)
                     && previousText.equals(frame != null ? safe(frame.previous) : "")
                     && currentText.equals(frameCurrent)
-                    && translationText.equals(frame != null ? safe(frame.translation) : "")
-                    && nextText.equals(frame != null ? safe(frame.next) : "");
+                    && translationText.equals(nextTranslation)
+                    && nextText.equals(frame != null ? safe(frame.next) : "")
+                    && animatablePerToken == frameAnimatable
+                    && sameSyllables(syllables, frameSyllables);
+        }
+
+        private static boolean sameSyllables(List<Syllable> a, List<Syllable> b) {
+            if (a == b) return true;
+            if (a == null) a = Collections.emptyList();
+            if (b == null) b = Collections.emptyList();
+            int size = a.size();
+            if (size != b.size()) return false;
+            for (int i = 0; i < size; i++) {
+                Syllable sa = a.get(i);
+                Syllable sb = b.get(i);
+                if (sa == sb) continue;
+                if (sa == null || sb == null) return false;
+                if (sa.startMs != sb.startMs || sa.durationMs != sb.durationMs
+                        || !Objects.equals(sa.text, sb.text)) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         void update(LyricTimeline.Frame frame, long positionMs) {

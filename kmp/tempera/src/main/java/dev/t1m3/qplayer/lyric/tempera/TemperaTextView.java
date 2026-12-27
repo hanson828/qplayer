@@ -101,11 +101,16 @@ public final class TemperaTextView {
     private final LinkedHashMap<TextKey, Text> lines = new LinkedHashMap<>(64, 0.75f, true);
     private long generation;
 
-    private Text lineFor(TemperaGraphics canvas, int weight, float size, String text) {
-        TextKey key = new TextKey(weight, size, text);
+    long generation() {
+        return generation;
+    }
+
+    Text lineFor(TemperaGraphics canvas, int weight, float size, String text) {
+        float qSize = TemperaMeasure.quantizeSize(size);
+        TextKey key = new TextKey(weight, qSize, text);
         Text cached = lines.get(key);
         if (cached != null) return cached;
-        Text line = canvas.shape(weight, size, text);
+        Text line = canvas.shape(weight, qSize, text);
         if (line == null) return null;
         if (lines.size() >= LINE_CACHE_LIMIT) {
             Iterator<Text> oldest = lines.values().iterator();
@@ -150,12 +155,41 @@ public final class TemperaTextView {
      */
     void paint(TemperaGraphics canvas, List<View> views, double time, float motionAmount,
                int echoCount, boolean shadowEnabled, boolean inversion) {
+        paint(canvas, views, time, motionAmount, echoCount, shadowEnabled, inversion,
+                null, null, 0, 0f, 0f);
+    }
+
+    void paint(TemperaGraphics canvas, List<View> views, double time, float motionAmount,
+               int echoCount, boolean shadowEnabled, boolean inversion,
+               List<TemperaTypes.DecorFragment> fragments, Text[] fragmentLines,
+               int fragmentArgb, float width, float height) {
+        boolean hasInvertedContent = fragments != null && fragmentLines != null && !fragments.isEmpty();
         for (int i = 0; i < views.size(); i++) {
             View view = views.get(i);
             TemperaMotion.resolve(view.motion, time, motionAmount, view.frame);
+            if (!hasInvertedContent && !view.keyword && view.frame.visible) {
+                hasInvertedContent = true;
+            }
         }
+        if (!hasInvertedContent) return;
         int layer = inversion ? canvas.saveInversion() : -1;
         try {
+            if (fragments != null && fragmentLines != null) {
+                int color = inversion ? 0xFFFFFFFF : fragmentArgb;
+                int count = Math.min(fragments.size(), fragmentLines.length);
+                for (int i = 0; i < count; i++) {
+                    Text line = fragmentLines[i];
+                    if (line == null) continue;
+                    TemperaTypes.DecorFragment fragment = fragments.get(i);
+                    int save = canvas.save();
+                    canvas.translate(fragment.x * width, fragment.y * height);
+                    if (fragment.rotation != 0f) {
+                        canvas.rotate((float) Math.toDegrees(fragment.rotation));
+                    }
+                    canvas.drawText(line, -line.width() / 2f, line.centeredBaseline(), color, 0.42f);
+                    canvas.restoreToCount(save);
+                }
+            }
             if (shadowEnabled) {
                 for (int i = 0; i < views.size(); i++) {
                     View view = views.get(i);
@@ -220,11 +254,16 @@ public final class TemperaTextView {
         float size = Math.max(48f, baseFontSize * watermark.scale);
         Text line = lineFor(canvas, fontWeight, size, watermark.text);
         if (line == null) return;
+        drawWatermarkLine(canvas, watermark, line, TemperaColor.withAlpha(palette.tone4, 1f), width, height);
+    }
+
+    void drawWatermarkLine(TemperaGraphics canvas, TemperaTypes.DecorWatermark watermark,
+                           Text line, int colorArgb, float width, float height) {
+        if (watermark == null || line == null) return;
         int save = canvas.save();
         canvas.translate(watermark.x * width, watermark.y * height);
         if (watermark.rotation != 0f) canvas.rotate((float) Math.toDegrees(watermark.rotation));
-        canvas.drawText(line, -line.width() / 2f, line.centeredBaseline(),
-                TemperaColor.withAlpha(palette.tone4, 1f), 0.16f);
+        canvas.drawText(line, -line.width() / 2f, line.centeredBaseline(), colorArgb, 0.16f);
         canvas.restoreToCount(save);
     }
 
@@ -265,13 +304,20 @@ public final class TemperaTextView {
             line = lineFor(canvas, fontWeight, fontSize, trimmed);
             if (line == null) return 0f;
         }
+        drawCachedLine(canvas, line, difference ? 0xFFFFFFFF : TemperaColor.withAlpha(color, 1f),
+                alpha, centerX, centerY, difference);
+        return fontSize;
+    }
+
+    void drawCachedLine(TemperaGraphics canvas, Text line, int colorArgb, float alpha,
+                        float centerX, float centerY, boolean difference) {
+        if (line == null) return;
         int invert = difference ? canvas.saveInversion() : -1;
         int save = canvas.save();
         canvas.translate(centerX, centerY);
         canvas.drawText(line, -line.width() / 2f, line.centeredBaseline(),
-                difference ? 0xFFFFFFFF : TemperaColor.withAlpha(color, 1f), alpha);
+                difference ? 0xFFFFFFFF : colorArgb, alpha);
         canvas.restoreToCount(save);
         if (invert >= 0) canvas.restoreToCount(invert);
-        return fontSize;
     }
 }

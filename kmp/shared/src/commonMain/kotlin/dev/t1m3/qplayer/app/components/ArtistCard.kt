@@ -38,13 +38,14 @@ fun ArtistCard(
 ) {
     val colors = Ui.colors
     val metrics = remember(tile) { CardMetrics(tile) }
+    val desktop = remember(bridge) { bridge.system.state.value.isDesktop }
     val source = remember { MutableInteractionSource() }
-    val hovered by source.collectIsHoveredAsState()
+    val hovered = if (desktop) source.collectIsHoveredAsState().value else false
     Box(
         modifier
             .size(tile, metrics.cardHeight)
             .hyperPressScale(source, pressedScale = 0.96f)
-            .cardWash(hovered),
+            .cardWash(hovered, enabled = desktop),
     ) {
         Column(Modifier.matchParentSize()) {
             CoverImage(
@@ -75,10 +76,11 @@ fun ArtistCard(
                 )
             }
         }
+        val shape = remember { RoundedCornerShape(Ui.radiusMd) }
         Box(
             Modifier
                 .matchParentSize()
-                .stateLayer(source, colors.textPrimary, RoundedCornerShape(Ui.radiusMd))
+                .stateLayer(source, colors.textPrimary, shape)
                 .rippleGestures(source, onClick = onClick),
         )
     }

@@ -4,13 +4,17 @@ import dev.t1m3.qplayer.util.Logger;
 
 import java.io.ByteArrayOutputStream;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * Common persistence primitives for QPlayer's state, configuration and cache files.
@@ -19,7 +23,37 @@ import java.util.Arrays;
  */
 public final class StorageFiles {
 
+    private static final Map<Path, PathLock> PATH_LOCKS = new HashMap<>();
+
+    private static final class PathLock {
+        int refs;
+    }
+
     private StorageFiles() {
+    }
+
+    private static Path normalizeKey(Path path) {
+        return path == null ? Paths.get("") : path.toAbsolutePath().normalize();
+    }
+
+    private static PathLock acquireLock(Path key) {
+        synchronized (PATH_LOCKS) {
+            PathLock lock = PATH_LOCKS.get(key);
+            if (lock == null) {
+                lock = new PathLock();
+                PATH_LOCKS.put(key, lock);
+            }
+            lock.refs++;
+            return lock;
+        }
+    }
+
+    private static void releaseLock(Path key, PathLock lock) {
+        synchronized (PATH_LOCKS) {
+            if (--lock.refs <= 0) {
+                PATH_LOCKS.remove(key, lock);
+            }
+        }
     }
 
     public static String readUtf8(Path file) throws IOException {
@@ -64,36 +98,52 @@ public final class StorageFiles {
     }
 
     /** Write UTF-8 atomically, optionally restricting the final file to its owner. */
-    public static synchronized void writeUtf8Atomic(
+    public static void writeUtf8Atomic(
             Path target, String content, boolean ownerOnly) throws IOException {
         writeBytesAtomic(target, content.getBytes(StandardCharsets.UTF_8), ownerOnly);
     }
 
-    public static synchronized void writeBytesAtomic(Path target, byte[] content) throws IOException {
+    public static void writeBytesAtomic(Path target, byte[] content) throws IOException {
         writeBytesAtomic(target, content, false);
     }
 
     /** Atomic write for encrypted credentials and key material. The pending and
      * final files are both restricted before they become observable. */
-    public static synchronized void writeCredentialBytesAtomic(Path target, byte[] content)
+    public static void writeCredentialBytesAtomic(Path target, byte[] content)
             throws IOException {
         writeBytesAtomic(target, content, true);
     }
 
-    static synchronized void writeBytesAtomic(Path target, byte[] content, boolean ownerOnly)
+    static void writeBytesAtomic(Path target, byte[] content, boolean ownerOnly)
             throws IOException {
-        Path parent = target.getParent();
-        if (parent != null) Files.createDirectories(parent);
-        Path pending = pendingPath(target);
+        Path key = normalizeKey(target);
+        PathLock lock = acquireLock(key);
         try {
-            Files.write(pending, content);
-            // Credential writes must never expose their complete pending file with
-            // default umask permissions, even for the brief interval before rename.
-            if (ownerOnly) restrictToOwner(pending);
-            replace(pending, target);
-            if (ownerOnly) restrictToOwner(target);
+            synchronized (lock) {
+                Path parent = target.getParent();
+                if (parent != null) Files.createDirectories(parent);
+                Path pending = pendingPath(target);
+                try {
+                    // Credential writes must never expose their pending file with default umask
+                    // permissions, even while bytes are being written before rename.
+                    if (ownerOnly) {
+                        Files.deleteIfExists(pending);
+                        Files.createFile(pending);
+                        restrictToOwner(pending);
+                    }
+                    // FileOutputStream avoids JDK NIO's per-thread cached direct write buffers on Android.
+                    try (FileOutputStream out = new FileOutputStream(pending.toFile())) {
+                        out.write(content);
+                    }
+                    if (ownerOnly) restrictToOwner(pending);
+                    replaceLocked(pending, target);
+                    if (ownerOnly) restrictToOwner(target);
+                } finally {
+                    Files.deleteIfExists(pending);
+                }
+            }
         } finally {
-            Files.deleteIfExists(pending);
+            releaseLock(key, lock);
         }
     }
 
@@ -102,7 +152,19 @@ public final class StorageFiles {
     }
 
     /** Replace a completed sibling pending file with its final destination. */
-    public static synchronized void replace(Path source, Path target) throws IOException {
+    public static void replace(Path source, Path target) throws IOException {
+        Path key = normalizeKey(target);
+        PathLock lock = acquireLock(key);
+        try {
+            synchronized (lock) {
+                replaceLocked(source, target);
+            }
+        } finally {
+            releaseLock(key, lock);
+        }
+    }
+
+    private static void replaceLocked(Path source, Path target) throws IOException {
         try {
             Files.move(source, target,
                     StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
@@ -112,23 +174,32 @@ public final class StorageFiles {
     }
 
     /** Move an old file/directory into the new layout only when the target is absent. */
-    static synchronized boolean moveIfAbsent(Path legacy, Path target) {
-        if (legacy == null || target == null || !Files.exists(legacy) || Files.exists(target)) {
-            return false;
-        }
+    static boolean moveIfAbsent(Path legacy, Path target) {
+        if (legacy == null || target == null) return false;
+        Path key = normalizeKey(target);
+        PathLock lock = acquireLock(key);
         try {
-            Path parent = target.getParent();
-            if (parent != null) Files.createDirectories(parent);
-            try {
-                Files.move(legacy, target, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException | UnsupportedOperationException e) {
-                Files.move(legacy, target);
+            synchronized (lock) {
+                if (!Files.exists(legacy) || Files.exists(target)) {
+                    return false;
+                }
+                try {
+                    Path parent = target.getParent();
+                    if (parent != null) Files.createDirectories(parent);
+                    try {
+                        Files.move(legacy, target, StandardCopyOption.ATOMIC_MOVE);
+                    } catch (AtomicMoveNotSupportedException | UnsupportedOperationException e) {
+                        Files.move(legacy, target);
+                    }
+                    return true;
+                } catch (IOException e) {
+                    Logger.warn("storage migration failed ({} -> {}): {}",
+                            legacy.getFileName(), target, e.getMessage());
+                    return false;
+                }
             }
-            return true;
-        } catch (IOException e) {
-            Logger.warn("storage migration failed ({} -> {}): {}",
-                    legacy.getFileName(), target, e.getMessage());
-            return false;
+        } finally {
+            releaseLock(key, lock);
         }
     }
 

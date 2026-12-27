@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import dev.t1m3.qplayer.library.LibraryScanner;
 import dev.t1m3.qplayer.media.MediaId;
 import dev.t1m3.qplayer.model.Track;
 import dev.t1m3.qplayer.store.StorageFiles;
@@ -34,6 +35,8 @@ public final class ListeningStatsStore {
     public static final int MAX_ENTRIES = 1000;
     private static final int SCHEMA = 1;
     private static final long MAX_SINGLE_LISTEN_MS = 30L * 60L * 1000L;
+    private static final java.util.regex.Pattern ARTIST_SPLIT =
+            java.util.regex.Pattern.compile("[/、,&]");
 
     private final Path file;
     private final Executor ioExecutor;
@@ -41,6 +44,7 @@ public final class ListeningStatsStore {
     private CompletableFuture<Void> loading;
     private CompletableFuture<Void> pending = CompletableFuture.completedFuture(null);
     private boolean loaded;
+    private boolean saveQueued;
 
     private static final class Record {
         Track track;
@@ -144,10 +148,9 @@ public final class ListeningStatsStore {
                 }
                 result.complete(null);
             } catch (Exception error) {
+                // Do not set loaded = true on a failed read: subsequent plays must not
+                // overwrite an unreadable listening-stats.json with a partial session.
                 Logger.warn("loadListeningStats failed: {}", error.getMessage());
-                synchronized (this) {
-                    loaded = true;
-                }
                 result.complete(null);
             }
         });
@@ -195,6 +198,7 @@ public final class ListeningStatsStore {
             existing.totalListenedMs = bounded;
             existing.lastPlayedAtMs = System.currentTimeMillis();
             entries.put(id, existing);
+            trimToLimit();
         } else {
             existing.totalListenedMs += bounded;
         }
@@ -233,7 +237,8 @@ public final class ListeningStatsStore {
             for (Map.Entry<String, Record> entry : entries.entrySet()) {
                 Record src = entry.getValue();
                 Record copy = new Record();
-                copy.track = QueuePersistence.copyPersistent(src.track);
+                // Entries already own detached persistent Track descriptors that are never mutated in place.
+                copy.track = src.track;
                 copy.playCount = Math.max(1, src.playCount);
                 copy.totalListenedMs = Math.max(0L, src.totalListenedMs);
                 copy.lastPlayedAtMs = src.lastPlayedAtMs;
@@ -272,7 +277,7 @@ public final class ListeningStatsStore {
             String artistLine = rec.track.artist != null ? rec.track.artist.trim() : "";
             if (!artistLine.isEmpty()) {
                 Set<String> seenTrackArtists = new HashSet<>();
-                for (String rawPart : artistLine.split("[/、,&]")) {
+                for (String rawPart : ARTIST_SPLIT.split(artistLine)) {
                     String part = rawPart.trim();
                     if (part.isEmpty()) continue;
                     String key = part.toLowerCase(java.util.Locale.ROOT);
@@ -298,6 +303,11 @@ public final class ListeningStatsStore {
             return Long.compare(b.lastPlayedAtMs, a.lastPlayedAtMs);
         });
         if (ranked.size() > 20) ranked = new ArrayList<>(ranked.subList(0, 20));
+        List<TrackStat> topPlayed = new ArrayList<>(ranked.size());
+        for (TrackStat stat : ranked) {
+            topPlayed.add(new TrackStat(QueuePersistence.copyPersistent(stat.track),
+                    stat.playCount, stat.totalListenedMs, stat.lastPlayedAtMs));
+        }
 
         List<ArtistStat> topArtists = new ArrayList<>(artistCounts.size());
         for (Map.Entry<String, int[]> entry : artistCounts.entrySet()) {
@@ -322,7 +332,7 @@ public final class ListeningStatsStore {
         }
         sourceStats.sort(Comparator.comparingInt((SourceStat s) -> s.playCount).reversed());
 
-        return new Summary(totalPlays, merged.size(), totalDurationMs, topArtists, sourceStats, ranked);
+        return new Summary(totalPlays, merged.size(), totalDurationMs, topArtists, sourceStats, topPlayed);
     }
 
     private static String providerOf(Track track) {
@@ -338,11 +348,24 @@ public final class ListeningStatsStore {
     }
 
     private void trimToLimit() {
-        if (entries.size() <= MAX_ENTRIES) return;
+        int excess = entries.size() - MAX_ENTRIES;
+        if (excess <= 0) return;
+        if (excess == 1) {
+            String oldestKey = null;
+            long oldestTs = Long.MAX_VALUE;
+            for (Map.Entry<String, Record> e : entries.entrySet()) {
+                long ts = e.getValue().lastPlayedAtMs;
+                if (oldestKey == null || ts < oldestTs) {
+                    oldestKey = e.getKey();
+                    oldestTs = ts;
+                }
+            }
+            if (oldestKey != null) entries.remove(oldestKey);
+            return;
+        }
         List<Map.Entry<String, Record>> ordered = new ArrayList<>(entries.entrySet());
         ordered.sort(Comparator.comparingLong(e -> e.getValue().lastPlayedAtMs));
-        int toDrop = entries.size() - MAX_ENTRIES;
-        for (int i = 0; i < toDrop; i++) {
+        for (int i = 0; i < excess; i++) {
             entries.remove(ordered.get(i).getKey());
         }
     }
@@ -353,11 +376,12 @@ public final class ListeningStatsStore {
         JsonObject root = JsonParser.parseString(StorageFiles.readUtf8(file)).getAsJsonObject();
         if (!root.has("entries") || !root.get("entries").isJsonArray()) return out;
         JsonArray arr = root.getAsJsonArray("entries");
+        LibraryScanner.SidecarCache sidecarCache = new LibraryScanner.SidecarCache();
         for (JsonElement element : arr) {
             if (!element.isJsonObject()) continue;
             JsonObject obj = element.getAsJsonObject();
             if (!obj.has("track") || !obj.get("track").isJsonObject()) continue;
-            Track track = QueuePersistence.readTrack(obj.getAsJsonObject("track"));
+            Track track = QueuePersistence.readTrack(obj.getAsJsonObject("track"), sidecarCache);
             String id = track.canonicalId();
             if (id.isEmpty()) continue;
             Record rec = new Record();
@@ -371,24 +395,34 @@ public final class ListeningStatsStore {
     }
 
     private void save() {
-        final List<JsonObject> serialized;
-        synchronized (this) {
-            serialized = new ArrayList<>(entries.size());
-            for (Record rec : entries.values()) {
-                JsonObject obj = new JsonObject();
-                obj.add("track", QueuePersistence.toTrackJson(rec.track));
-                obj.addProperty("playCount", rec.playCount);
-                obj.addProperty("totalListenedMs", rec.totalListenedMs);
-                obj.addProperty("lastPlayedAtMs", rec.lastPlayedAtMs);
-                serialized.add(obj);
-            }
-        }
+        if (saveQueued) return;
+        saveQueued = true;
         pending = pending.handle((unused, error) -> null).thenRunAsync(() -> {
+            List<Record> snapshot;
+            synchronized (this) {
+                saveQueued = false;
+                snapshot = new ArrayList<>(entries.size());
+                for (Record rec : entries.values()) {
+                    Record copy = new Record();
+                    copy.track = rec.track;
+                    copy.playCount = rec.playCount;
+                    copy.totalListenedMs = rec.totalListenedMs;
+                    copy.lastPlayedAtMs = rec.lastPlayedAtMs;
+                    snapshot.add(copy);
+                }
+            }
             try {
                 JsonObject root = new JsonObject();
                 root.addProperty("schemaVersion", SCHEMA);
                 JsonArray arr = new JsonArray();
-                for (JsonObject obj : serialized) arr.add(obj);
+                for (Record rec : snapshot) {
+                    JsonObject obj = new JsonObject();
+                    obj.add("track", QueuePersistence.toTrackJson(rec.track));
+                    obj.addProperty("playCount", rec.playCount);
+                    obj.addProperty("totalListenedMs", rec.totalListenedMs);
+                    obj.addProperty("lastPlayedAtMs", rec.lastPlayedAtMs);
+                    arr.add(obj);
+                }
                 root.add("entries", arr);
                 StorageFiles.writeUtf8Atomic(file, root.toString());
             } catch (IOException error) {

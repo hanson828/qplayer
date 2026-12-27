@@ -72,28 +72,28 @@ fun PlaylistListRow(
     dragging: Boolean = false,
     onDelete: () -> Unit = {},
     onUnsubscribe: () -> Unit = {},
+    onHide: (() -> Unit)? = null,
+    knownWidth: Dp = Dp.Unspecified,
 ) {
     val colors = Ui.colors
     var menuOpen by remember(playlist.id) { mutableStateOf(false) }
     var menuPoint by remember(playlist.id) { mutableStateOf<DpOffset?>(null) }
     val density = LocalDensity.current
     val reorderStart by rememberUpdatedState(onReorderStart)
-    val scale by animateFloatAsState(
+    val scale = animateFloatAsState(
         if (dragging) 1.03f else 1f,
         tween(Ui.motionFast, easing = Ui.easeEnter),
         label = "playlistRowScale",
     )
-    BoxWithConstraints(
-        modifier
-            .fillMaxWidth()
-            .height(Ui.rowHeight)
-            .graphicsLayer { scaleX = scale; scaleY = scale },
-    ) {
-        val w = maxWidth
+    val rowModifier = modifier
+        .fillMaxWidth()
+        .height(Ui.rowHeight)
+        .graphicsLayer { scaleX = scale.value; scaleY = scale.value }
+    val body: @Composable (Dp) -> Unit = { w ->
         val h = Ui.rowHeight
         val washX = if (contentInset > 4.dp) contentInset - 4.dp else 0.dp
         val washW = if (w > washX * 2) w - washX * 2 else 0.dp
-        val washShape = RoundedCornerShape(Ui.radiusMd)
+        val washShape = remember { RoundedCornerShape(Ui.radiusMd) }
         if (dragging) {
             Box(
                 Modifier
@@ -103,15 +103,16 @@ fun PlaylistListRow(
                     .border(2.dp, colors.accent, washShape),
             )
         }
-        val coverShape = RoundedCornerShape(Ui.radiusSm)
+        val coverShape = remember { RoundedCornerShape(Ui.radiusSm) }
         val model = remember(playlist.cover) { coverModel(playlist.cover) }
+        val request = rememberCoverRequest(model, 48.dp)
         Box(Modifier.offset(contentInset, (h - 48.dp) / 2).size(48.dp)) {
-            if (model == null) {
+            if (request == null) {
                 Box(Modifier.size(48.dp).background(colors.surfaceSunken, coverShape), contentAlignment = Alignment.Center) {
                     Glyph("queue_music", size = Ui.iconSize, color = colors.textTertiary)
                 }
             } else {
-                AsyncImage(model, null, Modifier.size(48.dp).clip(coverShape), contentScale = ContentScale.Fit)
+                AsyncImage(request, null, Modifier.size(48.dp).clip(coverShape), contentScale = ContentScale.Fit)
             }
         }
         val rightReserve = contentInset + 44.dp + if (reorderable) 44.dp else 0.dp
@@ -185,6 +186,7 @@ fun PlaylistListRow(
                     point = menuPoint,
                     onDelete = onDelete,
                     onUnsubscribe = onUnsubscribe,
+                    onHide = onHide,
                 )
             }
         }
@@ -207,5 +209,10 @@ fun PlaylistListRow(
                 Glyph("drag_handle", size = Ui.iconSize, color = colors.textSecondary)
             }
         }
+    }
+    if (knownWidth != Dp.Unspecified) {
+        Box(rowModifier) { body(knownWidth) }
+    } else {
+        BoxWithConstraints(rowModifier) { body(maxWidth) }
     }
 }

@@ -28,9 +28,39 @@ public final class TemperaIdle {
     private String cacheColor;
     private TemperaDraw.Graphic cacheDots;
 
+    private TemperaPalette.Palette cachedPalette;
+    private int tone1Argb;
+    private int tone2Argb;
+    private int paperArgb;
+    private int inkArgb;
+    private int tone4Argb;
+
+    private String cachedTitle;
+    private String cachedArtist;
+    private float cachedTextW = -1f;
+    private float cachedTextH = -1f;
+    private long cachedTextGen = -1L;
+    private TemperaGraphics.Text cachedTitleLine;
+    private float cachedTitleSize;
+    private TemperaGraphics.Text cachedArtistLine;
+    private float cachedArtistSize;
+
     void dispose() {
         if (cacheDots != null) cacheDots.close();
         cacheDots = null;
+        cachedTitleLine = null;
+        cachedArtistLine = null;
+        cachedTextGen = -1L;
+    }
+
+    private void syncPalette(TemperaPalette.Palette palette) {
+        if (cachedPalette == palette) return;
+        cachedPalette = palette;
+        tone1Argb = TemperaColor.withAlpha(palette.tone1, 1f);
+        tone2Argb = TemperaColor.withAlpha(palette.tone2, 1f);
+        paperArgb = TemperaColor.withAlpha(palette.paper, 1f);
+        inkArgb = TemperaColor.withAlpha(palette.ink, 1f);
+        tone4Argb = TemperaColor.withAlpha(palette.tone4, 1f);
     }
 
     private static final int FONT_WEIGHT = 700;
@@ -38,6 +68,7 @@ public final class TemperaIdle {
     void paint(TemperaGraphics canvas, TemperaPalette.Palette palette,
                float width, float height, double time, String title, String artist, boolean inversion) {
         if (palette == null || width < 1f || height < 1f) return;
+        syncPalette(palette);
         int save = canvas.save();
         // 极慢的整体呼吸：静止的几何也需要一点生命感，否则等待看起来像卡住了。
         float breath = 1f + (float) Math.sin(time * 0.22) * 0.012f;
@@ -45,16 +76,16 @@ public final class TemperaIdle {
         canvas.scale(breath, breath);
         canvas.translate(-width / 2f, -height / 2f);
 
-        paintDriftingPanels(canvas, palette, width, height, time);
+        paintDriftingPanels(canvas, width, height, time);
         paintDotField(canvas, palette, width, height, time);
-        paintTitle(canvas, palette, width, height, time, title, artist, inversion);
+        paintTitle(canvas, width, height, time, title, artist, inversion);
 
         canvas.restoreToCount(save);
     }
 
     /** 两块缓慢横移的色板：给空画面一个方向感，也给文字一个可反色的底。 */
-    private static void paintDriftingPanels(TemperaGraphics canvas, TemperaPalette.Palette palette,
-                                            float width, float height, double time) {
+    private void paintDriftingPanels(TemperaGraphics canvas,
+                                     float width, float height, double time) {
         float drift = (float) Math.sin(time * 0.11) * width * 0.06f;
         float drift2 = (float) Math.cos(time * 0.07) * width * 0.05f;
 
@@ -64,10 +95,8 @@ public final class TemperaIdle {
 
         float upperX = -width * 0.1f + drift;
         float lowerX = -width * 0.1f + drift2;
-        canvas.drawRect(upperX, upperY, upperX + width * 1.2f, upperY + bandH,
-                TemperaColor.withAlpha(palette.tone1, 1f), 1f);
-        canvas.drawRect(lowerX, lowerY, lowerX + width * 1.2f, lowerY + bandH * 0.7f,
-                TemperaColor.withAlpha(palette.tone2, 1f), 1f);
+        canvas.drawRect(upperX, upperY, upperX + width * 1.2f, upperY + bandH, tone1Argb, 1f);
+        canvas.drawRect(lowerX, lowerY, lowerX + width * 1.2f, lowerY + bandH * 0.7f, tone2Argb, 1f);
     }
 
     /** 缓慢滚动的网点场：它是「凝彩」的底噪，静止时也一直在流动。 */
@@ -77,8 +106,8 @@ public final class TemperaIdle {
         if (cacheDots == null || Math.abs(cacheW - width) > 0.5f || Math.abs(cacheH - height) > 0.5f
                 || !palette.tone3.equals(cacheColor)) {
             List<TemperaCurves.Disc> dots = new ArrayList<>();
-            for (float y = -spacing; y <= height + spacing; y += spacing) {
-                for (float x = -spacing; x <= width + spacing; x += spacing) {
+            for (float y = -spacing * 2f; y <= height + spacing * 2f; y += spacing) {
+                for (float x = -spacing * 2f; x <= width + spacing * 2f; x += spacing) {
                     dots.add(new TemperaCurves.Disc(x, y, spacing * 0.055f));
                 }
             }
@@ -87,37 +116,84 @@ public final class TemperaIdle {
             cacheColor = palette.tone3;
             if (cacheDots != null) cacheDots.close();
             cacheDots = TemperaShapes.drawDiscs(dots, palette.tone3, 0.5f);
+            cacheDots.setPivot(0f, 0f);
         }
-        float period = spacing * 4f;
-        float offset = (float) ((time * 9.0) % period);
-        cacheDots.setPosition(offset, -offset * 0.45f).paint(canvas);
+        float ox = (float) ((time * 9.0) % spacing);
+        if (ox < 0f) ox += spacing;
+        float oy = (float) ((time * 4.05) % spacing);
+        if (oy < 0f) oy += spacing;
+        cacheDots.setPosition(ox, -oy).paint(canvas);
     }
 
     /** 曲名 / 歌手。曲名与歌词字形一样走差分反色，所以始终读得出来。 */
-    private void paintTitle(TemperaGraphics canvas, TemperaPalette.Palette palette,
-                                   float width, float height, double time,
-                                   String title, String artist,
-                                   boolean inversion) {
+    private void paintTitle(TemperaGraphics canvas,
+                            float width, float height, double time,
+                            String title, String artist,
+                            boolean inversion) {
         float centerX = width / 2f;
         // 标题略微上下浮动，幅度控制在「看得出在动、但不像在抖」。
         float floatY = (float) Math.sin(time * 0.35) * height * 0.012f;
         float centerY = height * 0.44f + floatY;
 
         String text = title == null ? "" : title.trim();
-        float used = 0f;
-        if (!text.isEmpty()) {
-            used = textView.drawFittedLine(canvas, text, FONT_WEIGHT,
-                    Math.min(height * 0.26f, width * 0.16f), width * 0.72f,
-                    inversion ? palette.paper : palette.ink, 1f,
-                    centerX, centerY, inversion);
+        String artistText = artist == null ? "" : artist.trim();
+        if (cachedTextGen != textView.generation()
+                || !text.equals(cachedTitle)
+                || !artistText.equals(cachedArtist)
+                || Math.abs(cachedTextW - width) > 0.5f
+                || Math.abs(cachedTextH - height) > 0.5f) {
+            cachedTitle = text;
+            cachedArtist = artistText;
+            cachedTextW = width;
+            cachedTextH = height;
+            cachedTitleLine = null;
+            cachedTitleSize = 0f;
+            if (!text.isEmpty()) {
+                float initial = Math.min(height * 0.26f, width * 0.16f);
+                float maxWidth = width * 0.72f;
+                TemperaGraphics.Text line = textView.lineFor(canvas, FONT_WEIGHT, initial, text);
+                if (line != null) {
+                    float w = line.width();
+                    if (w > maxWidth && w > 1f) {
+                        initial = Math.max(14f, initial * (maxWidth / w));
+                        line = textView.lineFor(canvas, FONT_WEIGHT, initial, text);
+                    }
+                    if (line != null) {
+                        cachedTitleLine = line;
+                        cachedTitleSize = initial;
+                    }
+                }
+            }
+            cachedArtistLine = null;
+            cachedArtistSize = 0f;
+            if (!artistText.isEmpty()) {
+                float subSize = cachedTitleSize > 0f
+                        ? Math.max(15f, cachedTitleSize * 0.24f) : height * 0.035f;
+                float maxWidth = width * 0.6f;
+                TemperaGraphics.Text line = textView.lineFor(canvas, 500, subSize, artistText);
+                if (line != null) {
+                    float w = line.width();
+                    if (w > maxWidth && w > 1f) {
+                        subSize = Math.max(14f, subSize * (maxWidth / w));
+                        line = textView.lineFor(canvas, 500, subSize, artistText);
+                    }
+                    if (line != null) {
+                        cachedArtistLine = line;
+                        cachedArtistSize = subSize;
+                    }
+                }
+            }
+            cachedTextGen = textView.generation();
         }
 
-        float cursor = centerY + used * 0.78f;
-        String artistText = artist == null ? "" : artist.trim();
-        if (!artistText.isEmpty()) {
-            float subSize = used > 0f ? Math.max(15f, used * 0.24f) : height * 0.035f;
-            textView.drawFittedLine(canvas, artistText, 500, subSize, width * 0.6f,
-                    palette.tone4, 0.78f, centerX, cursor + subSize, false);
+        if (cachedTitleLine != null) {
+            textView.drawCachedLine(canvas, cachedTitleLine,
+                    inversion ? paperArgb : inkArgb, 1f, centerX, centerY, inversion);
+        }
+        if (cachedArtistLine != null) {
+            float cursor = centerY + cachedTitleSize * 0.78f;
+            textView.drawCachedLine(canvas, cachedArtistLine,
+                    tone4Argb, 0.78f, centerX, cursor + cachedArtistSize, false);
         }
     }
 }

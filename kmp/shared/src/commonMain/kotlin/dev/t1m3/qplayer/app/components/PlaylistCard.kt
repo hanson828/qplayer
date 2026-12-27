@@ -70,6 +70,7 @@ fun PlaylistCard(
     modifier: Modifier = Modifier,
     onDelete: () -> Unit = {},
     onUnsubscribe: () -> Unit = {},
+    onHide: (() -> Unit)? = null,
     coverDeferMs: Int = 0,
     showOverflow: Boolean = false,
     reorderable: Boolean = false,
@@ -227,6 +228,7 @@ fun PlaylistCard(
                 point = menuOffset,
                 onDelete = onDelete,
                 onUnsubscribe = onUnsubscribe,
+                onHide = onHide,
             )
         }
     }

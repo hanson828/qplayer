@@ -51,7 +51,9 @@ interface SearchBridge {
     /** Called on every query edit, before the debounce. */
     fun prepareSearch(keyword: String)
     fun loadMoreSearch()
-    fun playSearchRow(rowIndex: Int)
+
+    /** Plays the displayed song by identity if it is still in the results. */
+    fun playSearchRow(song: SongItem)
 
     /** @param mode one of [SearchMode] */
     fun setSearchMode(mode: String)

@@ -147,6 +147,165 @@ public class CorePluginHostApiBodyTest {
         assertTrue(error.getMessage().contains("not both"));
     }
 
+    @Test
+    public void notModified304ReturnsResponseWithoutRedirectError() throws Exception {
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/cached", exchange -> {
+            exchange.sendResponseHeaders(304, -1);
+            exchange.close();
+        });
+        server.start();
+        try (CorePluginHostApi api = new CorePluginHostApi()) {
+            PluginManifest manifest = localManifest("not-modified-fixture", java.util.Arrays.asList("GET"));
+            api.register(manifest);
+            Map<String, Object> request = args("url",
+                    "http://127.0.0.1:" + server.getAddress().getPort() + "/cached");
+            Map<?, ?> response = (Map<?, ?>) api.call(manifest.id, "http.request", request)
+                    .get(5, java.util.concurrent.TimeUnit.SECONDS);
+            org.junit.Assert.assertEquals(304, ((Number) response.get("status")).intValue());
+            org.junit.Assert.assertEquals("", response.get("body"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void crossOriginRedirectStripsAuthorizationAndPost303StripsContentType() throws Exception {
+        com.sun.net.httpserver.HttpServer targetServer = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        java.util.concurrent.atomic.AtomicReference<String> targetAuth =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> targetContentType =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> targetMethod =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        targetServer.createContext("/dest", exchange -> {
+            targetMethod.set(exchange.getRequestMethod());
+            targetAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            targetContentType.set(exchange.getRequestHeaders().getFirst("Content-Type"));
+            byte[] ok = "ok".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, ok.length);
+            exchange.getResponseBody().write(ok);
+            exchange.close();
+        });
+        targetServer.start();
+        com.sun.net.httpserver.HttpServer originServer = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        java.util.concurrent.atomic.AtomicReference<String> originAuth =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        originServer.createContext("/start", exchange -> {
+            originAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            exchange.getResponseHeaders().add("Location",
+                    "http://127.0.0.1:" + targetServer.getAddress().getPort() + "/dest");
+            exchange.sendResponseHeaders(303, -1);
+            exchange.close();
+        });
+        originServer.start();
+        try (CorePluginHostApi api = new CorePluginHostApi()) {
+            PluginManifest manifest = localManifest("redirect-strip-fixture",
+                    java.util.Arrays.asList("GET", "POST"));
+            api.register(manifest);
+            Map<String, Object> headers = new LinkedHashMap<>();
+            headers.put("Authorization", "Bearer secret-token");
+            headers.put("Content-Type", "application/json");
+            Map<String, Object> request = args("url",
+                    "http://127.0.0.1:" + originServer.getAddress().getPort() + "/start");
+            request.put("method", "POST");
+            request.put("body", "{\"x\":1}");
+            request.put("headers", headers);
+            Map<?, ?> response = (Map<?, ?>) api.call(manifest.id, "http.request", request)
+                    .get(5, java.util.concurrent.TimeUnit.SECONDS);
+            org.junit.Assert.assertEquals(200, ((Number) response.get("status")).intValue());
+            org.junit.Assert.assertEquals("Bearer secret-token", originAuth.get());
+            org.junit.Assert.assertEquals("GET", targetMethod.get());
+            assertNull("cross-origin redirect must strip Authorization", targetAuth.get());
+            assertNull("POST->303->GET redirect must strip Content-Type", targetContentType.get());
+        } finally {
+            originServer.stop(0);
+            targetServer.stop(0);
+        }
+    }
+
+    @Test
+    public void getWithBodyEnforcesPostNetworkMethodPolicy() throws Exception {
+        try (CorePluginHostApi api = new CorePluginHostApi()) {
+            PluginManifest manifest = localManifest("get-only-fixture",
+                    java.util.Collections.singletonList("GET"));
+            api.register(manifest);
+            Map<String, Object> request = args("url", "http://127.0.0.1:9/blocked");
+            request.put("method", "GET");
+            request.put("body", "payload");
+            java.util.concurrent.ExecutionException error = assertThrows(
+                    java.util.concurrent.ExecutionException.class,
+                    () -> api.call(manifest.id, "http.request", request)
+                            .get(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue(error.getCause() instanceof SecurityException);
+        }
+    }
+
+    @Test
+    public void screensNonGlobalIpv4AndIpv6RangesAndStripsCrossOriginCookie() throws Exception {
+        assertTrue(CorePluginHostApi.isPrivateOrNonGlobalAddress(java.net.InetAddress.getByName("fd00::1")));
+        assertTrue(CorePluginHostApi.isPrivateOrNonGlobalAddress(java.net.InetAddress.getByName("0.1.2.3")));
+        assertTrue(CorePluginHostApi.isPrivateOrNonGlobalAddress(java.net.InetAddress.getByName("100.64.0.1")));
+        assertTrue(CorePluginHostApi.isPrivateOrNonGlobalAddress(java.net.InetAddress.getByName("::ffff:10.0.0.1")));
+        assertTrue(!CorePluginHostApi.isPrivateOrNonGlobalAddress(java.net.InetAddress.getByName("8.8.8.8")));
+
+        com.sun.net.httpserver.HttpServer targetServer = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        java.util.concurrent.atomic.AtomicReference<String> targetCookie =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        targetServer.createContext("/dest", exchange -> {
+            targetCookie.set(exchange.getRequestHeaders().getFirst("Cookie"));
+            byte[] ok = "ok".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, ok.length);
+            exchange.getResponseBody().write(ok);
+            exchange.close();
+        });
+        targetServer.start();
+        com.sun.net.httpserver.HttpServer originServer = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        originServer.createContext("/start", exchange -> {
+            exchange.getResponseHeaders().add("Location",
+                    "http://127.0.0.1:" + targetServer.getAddress().getPort() + "/dest");
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+        });
+        originServer.start();
+        try (CorePluginHostApi api = new CorePluginHostApi()) {
+            PluginManifest manifest = localManifest("cookie-strip-fixture",
+                    java.util.Collections.singletonList("GET"));
+            api.register(manifest);
+            Map<String, Object> headers = new LinkedHashMap<>();
+            headers.put("Cookie", "MUSIC_U=secret");
+            Map<String, Object> request = args("url",
+                    "http://127.0.0.1:" + originServer.getAddress().getPort() + "/start");
+            request.put("headers", headers);
+            Map<?, ?> response = (Map<?, ?>) api.call(manifest.id, "http.request", request)
+                    .get(5, java.util.concurrent.TimeUnit.SECONDS);
+            org.junit.Assert.assertEquals(200, ((Number) response.get("status")).intValue());
+            assertNull("cross-origin redirect must strip Cookie", targetCookie.get());
+        } finally {
+            originServer.stop(0);
+            targetServer.stop(0);
+        }
+    }
+
+    private static PluginManifest localManifest(String id, java.util.List<String> methods) {
+        PluginManifest manifest = new PluginManifest();
+        manifest.schemaVersion = 1;
+        manifest.id = id;
+        manifest.name = id;
+        manifest.version = "1.0.0";
+        manifest.apiVersion = "1.0";
+        manifest.permissions = java.util.Arrays.asList(PluginPermission.NETWORK.wireName(),
+                PluginPermission.CLEAR_TEXT_NETWORK.wireName(), PluginPermission.LOCAL_NETWORK.wireName());
+        manifest.networkDomains = java.util.Collections.singletonList("127.0.0.1");
+        manifest.networkMethods = methods;
+        return manifest;
+    }
+
     private static int indexOf(byte[] haystack, byte[] needle) {
         outer:
         for (int i = 0; i <= haystack.length - needle.length; i++) {

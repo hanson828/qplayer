@@ -3,7 +3,6 @@ package dev.t1m3.qplayer.app.shell
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -89,13 +88,13 @@ fun FullscreenExitIndicator(
                 visible = true
             }
             coroutineScope {
-                launch { opacity.animateTo(1f, tween(Ui.motionFast, easing = Ui.easeEnter)) }
-                launch { scale.animateTo(1f, tween(Ui.motionBase, easing = Ui.easePop)) }
+                launch { opacity.animateTo(1f, Ui.springSnappy(visibilityThreshold = 0.001f)) }
+                launch { scale.animateTo(1f, Ui.springBouncy(visibilityThreshold = 0.001f)) }
             }
         } else if (visible) {
             coroutineScope {
-                launch { opacity.animateTo(0f, tween(Ui.motionFast, easing = Ui.easeLeave)) }
-                launch { scale.animateTo(0.94f, tween(Ui.motionFast, easing = Ui.easeLeave)) }
+                launch { opacity.animateTo(0f, Ui.springSnappy(visibilityThreshold = 0.001f)) }
+                launch { scale.animateTo(0.94f, Ui.springSnappy(visibilityThreshold = 0.001f)) }
             }
             visible = false
         }
@@ -104,12 +103,12 @@ fun FullscreenExitIndicator(
 
     val colors = Ui.colors
     val shape = RoundedCornerShape(Ui.radiusXl)
-    val exitHintY by animateDpAsState(if (holding) 73.dp else 84.dp, tween(140, easing = Ui.easeMove))
-    val releaseAlpha by animateFloatAsState(if (holding) 1f else 0f, tween(140, easing = Ui.easeEnter))
+    val exitHintY by animateDpAsState(if (holding) 73.dp else 84.dp, Ui.springSpatial(visibilityThreshold = 0.5.dp))
+    val releaseAlpha by animateFloatAsState(if (holding) 1f else 0f, Ui.springSnappy(visibilityThreshold = 0.001f))
     Box(
         modifier
             .graphicsLayer {
-                alpha = opacity.value
+                alpha = opacity.value.coerceIn(0f, 1f)
                 scaleX = scale.value
                 scaleY = scale.value
             }
@@ -141,7 +140,7 @@ fun FullscreenExitIndicator(
         BasicText(
             text = bridge.text("fullscreen.releaseHint"),
             modifier = Modifier.offset(y = 98.dp).fillMaxWidth().height(18.dp).padding(horizontal = 16.dp)
-                .graphicsLayer { alpha = releaseAlpha }
+                .graphicsLayer { alpha = releaseAlpha.coerceIn(0f, 1f) }
                 .wrapContentHeight(Alignment.CenterVertically),
             style = uiText(Ui.textCaption, color = colors.textSecondary).copy(textAlign = TextAlign.Center),
             maxLines = 1,

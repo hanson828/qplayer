@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -126,11 +127,12 @@ fun SettingsPage(host: PageHost, modifier: Modifier = Modifier) {
             val shownSelection = remember { IntArray(1) }
             if (selectionIndex >= 0) shownSelection[0] = selectionIndex
             val shownIndex = shownSelection[0]
-            val pillY by animateDpAsState(44.dp * shownIndex + 2.dp, tween(160, easing = Ui.easeEnter))
-            val pillAlpha by animateFloatAsState(
+            val pillY = animateDpAsState(44.dp * shownIndex + 2.dp, tween(160, easing = Ui.easeEnter))
+            val pillAlpha = animateFloatAsState(
                 if (selectionIndex >= 0) 1f else 0f,
                 tween(140, easing = Ui.easeEnter),
             )
+            val showPill by remember(pillAlpha) { derivedStateOf { pillAlpha.value > 0.01f } }
             val pillWidth = (navWidth - 24.dp).coerceAtLeast(0.dp)
             Box(
                 Modifier
@@ -141,12 +143,15 @@ fun SettingsPage(host: PageHost, modifier: Modifier = Modifier) {
                     .verticalScroll(navScroll),
             ) {
                 Box(Modifier.fillMaxWidth().height(contentHeight)) {
-                    if (pillAlpha > 0.01f) {
+                    if (showPill) {
                         Box(
                             Modifier
-                                .offset(x = 12.dp, y = pillY)
+                                .graphicsLayer {
+                                    translationX = 12.dp.toPx()
+                                    translationY = pillY.value.toPx()
+                                    alpha = pillAlpha.value
+                                }
                                 .size(pillWidth, 40.dp)
-                                .graphicsLayer { alpha = pillAlpha }
                                 .clip(RoundedCornerShape(Ui.radiusMd))
                                 .background(colors.accentSoft),
                         )
@@ -212,7 +217,7 @@ fun SettingsPage(host: PageHost, modifier: Modifier = Modifier) {
         RouteHeader(
             title = bridge.text("settings.title"),
             onBack = { host.popPage() },
-            elevated = scroll.value > 1,
+            elevatedProvider = { scroll.value > 1 },
             actions = {
                 GlyphIconButton("bug_report", onClick = { host.openDebugLog() })
             },

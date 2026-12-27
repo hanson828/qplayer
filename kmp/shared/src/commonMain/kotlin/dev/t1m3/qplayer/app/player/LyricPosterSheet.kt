@@ -74,7 +74,7 @@ fun LyricPosterSheet(
     backdrop: Backdrop? = null,
 ) {
     val selectableRows = remember(rows) {
-        rows.filter { it.text.isNotBlank() }
+        rows.withIndex().filter { it.value.text.isNotBlank() }
     }
     var selectedIndices by remember(rows) { mutableStateOf<Set<Int>>(emptySet()) }
     val initialDark = Ui.colors.dark
@@ -84,7 +84,12 @@ fun LyricPosterSheet(
 
     LaunchedEffect(open, selectableRows) {
         if (open && selectableRows.isNotEmpty() && selectedIndices.isEmpty()) {
-            val anchor = activeLyricIndex.coerceIn(0, selectableRows.lastIndex)
+            val anchor = if (activeLyricIndex >= 0) {
+                selectableRows.indexOfFirst { it.index >= activeLyricIndex }
+                    .let { if (it >= 0) it else selectableRows.lastIndex }
+            } else {
+                0
+            }
             val end = (anchor + 1).coerceAtMost(selectableRows.lastIndex)
             selectedIndices = (anchor..end).toSet()
         }
@@ -92,7 +97,7 @@ fun LyricPosterSheet(
 
     val selectedLines = remember(selectableRows, selectedIndices) {
         selectedIndices.sorted().mapNotNull { idx ->
-            selectableRows.getOrNull(idx)?.let { it.text.trim() to it.translation.trim() }
+            selectableRows.getOrNull(idx)?.value?.let { it.text.trim() to it.translation.trim() }
         }
     }
     val seedArgb = Ui.colors.accent.toArgb()
@@ -146,7 +151,8 @@ fun LyricPosterSheet(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             item { Spacer(Modifier.height(6.dp)) }
-            itemsIndexed(selectableRows, key = { idx, row -> "${idx}_${row.startMs}" }) { idx, row ->
+            itemsIndexed(selectableRows, key = { idx, item -> "${idx}_${item.value.startMs}" }) { idx, item ->
+                val row = item.value
                 val selected = idx in selectedIndices
                 val rowEnabled = selected || !atLimit
                 val rowShape = RoundedCornerShape(Ui.radiusMd)
@@ -254,8 +260,10 @@ fun LyricPosterSheet(
                             .take(48)
                             .ifBlank { "qplayer_lyric" }
                         bridge.system.saveImagePng("${safeBase}_poster.png", png) { ok ->
-                            saving = false
-                            toasts.show(bridge.text(if (ok) "poster.saved" else "poster.saveFailed"))
+                            scope.launch {
+                                saving = false
+                                toasts.show(bridge.text(if (ok) "poster.saved" else "poster.saveFailed"))
+                            }
                         }
                     }
                 },

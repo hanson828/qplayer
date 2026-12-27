@@ -30,6 +30,7 @@ import dev.t1m3.qplayer.i18n.I18n;
 import dev.t1m3.qplayer.lyric.LyricLine;
 import dev.t1m3.qplayer.lyric.LyricPlaybackClock;
 import dev.t1m3.qplayer.lyric.LyricTimeline;
+import dev.t1m3.qplayer.lyric.LyricTranslator;
 import dev.t1m3.qplayer.lyric.Syllable;
 import dev.t1m3.qplayer.lyric.LyricConfig;
 import dev.t1m3.qplayer.settings.SettingsCatalog;
@@ -38,6 +39,7 @@ import dev.t1m3.qplayer.android.kmp.R;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -57,7 +59,7 @@ public final class OverlayLyricWindow {
     private static volatile SettingsCore settings;
     /** The bridge owner thread: settings writes (the lock toggle) go through it. */
     private static volatile Executor owner;
-    private static OverlayLyricWindow instance;
+    private static volatile OverlayLyricWindow instance;
 
     private final Context app;
     private final WindowManager wm;
@@ -65,7 +67,7 @@ public final class OverlayLyricWindow {
     private final SharedPreferences prefs;
     private LyricView view;
     private WindowManager.LayoutParams params;
-    private boolean attached;
+    private volatile boolean attached;
     private float downRawX;
     private float downRawY;
     private int downX;
@@ -75,20 +77,33 @@ public final class OverlayLyricWindow {
     private WindowManager.LayoutParams controlParams;
     private PlayerController controller;
     /** Cover seed and dark state the current palette was resolved for. */
-    private String paletteKey;
+    private String lastPaletteSeed;
+    private boolean lastPaletteDark = true;
+    private boolean paletteInitialized;
+    private final Runnable applyStyleTask = () -> applyStyle(false);
     // Prefer display vsync. Some OEMs stop delivering it to an overlay when
     // the Activity backgrounds, so keep a main-Handler watchdog.
     private static final long VSYNC_TIMEOUT_MS = 48L;
     private static final long FALLBACK_FRAME_MS = 16L;
     private Choreographer choreographer;
     private boolean ticking;
+    private boolean sleeping;
     private boolean vsyncPending;
     private boolean timerFallback;
-    private final Runnable frameTick = this::onTimerFrame;
+    private boolean watchdogArmed;
+    private long lastVsyncNanos;
+    private final Runnable watchdogTick = this::onWatchdogTick;
+    private final Runnable sleepWakeTick = this::onSleepWake;
+    private final Runnable wakeForAnimationTask = this::wakeForAnimation;
     private final Choreographer.FrameCallback vsyncTick = this::onVsyncFrame;
     private final AtomicBoolean samplePending = new AtomicBoolean();
-    // Only the controller owner thread replaces the sampled baseline.
-    private Sample lastSample = Sample.EMPTY;
+    private volatile PlayerController pendingSampleController;
+    private volatile PlayerController pendingAppliedController;
+    private volatile Sample pendingAppliedSample;
+    private final Runnable sampleTask = this::runSampleTask;
+    private final Runnable applySampleTask = this::runApplySampleTask;
+    // Replaced on the controller owner thread; cleared on main when hiding/showing.
+    private volatile Sample lastSample = Sample.EMPTY;
 
     /** Background style/lock effects outlive the Activity that exposes their UI.
      * These callbacks capture only application context and a main Handler.
@@ -106,6 +121,7 @@ public final class OverlayLyricWindow {
         }));
         String[] styleKeys = {
                 SettingsCatalog.OVERLAY_LYRIC_LOCKED_KEY,
+                SettingsCatalog.OVERLAY_LYRIC_HIDE_ON_PAUSE_KEY,
                 SettingsCatalog.OVERLAY_LYRIC_FONT_SIZE_KEY,
                 SettingsCatalog.OVERLAY_LYRIC_WIDTH_KEY,
                 SettingsCatalog.OVERLAY_LYRIC_BG_OPACITY_KEY,
@@ -117,18 +133,22 @@ public final class OverlayLyricWindow {
                 SettingsCatalog.OVERLAY_LYRIC_OUTLINE_COLOR_KEY
         };
         for (String key : styleKeys) {
-            core.onChange(key, ignored -> main.post(() -> {
+            boolean isLockKey = SettingsCatalog.OVERLAY_LYRIC_LOCKED_KEY.equals(key);
+            core.onChange(key, ignored -> {
                 restyle();
-                if (SettingsCatalog.OVERLAY_LYRIC_LOCKED_KEY.equals(key)) {
+                if (isLockKey) {
                     PlaybackService.refreshIfRunning();
                 }
-            }));
+            });
         }
     }
 
     public static void restyle() {
         OverlayLyricWindow live = instance;
-        if (live != null) live.main.post(live::applyStyle);
+        if (live != null) {
+            live.main.removeCallbacks(live.applyStyleTask);
+            live.main.post(live.applyStyleTask);
+        }
     }
 
     /** Activity kept this overlay alive across rotation via configChanges.
@@ -136,6 +156,20 @@ public final class OverlayLyricWindow {
     public static void onConfigurationChanged() {
         OverlayLyricWindow live = instance;
         if (live != null) live.main.post(live::relayoutForScreen);
+    }
+
+    /** Snap the overlay horizontally to the centre of the screen (nx = 0.5). */
+    public static void centerHorizontally(Context ctx) {
+        OverlayLyricWindow live = instance;
+        if (live != null) {
+            live.main.post(live::centerNow);
+        } else if (ctx != null) {
+            ctx.getApplicationContext()
+                    .getSharedPreferences("overlay.lyric", Context.MODE_PRIVATE)
+                    .edit()
+                    .putFloat("nx", 0.5f)
+                    .apply();
+        }
     }
 
     public static void setWanted(Context ctx, boolean on) {
@@ -169,17 +203,28 @@ public final class OverlayLyricWindow {
 
     public static void attach(Context ctx) {
         if (instance != null) return;
-        instance = new OverlayLyricWindow(ctx.getApplicationContext());
-        instance.applyWanted();
+        OverlayLyricWindow created = new OverlayLyricWindow(ctx.getApplicationContext());
+        instance = created;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            created.applyWanted();
+        } else {
+            created.main.post(created::applyWanted);
+        }
     }
 
     public static void detach() {
         OverlayLyricWindow live = instance;
         instance = null;
-        if (live != null) live.main.post(() -> {
+        if (live == null) return;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
             live.controller = null;
             live.hide();
-        });
+        } else {
+            live.main.post(() -> {
+                live.controller = null;
+                live.hide();
+            });
+        }
     }
 
     public static void tick(PlayerController controller) {
@@ -204,6 +249,12 @@ public final class OverlayLyricWindow {
         float d = dm.density;
 
         view = new LyricView(app);
+        view.setOnNeedsAnimation(() -> {
+            if (sleeping) {
+                main.removeCallbacks(wakeForAnimationTask);
+                main.post(wakeForAnimationTask);
+            }
+        });
         view.setOnTouchListener(this::onTouch);
 
         int type = Build.VERSION.SDK_INT >= 26
@@ -218,19 +269,21 @@ public final class OverlayLyricWindow {
                         | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT);
         params.gravity = Gravity.TOP | Gravity.START;
-        applyStyle();
-        restorePosition();
+        applyStyle(true);
         try {
             wm.addView(view, params);
+            lastSample = Sample.EMPTY;
             attached = true;
-            scheduleFrame();
+            syncPauseVisibility();
+            if (controller != null) update(controller);
+            if (view.getVisibility() == View.VISIBLE) scheduleFrame();
         } catch (Throwable ignored) {
             attached = false;
             view = null;
         }
     }
 
-    private void applyStyle() {
+    private void applyStyle(boolean restorePos) {
         if (view == null || params == null) return;
         SettingsCore s = settings;
         int fontPx = s != null ? s.intOf(SettingsCatalog.OVERLAY_LYRIC_FONT_SIZE_KEY) : 16;
@@ -250,36 +303,66 @@ public final class OverlayLyricWindow {
         boolean dark = s == null || !Boolean.FALSE.equals(s.resolvedDark.peek());
         boolean locked = s != null && s.bool(SettingsCatalog.OVERLAY_LYRIC_LOCKED_KEY);
         String seed = controller != null ? controller.coverSeed.peek() : "";
-        paletteKey = paletteKey(seed, dark);
+        lastPaletteSeed = seed == null ? "" : seed;
+        lastPaletteDark = dark;
+        paletteInitialized = true;
 
         view.configure(fontPx, opacityPct / 100f, parseColor(sung, 0), parseColor(unsung, 0),
-                OverlayLyricPalette.roles(seed, dark),
+                OverlayLyricPalette.roles(lastPaletteSeed, dark),
                 outline, parseColor(outlineColor, 0), spacingPct / 100f, heightDp);
 
         DisplayMetrics dm = app.getResources().getDisplayMetrics();
-        params.width = Math.round(dm.widthPixels * widthPct / 100f);
+        int newWidth = Math.round(dm.widthPixels * widthPct / 100f);
         int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                 | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                 | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
         if (locked) flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        boolean layoutChanged = params.width != newWidth || params.flags != flags;
+        params.width = newWidth;
         params.flags = flags;
-        if (attached) {
+        if (restorePos) {
+            restorePosition();
+            layoutChanged = true;
+        } else if (clampPositionParams()) {
+            layoutChanged = true;
+        }
+        if (attached && layoutChanged) {
             try { wm.updateViewLayout(view, params); } catch (Throwable ignored) {}
         }
-        clampPosition();
         if (locked) hideControls();
         else placeControls();
+        syncPauseVisibility();
+    }
+
+    private void centerNow() {
+        prefs.edit().putFloat("nx", 0.5f).apply();
+        if (!attached || view == null || params == null || wm == null) return;
+        int[] screen = overlayScreenSize();
+        params.x = mappedPosition(0.5f, screen[0], overlayWidth());
+        persistPosition();
+        try { wm.updateViewLayout(view, params); } catch (Throwable ignored) {}
+        placeControls();
+    }
+
+    private void syncPauseVisibility() {
+        if (!attached || view == null) return;
+        SettingsCore s = settings;
+        boolean hideOnPause = s != null && s.bool(SettingsCatalog.OVERLAY_LYRIC_HIDE_ON_PAUSE_KEY);
+        boolean shouldHide = hideOnPause && !view.sample.playing;
+        int wantVis = shouldHide ? View.GONE : View.VISIBLE;
+        if (view.getVisibility() != wantVis) {
+            view.setVisibility(wantVis);
+        }
+        if (shouldHide) {
+            hideControls();
+            stopFrame();
+        }
     }
 
     private void relayoutForScreen() {
         if (!attached || params == null) return;
-        applyStyle();
-        restorePosition();
-        if (attached) {
-            try { wm.updateViewLayout(view, params); } catch (Throwable ignored) {}
-        }
-        placeControls();
+        applyStyle(true);
     }
 
     private void restorePosition() {
@@ -313,19 +396,17 @@ public final class OverlayLyricWindow {
                 .apply();
     }
 
-    private void clampPosition() {
-        if (params == null) return;
+    private boolean clampPositionParams() {
+        if (params == null) return false;
         int[] screen = overlayScreenSize();
-        int x = mappedPosition(storedFraction(params.x, screen[0], overlayWidth(), 0.5f),
-                screen[0], overlayWidth());
-        int y = mappedPosition(storedFraction(params.y, screen[1], overlayHeight(), 0.72f),
-                screen[1], overlayHeight());
-        if (params.x == x && params.y == y) return;
+        int lyricW = overlayWidth();
+        int lyricH = overlayHeight();
+        int x = mappedPosition(storedFraction(params.x, screen[0], lyricW, 0.5f), screen[0], lyricW);
+        int y = mappedPosition(storedFraction(params.y, screen[1], lyricH, 0.72f), screen[1], lyricH);
+        if (params.x == x && params.y == y) return false;
         params.x = x;
         params.y = y;
-        if (attached) {
-            try { wm.updateViewLayout(view, params); } catch (Throwable ignored) {}
-        }
+        return true;
     }
 
     /** 0–1 fraction of the movable range [0, screen - size]. */
@@ -388,6 +469,7 @@ public final class OverlayLyricWindow {
         LyricView live = view;
         if (!attached || wm == null || live == null) {
             attached = false;
+            lastSample = Sample.EMPTY;
             view = null;
             return;
         }
@@ -396,6 +478,7 @@ public final class OverlayLyricWindow {
         } catch (Throwable ignored) {
         }
         attached = false;
+        lastSample = Sample.EMPTY;
         view = null;
     }
 
@@ -597,45 +680,90 @@ public final class OverlayLyricWindow {
 
     private void update(PlayerController controller) {
         Executor executor = owner;
-        if (!wanted || controller == null || executor == null || !samplePending.compareAndSet(false, true)) return;
-        executor.execute(() -> {
-            try {
-                if (!wanted) return;
-                Sample sample = sample(controller);
-                main.post(() -> applySample(controller, sample));
-            } finally {
-                samplePending.set(false);
+        if (!wanted || controller == null || executor == null) return;
+        pendingSampleController = controller;
+        if (!samplePending.compareAndSet(false, true)) return;
+        executor.execute(sampleTask);
+    }
+
+    private void runSampleTask() {
+        try {
+            if (!wanted) return;
+            PlayerController c = pendingSampleController;
+            if (c == null) return;
+            Sample sample = sample(c);
+            if (sample != null) {
+                pendingAppliedController = c;
+                pendingAppliedSample = sample;
+                main.post(applySampleTask);
             }
-        });
+        } finally {
+            samplePending.set(false);
+        }
+    }
+
+    private void runApplySampleTask() {
+        PlayerController c = pendingAppliedController;
+        Sample sample = pendingAppliedSample;
+        if (c != null && sample != null) {
+            applySample(c, sample);
+        }
     }
 
     private Sample sample(PlayerController c) {
         long position, revision, seekRevision;
         boolean running, linear;
+        float speed;
         int offset;
-        String mediaId, title, artist;
+        String mediaId, title, artist, seed;
         List<LyricLine> lines;
         synchronized (ControllerLock.MONITOR) {
             position = c.lyricClockPosition();
             revision = c.playbackRevision();
             seekRevision = c.seekRevision();
             running = c.isLyricClockRunning();
+            speed = c.playbackSpeed();
             mediaId = c.currentMediaId.peek();
             title = c.title.peek();
             artist = c.artist.peek();
             lines = c.lyrics.peek();
+            seed = c.coverSeed.peek();
             linear = Boolean.TRUE.equals(LyricConfig.instance.linearAnimForPlainLrc.getValue());
             offset = LyricConfig.instance.offsetMs.getValue();
         }
-        long now = System.nanoTime();
+        String safeMediaId = mediaId == null ? "" : mediaId;
+        String safeTitle = title == null ? "" : title.trim();
+        String safeArtist = artist == null ? "" : artist.trim();
+        String safeSeed = seed == null ? "" : seed;
+        SettingsCore s = settings;
+        boolean dark = s == null || !Boolean.FALSE.equals(s.resolvedDark.peek());
         Sample previous = lastSample;
+        if (!running && !previous.playing
+                && attached
+                && dark == previous.dark
+                && revision == previous.revision
+                && seekRevision == previous.seekRevision
+                && position == previous.positionMs
+                && Float.compare(speed, previous.speed) == 0
+                && offset == previous.offsetMs
+                && lines == previous.lines
+                && linear == previous.linear
+                && safeMediaId.equals(previous.mediaId)
+                && safeTitle.equals(previous.title)
+                && safeArtist.equals(previous.artist)
+                && safeSeed.equals(previous.seed)) {
+            return null;
+        }
+        long now = System.nanoTime();
         boolean reset = revision != previous.revision || seekRevision != previous.seekRevision;
-        LyricPlaybackClock clock = previous.clock.sample(position, now, running, reset);
+        LyricPlaybackClock clock = previous.clock.sample(position, now, running, reset, speed);
         LyricTimeline.Prepared prepared = lines == previous.lines && linear == previous.linear
                 ? previous.prepared : lines == null || lines.isEmpty() ? null : LyricTimeline.prepare(lines, linear);
-        Sample sample = new Sample(clock, revision, seekRevision, running, mediaId == null ? "" : mediaId,
-                fallbackText(running, title == null ? "" : title.trim(), artist == null ? "" : artist.trim()),
-                offset, lines, linear, prepared);
+        String fallback = running == previous.playing
+                && safeTitle.equals(previous.title) && safeArtist.equals(previous.artist)
+                ? previous.fallback : fallbackText(running, safeTitle, safeArtist);
+        Sample sample = new Sample(clock, revision, seekRevision, position, speed, running, dark, safeMediaId,
+                safeTitle, safeArtist, safeSeed, fallback, offset, lines, linear, prepared);
         lastSample = sample;
         return sample;
     }
@@ -647,12 +775,20 @@ public final class OverlayLyricWindow {
             if (canDraw(app)) show();
             if (!attached) return;
         }
-        boolean changed = view.sample.playing != sample.playing;
+        Sample previous = view.sample;
+        boolean wakeNeeded = previous.playing != sample.playing
+                || previous.revision != sample.revision
+                || previous.seekRevision != sample.seekRevision
+                || previous.prepared != sample.prepared
+                || previous.offsetMs != sample.offsetMs;
         view.sample = sample;
         restyleIfPaletteChanged();
-        if (changed) stopFrame();
-        if (!sample.playing) view.invalidate();
-        scheduleFrame();
+        syncPauseVisibility();
+        if (wakeNeeded) stopFrame();
+        if (view.getVisibility() == View.VISIBLE) {
+            if (!sample.playing || wakeNeeded) view.invalidate();
+            scheduleFrame();
+        }
     }
 
     /** The palette follows the cover seed and the resolved theme, which change without a
@@ -660,28 +796,57 @@ public final class OverlayLyricWindow {
     private void restyleIfPaletteChanged() {
         SettingsCore s = settings;
         boolean dark = s == null || !Boolean.FALSE.equals(s.resolvedDark.peek());
-        String seed = controller != null ? controller.coverSeed.peek() : "";
-        if (!paletteKey(seed, dark).equals(paletteKey)) applyStyle();
-    }
-
-    private static String paletteKey(String seed, boolean dark) {
-        return (seed == null ? "" : seed) + (dark ? "/dark" : "/light");
+        String rawSeed = controller != null ? controller.coverSeed.peek() : "";
+        String seed = rawSeed == null ? "" : rawSeed;
+        if (!paletteInitialized || dark != lastPaletteDark || !Objects.equals(seed, lastPaletteSeed)) {
+            applyStyle(false);
+        }
     }
 
     private void onVsyncFrame(long frameTimeNanos) {
+        lastVsyncNanos = frameTimeNanos;
         vsyncPending = false;
         timerFallback = false;
-        main.removeCallbacks(frameTick);
         onFrame();
     }
 
-    private void onTimerFrame() {
-        timerFallback = vsyncPending;
-        onFrame();
+    private void onWatchdogTick() {
+        watchdogArmed = false;
+        if (!ticking || !wanted || !attached || view == null) return;
+        long now = System.nanoTime();
+        if (vsyncPending && now - lastVsyncNanos >= VSYNC_TIMEOUT_MS * 1_000_000L) {
+            timerFallback = true;
+            onFrame();
+            return;
+        }
+        armWatchdog(VSYNC_TIMEOUT_MS);
+    }
+
+    private void onSleepWake() {
+        ticking = false;
+        sleeping = false;
+        if (!wanted || !attached || view == null) return;
+        view.invalidate();
+        scheduleFrame();
+    }
+
+    private void wakeForAnimation() {
+        if (!sleeping || !wanted || !attached || view == null) return;
+        main.removeCallbacks(sleepWakeTick);
+        ticking = false;
+        sleeping = false;
+        scheduleFrame();
+    }
+
+    private void armWatchdog(long delayMs) {
+        if (watchdogArmed) return;
+        watchdogArmed = true;
+        main.postDelayed(watchdogTick, delayMs);
     }
 
     private void onFrame() {
         ticking = false;
+        sleeping = false;
         if (!wanted || !attached || view == null) return;
         view.invalidate();
         scheduleFrame();
@@ -689,20 +854,34 @@ public final class OverlayLyricWindow {
 
     private void scheduleFrame() {
         if (ticking || !attached || view == null) return;
+        long now = System.nanoTime();
+        long delayMs = view.nextAnimationDelayMs(now);
+        if (delayMs < 0L) return;
         ticking = true;
-        boolean playing = view.sample.playing;
-        if (playing && !vsyncPending) {
+        if (delayMs > 0L) {
+            timerFallback = false;
+            sleeping = true;
+            main.postDelayed(sleepWakeTick, delayMs);
+            return;
+        }
+        sleeping = false;
+        if (!vsyncPending) {
             if (choreographer == null) choreographer = Choreographer.getInstance();
+            lastVsyncNanos = now;
             vsyncPending = true;
             choreographer.postFrameCallback(vsyncTick);
         }
-        main.postDelayed(frameTick, playing ? (timerFallback ? FALLBACK_FRAME_MS : VSYNC_TIMEOUT_MS) : 200L);
+        armWatchdog(timerFallback ? FALLBACK_FRAME_MS : VSYNC_TIMEOUT_MS);
     }
 
     private void stopFrame() {
         ticking = false;
+        sleeping = false;
         timerFallback = false;
-        main.removeCallbacks(frameTick);
+        watchdogArmed = false;
+        main.removeCallbacks(watchdogTick);
+        main.removeCallbacks(sleepWakeTick);
+        main.removeCallbacks(wakeForAnimationTask);
         if (vsyncPending) choreographer.removeFrameCallback(vsyncTick);
         vsyncPending = false;
     }
@@ -732,6 +911,17 @@ public final class OverlayLyricWindow {
         private float spacingFactor = 2.1f;
         /** Explicit window height in dp; 0 = auto (three rows). */
         private int fixedHeightDp = 0;
+        private float cachedScaledDensity = -1f;
+        private float cachedMainSize;
+        private float cachedSideSize;
+        private float cachedTransSize;
+        private float cachedTransScale = -1f;
+        private float cachedSlot;
+        private float cachedMainSpacing;
+        private float cachedTransSpacing;
+        private float cachedMainCenterOffset;
+        private float cachedSideCenterOffset;
+        private float cachedTransCenterOffset;
         private float bgOpacity = 0.63f;
         private int sungOverride;
         private int unsungOverride;
@@ -748,6 +938,8 @@ public final class OverlayLyricWindow {
         private Visual outgoing;
         private long transitionStart;
         private int transitionDir = 1;
+        private float[] glyphWidths = new float[128];
+        private Runnable onNeedsAnimation;
 
         LyricView(Context context) {
             super(context);
@@ -759,25 +951,121 @@ public final class OverlayLyricWindow {
             if (Build.VERSION.SDK_INT >= 28) {
                 textPaint.setTypeface(Typeface.create(Typeface.DEFAULT, 500, false));
             }
+            haloPaint.setTypeface(textPaint.getTypeface());
             configure(16, 0.63f, 0, 0, OverlayLyricPalette.roles("", true), true, 0, 2.1f, 0);
+        }
+
+        void setOnNeedsAnimation(Runnable onNeedsAnimation) {
+            this.onNeedsAnimation = onNeedsAnimation;
+        }
+
+        boolean hasActiveTransition() {
+            return outgoing != null;
+        }
+
+        /**
+         * Milliseconds until the next visible animation frame is needed:
+         * {@code 0} for active VSync animation, {@code > 0} to sleep across static gaps,
+         * {@code < 0} when completely idle.
+         */
+        long nextAnimationDelayMs(long nowNanos) {
+            if (outgoing != null) return 0L;
+            Sample snapshot = sample;
+            if (!snapshot.playing) return -1L;
+            LyricTimeline.Prepared prepared = snapshot.prepared;
+            if (prepared == null || prepared.groups.isEmpty()) return -1L;
+            long position = Math.max(0L, snapshot.clock.positionAt(nowNanos) - snapshot.offsetMs);
+            int displayGroup = LyricTimeline.displayGroupIndex(prepared, position);
+            if (current == null
+                    || current.prepared != prepared
+                    || current.groupIndex != displayGroup
+                    || !current.mediaId.equals(snapshot.mediaId)
+                    || current.usingFallback) {
+                return 0L;
+            }
+            double speed = Math.max(0.25, snapshot.clock.rate());
+            int active = LyricTimeline.activeGroupIndex(prepared.groups, position);
+            if (active < 0) {
+                long remaining = (long) Math.floor((prepared.groups.get(0).startMs - position) / speed);
+                return remaining > 40L ? Math.min(500L, remaining - 20L) : 0L;
+            }
+            LyricTimeline.Group group = prepared.groups.get(active);
+            if (position >= group.endMs) {
+                if (active + 1 >= prepared.groups.size()) return -1L;
+                long nextStart = prepared.groups.get(active + 1).startMs;
+                long remaining = (long) Math.floor((nextStart - position) / speed);
+                return remaining > 40L ? Math.min(500L, remaining - 20L) : 0L;
+            }
+            if (prepared.animatablePerToken) return 0L;
+            float viewport = Math.max(1f, getWidth() - 40f * density);
+            if (current != null && (current.currentWidth > viewport || current.translationWidth > viewport)) {
+                return 0L;
+            }
+            long nextEvent = active + 1 < prepared.groups.size()
+                    ? Math.min(group.endMs, prepared.groups.get(active + 1).startMs)
+                    : group.endMs;
+            long remaining = (long) Math.floor((nextEvent - position) / speed);
+            return remaining > 40L ? Math.min(500L, remaining - 20L) : 0L;
         }
 
         /** @param roles the Monet roles from {@link OverlayLyricPalette#roles} */
         void configure(int fontPx, float bgOpacity, int sung, int unsung, int[] roles,
                        boolean textOutline, int outlineColor, float spacingFactor, int fixedHeightDp) {
+            float clampedSpacing = Math.max(1f, spacingFactor);
+            int clampedHeight = Math.max(0, fixedHeightDp);
+            float sd = getResources().getDisplayMetrics().scaledDensity;
+            float transScale = translationRatio();
+            boolean metricsChanged = this.fontPx != fontPx
+                    || Math.abs(this.spacingFactor - clampedSpacing) > 0.0001f
+                    || this.fixedHeightDp != clampedHeight
+                    || Math.abs(this.cachedScaledDensity - sd) > 0.0001f
+                    || Math.abs(this.cachedTransScale - transScale) > 0.005f;
             this.fontPx = fontPx;
             this.bgOpacity = bgOpacity;
             this.sungOverride = sung;
             this.unsungOverride = unsung;
             this.textOutline = textOutline;
             this.outlineOverride = outlineColor;
-            this.spacingFactor = Math.max(1f, spacingFactor);
-            this.fixedHeightDp = Math.max(0, fixedHeightDp);
+            this.spacingFactor = clampedSpacing;
+            this.fixedHeightDp = clampedHeight;
             resolvePalette(roles);
-            current = null;
-            outgoing = null;
-            requestLayout();
+            if (metricsChanged) {
+                updateMetrics(sd);
+                current = null;
+                outgoing = null;
+                requestLayout();
+            }
             invalidate();
+        }
+
+        private static float translationRatio() {
+            Integer main = LyricConfig.instance.lyricFontSize.getValue();
+            Integer trans = LyricConfig.instance.translationFontSize.getValue();
+            if (main == null || main <= 0 || trans == null || trans <= 0) return TRANSLATION_SIZE_RATIO;
+            return Math.max(0.35f, Math.min(0.85f, trans.floatValue() / main.floatValue()));
+        }
+
+        private void updateMetrics(float scaledDensity) {
+            cachedScaledDensity = scaledDensity;
+            cachedMainSize = fontPx * scaledDensity * 1.15f;
+            cachedSideSize = cachedMainSize * SIDE_SIZE_RATIO;
+            cachedTransScale = translationRatio();
+            cachedTransSize = Math.max(10f * density, cachedMainSize * cachedTransScale);
+            cachedSlot = Math.max(1f, cachedMainSize * spacingFactor);
+
+            textPaint.setTextSize(cachedMainSize);
+            textPaint.getFontMetrics(fontMetrics);
+            cachedMainSpacing = fontMetrics.descent - fontMetrics.ascent + fontMetrics.leading;
+            cachedMainCenterOffset = (fontMetrics.ascent + fontMetrics.descent) * 0.5f;
+
+            textPaint.setTextSize(cachedSideSize);
+            textPaint.getFontMetrics(fontMetrics);
+            cachedSideCenterOffset = (fontMetrics.ascent + fontMetrics.descent) * 0.5f;
+
+            textPaint.setTextSize(cachedTransSize);
+            textPaint.getFontMetrics(fontMetrics);
+            cachedTransSpacing = fontMetrics.descent - fontMetrics.ascent + fontMetrics.leading;
+            cachedTransCenterOffset = (fontMetrics.ascent + fontMetrics.descent) * 0.5f;
         }
 
         private void resolvePalette(int[] roles) {
@@ -792,21 +1080,17 @@ public final class OverlayLyricWindow {
             cNext = unsungOverride != 0 ? unsungOverride : secondary;
         }
 
-        private float mainSize() {
-            return fontPx * getResources().getDisplayMetrics().scaledDensity * 1.15f;
-        }
-
         /** Pitch between adjacent rows: main text height scaled by the 行间距
          *  multiplier. */
         private float slot() {
-            return Math.max(1f, mainSize() * spacingFactor);
+            return cachedSlot;
         }
 
         /** How many rows fit the current height. Fewer than three drops the
          *  previous row, fewer than two also drops the next row, so a short
          *  window degrades to current+next, then current only. */
         private int visibleRows(float heightPx) {
-            float slot = slot();
+            float slot = cachedSlot;
             if (slot <= 0f) return 3;
             int n = (int) Math.floor(heightPx / slot + 0.001f);
             return Math.max(1, Math.min(3, n));
@@ -816,7 +1100,7 @@ public final class OverlayLyricWindow {
         protected void onMeasure(int widthSpec, int heightSpec) {
             int height = fixedHeightDp > 0
                     ? Math.round(fixedHeightDp * density)
-                    : Math.round(slot() * 3f);
+                    : Math.round(cachedSlot * 3f);
             setMeasuredDimension(MeasureSpec.getSize(widthSpec), height);
         }
 
@@ -838,23 +1122,54 @@ public final class OverlayLyricWindow {
                 canvas.drawRoundRect(rect, radius, radius, outlinePaint);
             }
 
-            Frame snapshot = readFrame(now);
-            if (current == null || !current.matches(snapshot)) {
-                Visual replacement = new Visual(snapshot, mainSize(), textPaint);
-                if (current != null) {
-                    outgoing = current;
-                    transitionDir = outgoing.groupIndex >= 0 && replacement.groupIndex >= 0
-                            && replacement.groupIndex < outgoing.groupIndex ? -1 : 1;
-                    transitionStart = now;
-                }
-                current = replacement;
+            float scaleNow = translationRatio();
+            if (cachedScaledDensity > 0f && Math.abs(scaleNow - cachedTransScale) > 0.005f) {
+                updateMetrics(cachedScaledDensity);
+                current = null;
+                outgoing = null;
             }
-            current.update(snapshot);
+            Sample snapshot = sample;
+            long position = Math.max(0L, snapshot.clock.positionAt(now) - snapshot.offsetMs);
+            LyricTimeline.Prepared prepared = snapshot.prepared;
+            int displayGroup = prepared != null ? LyricTimeline.displayGroupIndex(prepared, position) : -1;
+            boolean showTransNow = Boolean.TRUE.equals(LyricConfig.instance.showTranslation.getValue());
+            String prefixNow = I18n.tr("lyric.translate.prefix");
+            if (prepared != null && current != null
+                    && current.prepared == prepared
+                    && current.groupIndex == displayGroup
+                    && current.mediaId.equals(snapshot.mediaId)
+                    && current.showTranslation == showTransNow
+                    && current.translationPrefix.equals(prefixNow)
+                    && !current.usingFallback) {
+                current.progress = LyricTimeline.progressAt(prepared, displayGroup, position);
+                current.positionMs = position;
+            } else {
+                Frame f = readFrame(snapshot, position);
+                if (current == null || !current.matches(f)) {
+                    int needed = f.timeline != null && f.timeline.current != null
+                            ? f.timeline.current.length() : 0;
+                    if (glyphWidths.length < needed) {
+                        glyphWidths = new float[Math.max(needed, glyphWidths.length * 2)];
+                    }
+                    Visual replacement = new Visual(f, prepared, cachedMainSize,
+                            cachedSideSize, cachedTransSize, textPaint, glyphWidths);
+                    if (current != null && snapshot.playing) {
+                        outgoing = current;
+                        transitionDir = outgoing.groupIndex >= 0 && replacement.groupIndex >= 0
+                                && replacement.groupIndex < outgoing.groupIndex ? -1 : 1;
+                        transitionStart = now;
+                    } else if (!snapshot.playing) {
+                        outgoing = null;
+                    }
+                    current = replacement;
+                }
+                current.update(f);
+            }
 
             float padX = 20f * density;
             float left = padX;
             float width = Math.max(1f, w - padX * 2f);
-            float slot = slot();
+            float slot = cachedSlot;
             int save = canvas.save();
             canvas.clipRect(left, 0f, left + width, h);
             if (outgoing != null) {
@@ -874,11 +1189,13 @@ public final class OverlayLyricWindow {
                 drawVisual(canvas, current, left, width, h, 0f, 1f, false);
             }
             canvas.restoreToCount(save);
+            if (onNeedsAnimation != null && snapshot.playing && (outgoing != null
+                    || (current != null && (current.currentWidth > width || current.translationWidth > width)))) {
+                onNeedsAnimation.run();
+            }
         }
 
-        private Frame readFrame(long now) {
-            Sample snapshot = sample;
-            long position = Math.max(0L, snapshot.clock.positionAt(now) - snapshot.offsetMs);
+        private Frame readFrame(Sample snapshot, long position) {
             frame.fallback = snapshot.fallback;
             frame.mediaId = snapshot.mediaId;
             frame.positionMs = position;
@@ -889,10 +1206,10 @@ public final class OverlayLyricWindow {
         private void drawVisual(Canvas canvas, Visual v, float left, float width, float height,
                                 float dy, float alpha, boolean complete) {
             if (v == null || alpha <= 0.001f) return;
-            float slot = slot();
+            float slot = cachedSlot;
             int rows = visibleRows(height);
-            float side = v.mainSize * SIDE_SIZE_RATIO;
-            float trans = Math.max(12f * density, v.mainSize * TRANSLATION_SIZE_RATIO);
+            float side = cachedSideSize;
+            float trans = cachedTransSize;
 
             // Rows are anchored so the CURRENT line sits at slot index 1 in the
             // full 3-row layout. In the 2- and 1-row fallbacks the same pitch is
@@ -902,38 +1219,34 @@ public final class OverlayLyricWindow {
             float currentCenter = topPad + slot * (rows >= 3 ? 1.5f : 0.5f) + dy;
 
             if (rows >= 3) {
-                drawStatic(canvas, v.previous, side, left, currentCenter - slot, width, 1f, cPrev, alpha);
+                drawStatic(canvas, v.previous, v.previousWidth, side, cachedSideCenterOffset,
+                        left, currentCenter - slot, width, 1f, cPrev, alpha);
             }
 
             float mainCenter = currentCenter;
             float transCenter = currentCenter;
             boolean hasTranslation = !v.translation.isEmpty();
             if (hasTranslation) {
-                mainCenter -= (spacing(trans) + TRANSLATION_OPTICAL_GAP * density) * 0.5f;
-                transCenter += (spacing(v.mainSize) + TRANSLATION_OPTICAL_GAP * density) * 0.5f;
+                mainCenter -= (cachedTransSpacing + TRANSLATION_OPTICAL_GAP * density) * 0.5f;
+                transCenter += (cachedMainSpacing + TRANSLATION_OPTICAL_GAP * density) * 0.5f;
             }
             drawCurrent(canvas, v, left, mainCenter, width, alpha, complete);
             if (hasTranslation) {
-                drawStatic(canvas, v.translation, trans, left, transCenter, width,
-                        v.progress, cNext, alpha * 0.88f);
+                drawStatic(canvas, v.translation, v.translationWidth, trans, cachedTransCenterOffset,
+                        left, transCenter, width, v.progress, cNext, alpha * 0.88f);
             }
             if (rows >= 2) {
-                drawStatic(canvas, v.next, side, left, currentCenter + slot, width, 0f, cNext, alpha);
+                drawStatic(canvas, v.next, v.nextWidth, side, cachedSideCenterOffset,
+                        left, currentCenter + slot, width, 0f, cNext, alpha);
             }
-        }
-
-        private float spacing(float size) {
-            textPaint.setTextSize(size);
-            textPaint.getFontMetrics(fontMetrics);
-            return fontMetrics.descent - fontMetrics.ascent + fontMetrics.leading;
         }
 
         private void drawCurrent(Canvas canvas, Visual v, float left, float centerY,
                                  float viewport, float alpha, boolean complete) {
             if (v.current.isEmpty()) return;
             textPaint.setTextSize(v.mainSize);
-            float rowWidth = textPaint.measureText(v.current);
-            float baseline = baseline(centerY);
+            float rowWidth = v.currentWidth;
+            float baseline = centerY - cachedMainCenterOffset;
             float x = textX(left, viewport, rowWidth, v.progress);
 
             drawShadowAndHalo(canvas, v.current, x, baseline, v.mainSize, cSung, alpha);
@@ -945,18 +1258,18 @@ public final class OverlayLyricWindow {
             drawText(canvas, v.current, x, baseline, cPrev, alpha);
             if (sweep <= 0.01f) return;
             int save = canvas.save();
-            canvas.clipRect(x, centerY - spacing(v.mainSize), x + sweep, centerY + spacing(v.mainSize));
+            canvas.clipRect(x, centerY - cachedMainSpacing, x + sweep, centerY + cachedMainSpacing);
             drawText(canvas, v.current, x, baseline, cSung, alpha);
             canvas.restoreToCount(save);
         }
 
-        private void drawStatic(Canvas canvas, String text, float size, float left, float centerY,
+        private void drawStatic(Canvas canvas, String text, float textWidth, float size,
+                                float centerOffset, float left, float centerY,
                                 float viewport, float progress, int color, float alpha) {
             if (text.isEmpty()) return;
             textPaint.setTextSize(size);
-            float textWidth = textPaint.measureText(text);
             float x = textX(left, viewport, textWidth, progress);
-            float baseline = baseline(centerY);
+            float baseline = centerY - centerOffset;
             drawShadowAndHalo(canvas, text, x, baseline, size, color, alpha);
             drawText(canvas, text, x, baseline, color, alpha);
         }
@@ -967,7 +1280,6 @@ public final class OverlayLyricWindow {
                     cShadow, alpha * SHADOW_OPACITY);
             if (textOutline) {
                 haloPaint.setTextSize(size);
-                haloPaint.setTypeface(textPaint.getTypeface());
                 haloPaint.setStrokeWidth(Math.max(1.4f * density, size * 0.10f));
                 haloPaint.setColor(outlineOverride != 0 ? outlineOverride
                         : (luma(color) > 0.5f ? Color.BLACK : Color.WHITE));
@@ -981,11 +1293,6 @@ public final class OverlayLyricWindow {
             textPaint.setColor(color);
             textPaint.setAlpha(Math.round(clamp01(alpha) * (color >>> 24) ));
             canvas.drawText(text, x, baseline, textPaint);
-        }
-
-        private float baseline(float centerY) {
-            textPaint.getFontMetrics(fontMetrics);
-            return centerY - (fontMetrics.ascent + fontMetrics.descent) * 0.5f;
         }
 
         private static float textX(float left, float viewport, float textWidth, float progress) {
@@ -1003,11 +1310,12 @@ public final class OverlayLyricWindow {
         }
     }
 
-    private record Sample(LyricPlaybackClock clock, long revision, long seekRevision, boolean playing,
-                          String mediaId, String fallback, int offsetMs, List<LyricLine> lines,
+    private record Sample(LyricPlaybackClock clock, long revision, long seekRevision, long positionMs,
+                          float speed, boolean playing, boolean dark, String mediaId, String title,
+                          String artist, String seed, String fallback, int offsetMs, List<LyricLine> lines,
                           boolean linear, LyricTimeline.Prepared prepared) {
-        private static final Sample EMPTY = new Sample(new LyricPlaybackClock(), -1L, -1L, false,
-                "", "", 0, null, false, null);
+        private static final Sample EMPTY = new Sample(new LyricPlaybackClock(), -1L, -1L, 0L, 1.0f, false, true,
+                "", "", "", "", "", 0, null, false, null);
     }
 
     /** The current lyric group at this display frame's extrapolated playback time. */
@@ -1021,42 +1329,101 @@ public final class OverlayLyricWindow {
 
     /** The three rows (plus translation) for one lyric group and its sweep progress. */
     private static final class Visual {
+        final LyricTimeline.Prepared prepared;
         final int groupIndex;
         final String mediaId;
+        final boolean usingFallback;
         final String previous;
         final String current;
         final String translation;
         final String next;
+        final float previousWidth;
+        final float currentWidth;
+        final float translationWidth;
+        final float nextWidth;
         final boolean animatablePerToken;
+        final boolean showTranslation;
+        final String translationPrefix;
         final List<Syllable> syllables;
         final float mainSize;
         final float[] prefixWidths;
         float progress;
         long positionMs;
 
-        Visual(Frame f, float mainSize, Paint paint) {
+        Visual(Frame f, LyricTimeline.Prepared prepared, float mainSize,
+               float sideSize, float transSize, Paint paint, float[] glyphWidths) {
             LyricTimeline.Frame t = f.timeline;
+            this.prepared = prepared;
             this.mainSize = mainSize;
             this.mediaId = f.mediaId;
             groupIndex = t != null ? t.groupIndex : -1;
             previous = t != null ? safe(t.previous) : "";
             String cur = t != null ? safe(t.current) : "";
-            current = cur.isEmpty() ? safe(f.fallback) : cur;
-            translation = t != null ? safe(t.translation) : "";
+            usingFallback = cur.isEmpty();
+            current = usingFallback ? safe(f.fallback) : cur;
+            showTranslation = Boolean.TRUE.equals(LyricConfig.instance.showTranslation.getValue());
+            translationPrefix = I18n.tr("lyric.translate.prefix");
+            translation = showTranslation && t != null
+                    ? LyricTranslator.formatTranslationLine(safe(t.translation), translationPrefix) : "";
             next = t != null ? safe(t.next) : "";
             animatablePerToken = t != null && t.animatablePerToken;
             List<Syllable> s = t != null ? t.currentSyllables : null;
             syllables = s == null ? Collections.<Syllable>emptyList() : s;
-            // Measure complete prefixes once rather than adding token widths:
-            // cross-token kerning/shaping must stay identical to measureText.
+            paint.setTextSize(mainSize);
+            currentWidth = current.isEmpty() ? 0f : paint.measureText(current);
             prefixWidths = new float[syllables.size() + 1];
-            if (animatablePerToken) {
-                paint.setTextSize(mainSize);
-                StringBuilder prefix = new StringBuilder();
+            if (animatablePerToken && !syllables.isEmpty() && !current.isEmpty()) {
+                int totalChars = 0;
                 for (int i = 0; i < syllables.size(); i++) {
-                    prefix.append(syllables.get(i).text);
-                    prefixWidths[i + 1] = paint.measureText(prefix.toString());
+                    String st = syllables.get(i).text;
+                    if (st != null) totalChars += st.length();
                 }
+                if (totalChars == current.length()) {
+                    float[] widths = glyphWidths != null && glyphWidths.length >= totalChars
+                            ? glyphWidths : new float[totalChars];
+                    int count = paint.getTextWidths(current, widths);
+                    float sum = 0f;
+                    int charPos = 0;
+                    for (int i = 0; i < syllables.size(); i++) {
+                        String st = syllables.get(i).text;
+                        int len = st != null ? st.length() : 0;
+                        int end = Math.min(count, charPos + len);
+                        for (int k = charPos; k < end; k++) {
+                            sum += widths[k];
+                        }
+                        charPos += len;
+                        prefixWidths[i + 1] = sum;
+                    }
+                    if (sum > 0.01f && currentWidth > 0.01f) {
+                        float scale = currentWidth / sum;
+                        if (Math.abs(scale - 1f) > 0.0005f) {
+                            for (int i = 1; i <= syllables.size(); i++) {
+                                prefixWidths[i] *= scale;
+                            }
+                        }
+                    }
+                } else {
+                    StringBuilder prefix = new StringBuilder(current.length());
+                    for (int i = 0; i < syllables.size(); i++) {
+                        String st = syllables.get(i).text;
+                        if (st != null) prefix.append(st);
+                        prefixWidths[i + 1] = paint.measureText(prefix, 0, prefix.length());
+                    }
+                }
+            }
+            if (!previous.isEmpty() || !next.isEmpty()) {
+                paint.setTextSize(sideSize);
+                previousWidth = previous.isEmpty() ? 0f : paint.measureText(previous);
+                nextWidth = next.isEmpty() ? 0f : paint.measureText(next);
+            } else {
+                previousWidth = 0f;
+                nextWidth = 0f;
+            }
+            if (!translation.isEmpty()) {
+                paint.setTextSize(transSize);
+                translationWidth = paint.measureText(translation);
+            } else {
+                translationWidth = 0f;
             }
         }
 
@@ -1064,11 +1431,15 @@ public final class OverlayLyricWindow {
             LyricTimeline.Frame t = f.timeline;
             String cur = t != null ? safe(t.current) : "";
             if (cur.isEmpty()) cur = safe(f.fallback);
+            boolean showTrans = Boolean.TRUE.equals(LyricConfig.instance.showTranslation.getValue());
+            String nextTranslation = showTrans && t != null
+                    ? LyricTranslator.formatTranslationLine(safe(t.translation), I18n.tr("lyric.translate.prefix"))
+                    : "";
             return mediaId.equals(f.mediaId)
                     && groupIndex == (t != null ? t.groupIndex : -1)
                     && previous.equals(t != null ? safe(t.previous) : "")
                     && current.equals(cur)
-                    && translation.equals(t != null ? safe(t.translation) : "")
+                    && translation.equals(nextTranslation)
                     && next.equals(t != null ? safe(t.next) : "");
         }
 

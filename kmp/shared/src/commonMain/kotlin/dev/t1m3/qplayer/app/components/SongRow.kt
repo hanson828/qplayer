@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.bridge.SongItem
+import dev.t1m3.qplayer.app.bridge.SongKind
 import dev.t1m3.qplayer.app.design.Glyph
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
@@ -64,7 +65,8 @@ import kotlin.math.min
  * mark; title (`textBody`, accent + bold when emphasised) and artist (`textCaption`);
  * the source [tag] badge; the duration (wide rows, ≥ 600 dp); then the trailing slots,
  * right to left: remove 40 ([removable]), drag grip 44 ([reorderable] and
- * [controlsRevealed]) or the desktop hover "more" button 40, download 36, like 36.
+ * [controlsRevealed]) or the desktop hover "more" button 40, play next 36
+ * ([showPlayNextButton]), download 36, like 36.
  * An inset radius-14 wash marks playing / selected rows ([selectMode] makes the selection
  * the only emphasis) and the carried row ([dragging]: raised fill + 2 dp accent outline).
  *
@@ -110,6 +112,7 @@ fun SongRow(
     showDownloadButton: Boolean = false,
     onDownload: () -> Unit = {},
     onMenuDownload: () -> Unit = {},
+    showPlayNextButton: Boolean = !inQueue && !removable,
     knownWidth: Dp = Dp.Unspecified,
     cardStyle: Boolean = false,
 ) {
@@ -152,6 +155,7 @@ fun SongRow(
                 showDownloadButton = showDownloadButton,
                 onDownload = onDownload,
                 onMenuDownload = onMenuDownload,
+                showPlayNextButton = showPlayNextButton,
                 cardStyle = cardStyle,
             )
         }
@@ -192,6 +196,7 @@ fun SongRow(
                 showDownloadButton = showDownloadButton,
                 onDownload = onDownload,
                 onMenuDownload = onMenuDownload,
+                showPlayNextButton = showPlayNextButton,
                 cardStyle = cardStyle,
             )
         }
@@ -234,6 +239,7 @@ private fun SongRowContent(
     showDownloadButton: Boolean,
     onDownload: () -> Unit,
     onMenuDownload: () -> Unit,
+    showPlayNextButton: Boolean,
     cardStyle: Boolean,
 ) {
     val colors = Ui.colors
@@ -256,7 +262,10 @@ private fun SongRowContent(
         val removeX = rightEdge - 40.dp
         val slot2Right = if (removable) removeX else rightEdge
         val slot2X = slot2Right - 44.dp
-        val downloadRight = if (gripShown || moreShown || (desktop && hasMenu && !dragging)) slot2X else slot2Right
+        val playNextShown = showPlayNextButton && hasMenu && !selectMode && !inQueue && !removable && !gripShown && !dragging && song.kind != SongKind.None
+        val playNextRight = if (gripShown || moreShown || (desktop && hasMenu && !dragging)) slot2X else slot2Right
+        val playNextX = playNextRight - 36.dp
+        val downloadRight = if (playNextShown) playNextX else playNextRight
         val downloadShown = showDownloadButton && !selectMode
         val downloadX = downloadRight - 36.dp
         val likeRight = if (downloadShown) downloadX else downloadRight
@@ -312,14 +321,18 @@ private fun SongRowContent(
                 if (!highlighted && thumb.isEmpty()) Glyph("music_note", size = 22.dp, color = colors.textTertiary)
             }
             run {
-                val coverAlpha = remember { Animatable(if (thumb.isNotEmpty()) 1f else 0f) }
-                LaunchedEffect(thumb) {
-                    coverAlpha.animateTo(if (thumb.isNotEmpty()) 1f else 0f, tween(Ui.motionBase, easing = Ui.easeEnter))
+                val targetAlpha = if (thumb.isNotEmpty()) 1f else 0f
+                val coverAlpha = remember { Animatable(targetAlpha) }
+                if (coverAlpha.value != targetAlpha) {
+                    LaunchedEffect(thumb) {
+                        coverAlpha.animateTo(targetAlpha, tween(Ui.motionBase, easing = Ui.easeEnter))
+                    }
                 }
                 val model = remember(thumb) { coverModel(thumb) }
-                if (model != null) {
+                val request = rememberCoverRequest(model, 48.dp)
+                if (request != null) {
                     AsyncImage(
-                        model,
+                        request,
                         null,
                         Modifier.size(48.dp).clip(coverShape).graphicsLayer { alpha = coverAlpha.value },
                         contentScale = ContentScale.Fit,
@@ -478,7 +491,7 @@ private fun SongRowContent(
         if (moreShown) {
             val moreSource = remember { MutableInteractionSource() }
             val moreHovered by moreSource.collectIsHoveredAsState()
-            val moreAlpha by animateFloatAsState(
+            val moreAlpha = animateFloatAsState(
                 if (rowHovered || moreHovered || menuOpen) 1f else 0f,
                 tween(Ui.motionFast, easing = Ui.easeEnter),
                 label = "songRowMore",
@@ -490,7 +503,7 @@ private fun SongRowContent(
                     menuOffset = DpOffset(moreX, (h - 40.dp) / 2 + 40.dp)
                     menuOpen = true
                 },
-                modifier = Modifier.offset(moreX, (h - 40.dp) / 2).alpha(moreAlpha),
+                modifier = Modifier.offset(moreX, (h - 40.dp) / 2).graphicsLayer { alpha = moreAlpha.value },
                 contentColor = colors.textSecondary,
                 interactionSource = moreSource,
             )
@@ -526,6 +539,24 @@ private fun SongRowContent(
                 width = 36.dp,
                 height = 36.dp,
                 contentColor = if (liked) colors.like else colors.textSecondary,
+            )
+        }
+        if (playNextShown) {
+            GlyphIconButton(
+                "playlist_play",
+                onClick = {
+                    when (song.kind) {
+                        SongKind.LocalFile -> bridge.songActions.playNextLocalFile(song.filePath)
+                        SongKind.Media -> bridge.songActions.playNextMedia(song.mediaId)
+                        SongKind.NeteaseSong -> bridge.songActions.playNextMedia(song.songId.toString())
+                        SongKind.None -> Unit
+                    }
+                },
+                modifier = Modifier.offset(maxOf(0.dp, playNextX), (h - 36.dp) / 2),
+                width = 36.dp,
+                height = 36.dp,
+                iconSize = 20.dp,
+                contentColor = colors.textSecondary,
             )
         }
         if (downloadShown) {

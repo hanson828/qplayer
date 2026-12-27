@@ -35,7 +35,7 @@ internal actual fun decodeFluidThumbnail(encoded: ByteArray): IntArray? {
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     val largest = maxOf(bounds.outWidth, bounds.outHeight)
     var sample = 1
-    while (largest / sample > 256) sample *= 2
+    while (largest / sample > FLUID_TEXTURE_SIZE * 2) sample *= 2
     val options = BitmapFactory.Options().apply {
         inSampleSize = sample
         inPreferredConfig = Bitmap.Config.ARGB_8888

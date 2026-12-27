@@ -2,7 +2,9 @@ package dev.t1m3.qplayer.app.player
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -10,6 +12,8 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,35 +21,74 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText as ComposeBasicText
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import dev.t1m3.qplayer.app.components.coverModel
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.IntSize
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
@@ -53,6 +96,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
@@ -73,14 +117,22 @@ import dev.t1m3.qplayer.app.components.MiuixButton
 import dev.t1m3.qplayer.app.components.collectDerived
 import dev.t1m3.qplayer.app.design.BasicText
 import dev.t1m3.qplayer.app.design.Glyph
+import dev.t1m3.qplayer.app.design.LocalUiFontFamily
 import dev.t1m3.qplayer.app.design.PlaybackDockedSheet
 import dev.t1m3.qplayer.app.design.PlaybackPanelChip
+import dev.t1m3.qplayer.app.design.PlaybackPanelDivider
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
 import dev.t1m3.qplayer.app.pages.detail.LoadingIndicator
 import dev.t1m3.qplayer.app.shell.BackPriority
 import dev.t1m3.qplayer.app.shell.ShellBackHandler
 import top.yukonga.miuix.kmp.blur.Backdrop
+
+private data class CommentReplyTarget(
+    val commentId: String,
+    val rootCommentId: String,
+    val author: String,
+)
 
 /**
  * Song comments overlay (`SongCommentsPanel.qml`) inside [LyricOverlay]:
@@ -112,19 +164,53 @@ fun SongCommentsPanel(
     var previewImages by remember { mutableStateOf<List<String>>(emptyList()) }
     var previewIndex by remember { mutableIntStateOf(0) }
     var fontBarOpen by remember { mutableStateOf(false) }
+    var draftText by remember(mediaId) { mutableStateOf("") }
+    var replyTarget by remember(mediaId) { mutableStateOf<CommentReplyTarget?>(null) }
+    var pendingPostRootId by remember(mediaId) { mutableStateOf("") }
+    var lastHandledPostSeq by remember { mutableIntStateOf(lyrics.songCommentPostSeq) }
+    val inputFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+
     LaunchedEffect(open, mediaId, lyrics.songCommentsSort) {
         if (open) listState.scrollToItem(0)
         if (!open) {
             previewImages = emptyList()
             fontBarOpen = false
+            replyTarget = null
         }
     }
     LaunchedEffect(mediaId) {
         previewImages = emptyList()
     }
+    LaunchedEffect(lyrics.songCommentPostSeq) {
+        val seq = lyrics.songCommentPostSeq
+        if (seq != lastHandledPostSeq) {
+            lastHandledPostSeq = seq
+            val postedRootId = pendingPostRootId.ifEmpty { replyTarget?.rootCommentId.orEmpty() }
+            pendingPostRootId = ""
+            draftText = ""
+            replyTarget = null
+            keyboardController?.hide()
+            if (postedRootId.isNotEmpty()) {
+                expandedReplies[postedRootId] = true
+                if (lyrics.songCommentRepliesSupported && lyrics.songCommentReplies[postedRootId] == null) {
+                    val root = lyrics.songComments.firstOrNull { it.id == postedRootId }
+                    if (root != null && root.replyCount > root.replies.size) {
+                        bridge.lyrics.loadSongCommentReplies(postedRootId, append = false)
+                    }
+                }
+            }
+        }
+    }
 
     ShellBackHandler(BackPriority.Overlay, enabled = previewImages.isNotEmpty()) {
         previewImages = emptyList()
+    }
+    ShellBackHandler(
+        BackPriority.Overlay,
+        enabled = open && replyTarget != null && !lyrics.songCommentSubmitting && previewImages.isEmpty(),
+    ) {
+        replyTarget = null
     }
 
     Box(modifier.fillMaxSize()) {
@@ -227,7 +313,7 @@ fun SongCommentsPanel(
                             start = 16.dp,
                             end = 16.dp,
                             top = 12.dp,
-                            bottom = bottomInset + 20.dp,
+                            bottom = if (lyrics.songCommentPostSupported) 12.dp else bottomInset + 20.dp,
                         ),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -238,9 +324,13 @@ fun SongCommentsPanel(
                             val commentKey = item.id.ifEmpty { "idx_$idx" }
                             SongCommentCard(
                                 bridge = bridge,
+                                mediaId = mediaId,
                                 item = item,
                                 commentKey = commentKey,
                                 repliesSupported = lyrics.songCommentRepliesSupported,
+                                likeSupported = lyrics.songCommentLikeSupported,
+                                postSupported = lyrics.songCommentPostSupported,
+                                submitting = lyrics.songCommentSubmitting,
                                 repliesState = if (item.id.isNotEmpty()) lyrics.songCommentReplies[item.id] else null,
                                 expandedMap = expandedTexts,
                                 overflowingMap = overflowingTexts,
@@ -249,6 +339,14 @@ fun SongCommentsPanel(
                                 onImageClick = { imgs, index ->
                                     previewImages = imgs
                                     previewIndex = index.coerceIn(0, (imgs.size - 1).coerceAtLeast(0))
+                                },
+                                onLikeClick = { targetCommentId, nextLiked, rootId ->
+                                    bridge.lyrics.toggleSongCommentLike(targetCommentId, nextLiked, rootId)
+                                },
+                                onReplyClick = { target ->
+                                    replyTarget = target
+                                    inputFocusRequester.requestFocus()
+                                    keyboardController?.show()
                                 },
                             )
                         }
@@ -278,9 +376,36 @@ fun SongCommentsPanel(
                 }
             }
         }
+            if (lyrics.songCommentPostSupported) {
+                CommentComposerBar(
+                    bridge = bridge,
+                    text = draftText,
+                    onTextChange = { draftText = it },
+                    replyTarget = replyTarget,
+                    onClearReplyTarget = { replyTarget = null },
+                    submitting = lyrics.songCommentSubmitting,
+                    bottomInset = bottomInset,
+                    focusRequester = inputFocusRequester,
+                    onSubmit = {
+                        val trimmed = draftText.trim()
+                        if (trimmed.isNotEmpty() && !lyrics.songCommentSubmitting) {
+                            val target = replyTarget
+                            pendingPostRootId = target?.rootCommentId.orEmpty()
+                            bridge.lyrics.postSongComment(
+                                content = trimmed,
+                                replyToCommentId = target?.commentId.orEmpty(),
+                                rootCommentId = target?.rootCommentId.orEmpty(),
+                                replyToAuthor = target?.author.orEmpty(),
+                            )
+                        }
+                    },
+                )
+            }
         }
 
         CommentImageLightboxHost(
+            bridge = bridge,
+            mediaId = mediaId,
             images = previewImages,
             index = previewIndex,
             topPad = topPad,
@@ -510,15 +635,21 @@ private fun CommentFontSizeBar(
 @Composable
 private fun SongCommentCard(
     bridge: PlayerBridge,
+    mediaId: String,
     item: SongCommentItem,
     commentKey: String,
     repliesSupported: Boolean,
+    likeSupported: Boolean,
+    postSupported: Boolean,
+    submitting: Boolean,
     repliesState: SongCommentRepliesState?,
     expandedMap: MutableMap<String, Boolean>,
     overflowingMap: MutableMap<String, Boolean>,
     repliesExpandedMap: MutableMap<String, Boolean>,
     commentFontSize: Int,
     onImageClick: (List<String>, Int) -> Unit,
+    onLikeClick: (String, Boolean, String) -> Unit,
+    onReplyClick: (CommentReplyTarget) -> Unit,
 ) {
     val scale = commentFontSize / DEFAULT_COMMENT_FONT_SIZE.toFloat()
     val bodySp = commentFontSize.toFloat()
@@ -542,13 +673,12 @@ private fun SongCommentCard(
             .animateContentSize(),
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            CoverImage(
-                source = item.avatarUrl,
-                modifier = Modifier.size(34.dp),
-                radius = 17.dp,
-                icon = "person",
+            ProviderBoundAvatar(
+                bridge = bridge,
+                mediaId = mediaId,
+                avatarUrl = item.avatarUrl,
+                size = 34.dp,
                 iconSize = 18.dp,
-                crop = true,
             )
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
@@ -569,7 +699,14 @@ private fun SongCommentCard(
                     )
                 }
             }
-            CommentLikesBadge(likeCount = item.likeCount, liked = item.liked, iconSize = 15.dp, textSp = microSp)
+            CommentLikesBadge(
+                likeCount = item.likeCount,
+                liked = item.liked,
+                iconSize = 15.dp,
+                textSp = microSp,
+                enabled = likeSupported && item.id.isNotEmpty(),
+                onClick = { onLikeClick(item.id, !item.liked, "") },
+            )
         }
         Spacer(Modifier.height(8.dp))
         CollapsibleCommentText(
@@ -586,6 +723,8 @@ private fun SongCommentCard(
         if (item.images.isNotEmpty()) {
             Spacer(Modifier.height(8.dp))
             CommentImageGrid(
+                bridge = bridge,
+                mediaId = mediaId,
                 images = item.images,
                 onImageClick = onImageClick,
             )
@@ -621,42 +760,82 @@ private fun SongCommentCard(
                 )
             }
         }
-        if (hasRepliesEntry) {
+        val canReplyRoot = postSupported && item.id.isNotEmpty()
+        if (hasRepliesEntry || canReplyRoot) {
             Spacer(Modifier.height(8.dp))
             val chipShape = RoundedCornerShape(Ui.radiusFull)
             Row(
-                modifier = Modifier
-                    .clip(chipShape)
-                    .background(quoteColor, chipShape)
-                    .clickable {
-                        val nextOpen = !repliesOpen
-                        repliesExpandedMap[commentKey] = nextOpen
-                        val needsRemoteLoad = item.replies.isEmpty() || item.replies.size < item.replyCount
-                        if (nextOpen && repliesSupported && item.id.isNotEmpty() && repliesState == null && needsRemoteLoad) {
-                            bridge.lyrics.loadSongCommentReplies(item.id, append = false)
-                        }
-                    }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                BasicText(
-                    text = if (repliesOpen) {
-                        bridge.text("lyric.comments.hideReplies")
-                    } else {
-                        bridge.text("lyric.comments.viewReplies", replyTotal)
-                    },
-                    style = uiText(captionSp.sp, bold = true, color = Ui.colors.accent),
-                    maxLines = 1,
-                )
-                Spacer(Modifier.width(2.dp))
-                Glyph(
-                    name = "expand_more",
-                    modifier = Modifier.rotate(if (repliesOpen) 180f else 0f),
-                    size = 15.dp,
-                    color = Ui.colors.accent,
-                )
+                if (hasRepliesEntry) {
+                    Row(
+                        modifier = Modifier
+                            .clip(chipShape)
+                            .background(quoteColor, chipShape)
+                            .clickable {
+                                val nextOpen = !repliesOpen
+                                repliesExpandedMap[commentKey] = nextOpen
+                                val needsRemoteLoad = item.replies.isEmpty() ||
+                                    item.replies.size < item.replyCount ||
+                                    item.replies.any { it.avatarUrl.isEmpty() }
+                                if (nextOpen && repliesSupported && item.id.isNotEmpty() && repliesState == null && needsRemoteLoad) {
+                                    bridge.lyrics.loadSongCommentReplies(item.id, append = false)
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BasicText(
+                            text = if (repliesOpen) {
+                                bridge.text("lyric.comments.hideReplies")
+                            } else {
+                                bridge.text("lyric.comments.viewReplies", replyTotal)
+                            },
+                            style = uiText(captionSp.sp, bold = true, color = Ui.colors.accent),
+                            maxLines = 1,
+                        )
+                        Spacer(Modifier.width(2.dp))
+                        Glyph(
+                            name = "expand_more",
+                            modifier = Modifier.rotate(if (repliesOpen) 180f else 0f),
+                            size = 15.dp,
+                            color = Ui.colors.accent,
+                        )
+                    }
+                }
+                if (canReplyRoot) {
+                    Row(
+                        modifier = Modifier
+                            .clip(chipShape)
+                            .background(quoteColor, chipShape)
+                            .clickable(enabled = !submitting) {
+                                onReplyClick(
+                                    CommentReplyTarget(
+                                        commentId = item.id,
+                                        rootCommentId = item.id,
+                                        author = item.author,
+                                    ),
+                                )
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Glyph(
+                            name = "reply",
+                            size = 14.dp,
+                            color = Ui.colors.textSecondary,
+                        )
+                        BasicText(
+                            text = bridge.text("lyric.comments.replyAction"),
+                            style = uiText(captionSp.sp, color = Ui.colors.textSecondary),
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
-            if (repliesOpen) {
+            if (hasRepliesEntry && repliesOpen) {
                 Spacer(Modifier.height(8.dp))
                 val repliesShape = RoundedCornerShape(12.dp)
                 Column(
@@ -668,19 +847,29 @@ private fun SongCommentCard(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     displayReplies.forEachIndexed { rIdx, reply ->
-                        if (rIdx > 0) {
-                            Box(Modifier.fillMaxWidth().height(0.5.dp).background(Ui.colors.hairline))
+                        val replyKey = "reply:$commentKey:${reply.id.ifEmpty { rIdx.toString() }}"
+                        key(replyKey) {
+                            if (rIdx > 0) {
+                                Box(Modifier.fillMaxWidth().height(0.5.dp).background(Ui.colors.hairline))
+                            }
+                            SongCommentReplyRow(
+                                bridge = bridge,
+                                mediaId = mediaId,
+                                reply = reply,
+                                replyKey = replyKey,
+                                rootCommentId = item.id,
+                                likeSupported = likeSupported,
+                                postSupported = postSupported,
+                                submitting = submitting,
+                                expandedMap = expandedMap,
+                                overflowingMap = overflowingMap,
+                                captionSp = captionSp,
+                                microSp = microSp,
+                                onImageClick = onImageClick,
+                                onLikeClick = onLikeClick,
+                                onReplyClick = onReplyClick,
+                            )
                         }
-                        SongCommentReplyRow(
-                            bridge = bridge,
-                            reply = reply,
-                            replyKey = "reply:$commentKey:${reply.id.ifEmpty { rIdx.toString() }}",
-                            expandedMap = expandedMap,
-                            overflowingMap = overflowingMap,
-                            captionSp = captionSp,
-                            microSp = microSp,
-                            onImageClick = onImageClick,
-                        )
                     }
                     when {
                         repliesState?.loading == true -> {
@@ -762,13 +951,20 @@ private fun SongCommentCard(
 @Composable
 private fun SongCommentReplyRow(
     bridge: PlayerBridge,
+    mediaId: String,
     reply: SongCommentItem,
     replyKey: String,
+    rootCommentId: String,
+    likeSupported: Boolean,
+    postSupported: Boolean,
+    submitting: Boolean,
     expandedMap: MutableMap<String, Boolean>,
     overflowingMap: MutableMap<String, Boolean>,
     captionSp: Float,
     microSp: Float,
     onImageClick: (List<String>, Int) -> Unit,
+    onLikeClick: (String, Boolean, String) -> Unit,
+    onReplyClick: (CommentReplyTarget) -> Unit,
 ) {
     val textPrimary = Ui.colors.textPrimary
     val textSecondary = Ui.colors.textSecondary
@@ -796,13 +992,12 @@ private fun SongCommentReplyRow(
 
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            CoverImage(
-                source = reply.avatarUrl,
-                modifier = Modifier.size(24.dp),
-                radius = 12.dp,
-                icon = "person",
+            ProviderBoundAvatar(
+                bridge = bridge,
+                mediaId = mediaId,
+                avatarUrl = reply.avatarUrl,
+                size = 24.dp,
                 iconSize = 14.dp,
-                crop = true,
             )
             Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
@@ -822,7 +1017,42 @@ private fun SongCommentReplyRow(
                     )
                 }
             }
-            CommentLikesBadge(likeCount = reply.likeCount, liked = reply.liked, iconSize = 13.dp, textSp = microSp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                if (postSupported && reply.id.isNotEmpty() && rootCommentId.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(Ui.radiusFull))
+                            .clickable(enabled = !submitting) {
+                                onReplyClick(
+                                    CommentReplyTarget(
+                                        commentId = reply.id,
+                                        rootCommentId = rootCommentId,
+                                        author = reply.author,
+                                    ),
+                                )
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Glyph(
+                            name = "reply",
+                            size = 13.dp,
+                            color = textSecondary,
+                        )
+                    }
+                }
+                CommentLikesBadge(
+                    likeCount = reply.likeCount,
+                    liked = reply.liked,
+                    iconSize = 13.dp,
+                    textSp = microSp,
+                    enabled = likeSupported && reply.id.isNotEmpty(),
+                    onClick = { onLikeClick(reply.id, !reply.liked, rootCommentId) },
+                )
+            }
         }
         Spacer(Modifier.height(4.dp))
         CollapsibleCommentText(
@@ -864,6 +1094,8 @@ private fun SongCommentReplyRow(
         if (reply.images.isNotEmpty()) {
             Spacer(Modifier.height(6.dp))
             CommentImageGrid(
+                bridge = bridge,
+                mediaId = mediaId,
                 images = reply.images,
                 onImageClick = onImageClick,
             )
@@ -871,8 +1103,66 @@ private fun SongCommentReplyRow(
     }
 }
 
+/**
+ * Resolves a reply avatar strictly through the owning song provider's host resource boundary
+ * so Coil only reads local cached files rather than issuing unrestricted network requests.
+ */
+@Composable
+private fun ProviderBoundAvatar(
+    bridge: PlayerBridge,
+    mediaId: String,
+    avatarUrl: String,
+    size: Dp,
+    iconSize: Dp,
+) {
+    val resolvedPath by produceState(initialValue = "", bridge, mediaId, avatarUrl) {
+        value = if (mediaId.isNotEmpty() && avatarUrl.isNotEmpty()) {
+            bridge.lyrics.resolveCommentAvatar(mediaId, avatarUrl)
+        } else {
+            ""
+        }
+    }
+    CoverImage(
+        source = resolvedPath.ifEmpty { null },
+        modifier = Modifier.size(size),
+        radius = size / 2,
+        icon = "person",
+        iconSize = iconSize,
+        crop = true,
+    )
+}
+
+@Composable
+private fun ProviderBoundCommentImage(
+    bridge: PlayerBridge,
+    mediaId: String,
+    imageUrl: String,
+    modifier: Modifier = Modifier,
+    radius: Dp,
+    iconSize: Dp,
+) {
+    val resolvedPath by produceState(initialValue = "", bridge, mediaId, imageUrl) {
+        value = if (mediaId.isNotEmpty() && imageUrl.isNotEmpty()) {
+            bridge.lyrics.resolveCommentImage(mediaId, imageUrl)
+        } else {
+            ""
+        }
+    }
+    CoverImage(
+        source = resolvedPath.ifEmpty { null },
+        modifier = modifier,
+        radius = radius,
+        icon = "image",
+        iconSize = iconSize,
+        crop = true,
+        fadeIn = true,
+    )
+}
+
 @Composable
 private fun CommentImageGrid(
+    bridge: PlayerBridge,
+    mediaId: String,
     images: List<String>,
     onImageClick: (List<String>, Int) -> Unit,
 ) {
@@ -888,14 +1178,13 @@ private fun CommentImageGrid(
                 .border(0.5.dp, Ui.colors.hairline, shape)
                 .clickable { onImageClick(capped, 0) },
         ) {
-            CoverImage(
-                source = capped[0],
+            ProviderBoundCommentImage(
+                bridge = bridge,
+                mediaId = mediaId,
+                imageUrl = capped[0],
                 modifier = Modifier.fillMaxSize(),
                 radius = 10.dp,
-                icon = "image",
                 iconSize = 24.dp,
-                crop = true,
-                fadeIn = true,
             )
         }
     } else {
@@ -913,14 +1202,13 @@ private fun CommentImageGrid(
                                 .border(0.5.dp, Ui.colors.hairline, cellShape)
                                 .clickable { onImageClick(capped, imageIdx) },
                         ) {
-                            CoverImage(
-                                source = url,
+                            ProviderBoundCommentImage(
+                                bridge = bridge,
+                                mediaId = mediaId,
+                                imageUrl = url,
                                 modifier = Modifier.fillMaxSize(),
                                 radius = 8.dp,
-                                icon = "image",
                                 iconSize = 20.dp,
-                                crop = true,
-                                fadeIn = true,
                             )
                         }
                     }
@@ -932,6 +1220,8 @@ private fun CommentImageGrid(
 
 @Composable
 private fun CommentImageLightboxHost(
+    bridge: PlayerBridge,
+    mediaId: String,
     images: List<String>,
     index: Int,
     topPad: Dp,
@@ -962,6 +1252,8 @@ private fun CommentImageLightboxHost(
     if (activeImages.isEmpty() || (!open && !visible)) return
 
     CommentImageLightbox(
+        bridge = bridge,
+        mediaId = mediaId,
         images = activeImages,
         index = activeIndex,
         progress = { kState.value },
@@ -972,8 +1264,72 @@ private fun CommentImageLightboxHost(
     )
 }
 
+private const val LightboxMinScale = 1f
+private const val LightboxMaxScale = 5f
+private const val LightboxDoubleTapScale = 2.5f
+private const val LightboxZoomStep = 0.5f
+
+/**
+ * Clamp pan [offset] against the actual [ContentScale.Fit] rendered image bounds inside
+ * [containerSize], rather than the container itself, so narrow or short images cannot be
+ * dragged out of the viewport.
+ */
+internal fun clampLightboxOffset(
+    offset: Offset,
+    scale: Float,
+    containerSize: IntSize,
+    intrinsicSize: Size,
+): Offset {
+    if (scale <= LightboxMinScale + 0.001f || containerSize.width <= 0 || containerSize.height <= 0) {
+        return Offset.Zero
+    }
+    if (!intrinsicSize.isSpecified || intrinsicSize.width <= 0f || intrinsicSize.height <= 0f) {
+        return Offset.Zero
+    }
+    val cw = containerSize.width.toFloat()
+    val ch = containerSize.height.toFloat()
+    val fit = minOf(cw / intrinsicSize.width, ch / intrinsicSize.height)
+    val fittedW = intrinsicSize.width * fit
+    val fittedH = intrinsicSize.height * fit
+    val maxX = ((fittedW * scale - cw) / 2f).coerceAtLeast(0f)
+    val maxY = ((fittedH * scale - ch) / 2f).coerceAtLeast(0f)
+    return Offset(
+        x = offset.x.coerceIn(-maxX, maxX),
+        y = offset.y.coerceIn(-maxY, maxY),
+    )
+}
+
+/** Target (scale, offset) when double-tapping [tapOffset] in [containerSize]. */
+internal fun computeLightboxDoubleTapTarget(
+    currentScale: Float,
+    tapOffset: Offset,
+    containerSize: IntSize,
+    intrinsicSize: Size,
+): Pair<Float, Offset> {
+    if (currentScale > LightboxMinScale + 0.01f) {
+        return LightboxMinScale to Offset.Zero
+    }
+    val center = Offset(containerSize.width / 2f, containerSize.height / 2f)
+    val rawOffset = (center - tapOffset) * (LightboxDoubleTapScale - LightboxMinScale)
+    val clamped = clampLightboxOffset(rawOffset, LightboxDoubleTapScale, containerSize, intrinsicSize)
+    return LightboxDoubleTapScale to clamped
+}
+
+private fun resolvedIntrinsicSize(state: AsyncImagePainter.State): Size {
+    val success = state as? AsyncImagePainter.State.Success ?: return Size.Unspecified
+    val painterSize = success.painter.intrinsicSize
+    if (painterSize.isSpecified && painterSize.width > 0f && painterSize.height > 0f) {
+        return painterSize
+    }
+    val w = success.result.image.width
+    val h = success.result.image.height
+    return if (w > 0 && h > 0) Size(w.toFloat(), h.toFloat()) else Size.Unspecified
+}
+
 @Composable
 private fun CommentImageLightbox(
+    bridge: PlayerBridge,
+    mediaId: String,
     images: List<String>,
     index: Int,
     progress: () -> Float,
@@ -984,7 +1340,67 @@ private fun CommentImageLightbox(
 ) {
     val safeIndex = index.coerceIn(0, (images.size - 1).coerceAtLeast(0))
     val currentUrl = images.getOrNull(safeIndex).orEmpty()
-    var imageState by remember(currentUrl) { mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty) }
+    val resolvedPath by produceState<String?>(initialValue = null, bridge, mediaId, currentUrl) {
+        value = if (mediaId.isNotEmpty() && currentUrl.isNotEmpty()) {
+            bridge.lyrics.resolveCommentImage(mediaId, currentUrl)
+        } else {
+            ""
+        }
+    }
+    var imageState by remember(currentUrl, resolvedPath) {
+        mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty)
+    }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    val intrinsicSize = remember(imageState) { resolvedIntrinsicSize(imageState) }
+    val imageLoaded = imageState is AsyncImagePainter.State.Success && intrinsicSize.isSpecified
+
+    val scaleAnim = remember(currentUrl) { Animatable(LightboxMinScale) }
+    val offsetXAnim = remember(currentUrl) { Animatable(0f) }
+    val offsetYAnim = remember(currentUrl) { Animatable(0f) }
+    var targetScale by remember(currentUrl) { mutableFloatStateOf(LightboxMinScale) }
+    var targetOffset by remember(currentUrl) { mutableStateOf(Offset.Zero) }
+    val scope = rememberCoroutineScope()
+    var zoomAnimJob by remember(currentUrl) { mutableStateOf<Job?>(null) }
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+
+    fun animateZoomTo(nextTargetScale: Float, nextTargetOffset: Offset, durationMs: Int = Ui.motionBase) {
+        val currentIntrinsic = resolvedIntrinsicSize(imageState)
+        val clampedScale = nextTargetScale.coerceIn(LightboxMinScale, LightboxMaxScale)
+        val clampedOffset = clampLightboxOffset(nextTargetOffset, clampedScale, containerSize, currentIntrinsic)
+        targetScale = clampedScale
+        targetOffset = clampedOffset
+        zoomAnimJob?.cancel()
+        zoomAnimJob = scope.launch {
+            val spec = tween<Float>(durationMillis = durationMs, easing = Ui.easeEnter)
+            launch { scaleAnim.animateTo(clampedScale, spec) }
+            launch { offsetXAnim.animateTo(clampedOffset.x, spec) }
+            launch { offsetYAnim.animateTo(clampedOffset.y, spec) }
+        }
+    }
+
+    fun stepZoom(delta: Float) {
+        if (!imageLoaded) return
+        val curScale = targetScale
+        val nextScale = (curScale + delta).coerceIn(LightboxMinScale, LightboxMaxScale)
+        val ratio = if (curScale > 0f) nextScale / curScale else 1f
+        val scaledOffset = if (nextScale <= LightboxMinScale + 0.001f) {
+            Offset.Zero
+        } else {
+            Offset(targetOffset.x * ratio, targetOffset.y * ratio)
+        }
+        animateZoomTo(nextScale, scaledOffset, durationMs = Ui.motionFast)
+    }
+
+    // Re-clamp pan offset whenever the viewport or decoded image dimensions change.
+    LaunchedEffect(containerSize, intrinsicSize) {
+        val curOffset = Offset(offsetXAnim.value, offsetYAnim.value)
+        val clamped = clampLightboxOffset(curOffset, scaleAnim.value, containerSize, intrinsicSize)
+        targetOffset = clampLightboxOffset(targetOffset, targetScale, containerSize, intrinsicSize)
+        if (clamped != curOffset) {
+            offsetXAnim.snapTo(clamped.x)
+            offsetYAnim.snapTo(clamped.y)
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         Box(
@@ -995,12 +1411,13 @@ private fun CommentImageLightbox(
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
-                    onClick = onDismiss,
+                    onClick = { if (scaleAnim.value <= LightboxMinScale + 0.01f) latestOnDismiss() },
                 ),
         )
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .clipToBounds()
                 .graphicsLayer {
                     val p = progress()
                     val alphaK = p.coerceIn(0f, 1f)
@@ -1013,20 +1430,87 @@ private fun CommentImageLightbox(
                     start = 16.dp,
                     end = 16.dp,
                     top = topPad + 56.dp,
-                    bottom = bottomInset + 56.dp,
-                ),
+                    bottom = bottomInset + 64.dp,
+                )
+                .clipToBounds()
+                .onSizeChanged { containerSize = it }
+                .pointerInput(currentUrl) {
+                    detectTapGestures(
+                        onTap = {
+                            if (scaleAnim.value <= LightboxMinScale + 0.01f) latestOnDismiss()
+                        },
+                        onDoubleTap = { tapOffset ->
+                            val sizeNow = resolvedIntrinsicSize(imageState)
+                            if (imageState !is AsyncImagePainter.State.Success || !sizeNow.isSpecified) {
+                                return@detectTapGestures
+                            }
+                            val (nextScale, nextOffset) = computeLightboxDoubleTapTarget(
+                                currentScale = scaleAnim.value,
+                                tapOffset = tapOffset,
+                                containerSize = containerSize,
+                                intrinsicSize = sizeNow,
+                            )
+                            animateZoomTo(nextScale, nextOffset, durationMs = Ui.motionBase)
+                        },
+                    )
+                }
+                .pointerInput(currentUrl) {
+                    detectTransformGestures { centroid, pan, zoom, _ ->
+                        val sizeNow = resolvedIntrinsicSize(imageState)
+                        if (imageState !is AsyncImagePainter.State.Success || !sizeNow.isSpecified) {
+                            return@detectTransformGestures
+                        }
+                        if (zoomAnimJob?.isActive == true) {
+                            zoomAnimJob?.cancel()
+                            zoomAnimJob = null
+                            targetScale = scaleAnim.value
+                            targetOffset = Offset(offsetXAnim.value, offsetYAnim.value)
+                        }
+                        val oldScale = targetScale
+                        val nextScale = (oldScale * zoom).coerceIn(LightboxMinScale, LightboxMaxScale)
+                        if (nextScale > LightboxMinScale + 0.001f || oldScale > LightboxMinScale + 0.001f) {
+                            val center = Offset(containerSize.width / 2f, containerSize.height / 2f)
+                            val ratio = if (oldScale > 0f) nextScale / oldScale else 1f
+                            val focal = centroid - center
+                            val rawOffset = if (nextScale <= LightboxMinScale + 0.001f) {
+                                Offset.Zero
+                            } else {
+                                targetOffset * ratio + focal * (1f - ratio) + pan
+                            }
+                            val clamped = clampLightboxOffset(rawOffset, nextScale, containerSize, sizeNow)
+                            targetScale = nextScale
+                            targetOffset = clamped
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                scaleAnim.snapTo(nextScale)
+                                offsetXAnim.snapTo(clamped.x)
+                                offsetYAnim.snapTo(clamped.y)
+                            }
+                        }
+                    }
+                },
             contentAlignment = Alignment.Center,
         ) {
-            AsyncImage(
-                model = currentUrl,
-                contentDescription = null,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Fit,
-                onState = { imageState = it },
-            )
-            when (imageState) {
-                is AsyncImagePainter.State.Loading -> LoadingIndicator()
-                is AsyncImagePainter.State.Error -> Glyph(
+            val resolvedModel = resolvedPath
+            if (!resolvedModel.isNullOrEmpty()) {
+                val model = remember(resolvedModel) { coverModel(resolvedModel) }
+                AsyncImage(
+                    model = model,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = scaleAnim.value
+                            scaleY = scaleAnim.value
+                            translationX = offsetXAnim.value
+                            translationY = offsetYAnim.value
+                        },
+                    contentScale = ContentScale.Fit,
+                    onState = { imageState = it },
+                )
+            }
+            when {
+                resolvedModel == null || imageState is AsyncImagePainter.State.Loading -> LoadingIndicator()
+                resolvedModel.isEmpty() || imageState is AsyncImagePainter.State.Error -> Glyph(
                     name = "broken_image",
                     size = 36.dp,
                     color = Color.White.copy(alpha = 0.65f),
@@ -1100,6 +1584,71 @@ private fun CommentImageLightbox(
                 )
             }
         }
+
+        val currentScale = scaleAnim.value
+        val canZoomOut = imageLoaded && currentScale > LightboxMinScale + 0.01f
+        val canZoomIn = imageLoaded && currentScale < LightboxMaxScale - 0.01f
+        val zoomOutLabel = bridge.text("lyric.comments.zoomOut")
+        val zoomInLabel = bridge.text("lyric.comments.zoomIn")
+        val zoomResetLabel = bridge.text("lyric.comments.zoomReset")
+        val zoomPercent = "${(currentScale * 100f).roundToInt()}%"
+        val zoomPillShape = RoundedCornerShape(Ui.radiusFull)
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = bottomInset + 16.dp)
+                .background(Color.Black.copy(alpha = 0.55f), zoomPillShape)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                )
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            GlyphIconButton(
+                icon = "remove",
+                onClick = { stepZoom(-LightboxZoomStep) },
+                modifier = Modifier.semantics { contentDescription = zoomOutLabel },
+                enabled = canZoomOut,
+                width = 32.dp,
+                height = 32.dp,
+                iconSize = 18.dp,
+                containerColor = Color.Transparent,
+                contentColor = if (canZoomOut) Color.White else Color.White.copy(alpha = 0.4f),
+            )
+            Box(
+                modifier = Modifier
+                    .clip(zoomPillShape)
+                    .semantics(mergeDescendants = true) {
+                        role = Role.Button
+                        contentDescription = "$zoomResetLabel ($zoomPercent)"
+                    }
+                    .clickable(enabled = canZoomOut) {
+                        animateZoomTo(LightboxMinScale, Offset.Zero, durationMs = Ui.motionFast)
+                    }
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                BasicText(
+                    text = zoomPercent,
+                    style = uiText(Ui.textCaption, bold = true, color = Color.White),
+                    maxLines = 1,
+                )
+            }
+            GlyphIconButton(
+                icon = "add",
+                onClick = { stepZoom(LightboxZoomStep) },
+                modifier = Modifier.semantics { contentDescription = zoomInLabel },
+                enabled = canZoomIn,
+                width = 32.dp,
+                height = 32.dp,
+                iconSize = 18.dp,
+                containerColor = Color.Transparent,
+                contentColor = if (canZoomIn) Color.White else Color.White.copy(alpha = 0.4f),
+            )
+        }
     }
 }
 
@@ -1151,9 +1700,164 @@ private fun CollapsibleCommentText(
 }
 
 @Composable
-private fun CommentLikesBadge(likeCount: Long, liked: Boolean, iconSize: Dp, textSp: Float = Ui.textMicro.value) {
-    if (likeCount <= 0L && !liked) return
-    Row(verticalAlignment = Alignment.CenterVertically) {
+private fun CommentComposerBar(
+    bridge: PlayerBridge,
+    text: String,
+    onTextChange: (String) -> Unit,
+    replyTarget: CommentReplyTarget?,
+    onClearReplyTarget: () -> Unit,
+    submitting: Boolean,
+    bottomInset: Dp,
+    focusRequester: FocusRequester,
+    onSubmit: () -> Unit,
+) {
+    val canSend = text.trim().isNotEmpty() && !submitting
+    val imeBottom = with(LocalDensity.current) { WindowInsets.ime.getBottom(this).toDp() }
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        PlaybackPanelDivider(Modifier.padding(bottom = 8.dp))
+        AnimatedVisibility(
+            visible = replyTarget != null,
+            enter = expandVertically(Ui.springSpatial()) + fadeIn(Ui.springSnappy()),
+            exit = shrinkVertically(Ui.springSnappy()) + fadeOut(Ui.springSnappy()),
+        ) {
+            val target = replyTarget
+            if (target != null) {
+                val bannerShape = RoundedCornerShape(14.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
+                        .background(Ui.colors.surfaceSunken, bannerShape)
+                        .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Glyph(
+                        name = "reply",
+                        size = 16.dp,
+                        color = Ui.colors.accent,
+                    )
+                    BasicText(
+                        text = bridge.text("lyric.comments.replyingTo", target.author),
+                        modifier = Modifier.weight(1f),
+                        style = uiText(Ui.textCaption, bold = true, color = Ui.colors.accent),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    GlyphIconButton(
+                        icon = "close",
+                        onClick = onClearReplyTarget,
+                        enabled = !submitting,
+                        width = 34.dp,
+                        height = 34.dp,
+                        iconSize = 18.dp,
+                        containerColor = Ui.colors.surfaceRaised,
+                        contentColor = Ui.colors.textPrimary,
+                    )
+                }
+            }
+        }
+        val inputShape = RoundedCornerShape(20.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 16.dp, bottom = maxOf(bottomInset, imeBottom) + 10.dp),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 40.dp, max = 104.dp)
+                    .background(Ui.colors.surfaceRaised, inputShape)
+                    .border(0.5.dp, Ui.colors.hairline, inputShape)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (text.isEmpty()) {
+                    BasicText(
+                        text = bridge.text(
+                            if (replyTarget != null) "lyric.comments.replyPlaceholder"
+                            else "lyric.comments.inputPlaceholder",
+                        ),
+                        style = uiText(Ui.textCallout, color = Ui.colors.textTertiary),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                BasicTextField(
+                    value = text,
+                    onValueChange = { next ->
+                        if (next.length <= 2000) onTextChange(next)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester)
+                        .onPreviewKeyEvent { event ->
+                            if (event.type == KeyEventType.KeyDown
+                                && (event.key == Key.Enter || event.key == Key.NumPadEnter)
+                                && !event.isShiftPressed
+                            ) {
+                                if (canSend) onSubmit()
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                    enabled = !submitting,
+                    textStyle = uiText(Ui.textCallout, color = Ui.colors.textPrimary).copy(
+                        fontFamily = LocalUiFontFamily.current,
+                    ),
+                    cursorBrush = SolidColor(Ui.colors.accent),
+                    maxLines = 4,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { if (canSend) onSubmit() }),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(if (canSend) Ui.colors.accent else Ui.colors.surfaceRaised)
+                    .let { if (canSend) it.clickable(onClick = onSubmit) else it },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (submitting) {
+                    LoadingIndicator()
+                } else {
+                    Glyph(
+                        name = "send",
+                        size = 18.dp,
+                        color = if (canSend) Color.White else Ui.colors.textTertiary,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CommentLikesBadge(
+    likeCount: Long,
+    liked: Boolean,
+    iconSize: Dp,
+    textSp: Float = Ui.textMicro.value,
+    enabled: Boolean = false,
+    onClick: (() -> Unit)? = null,
+) {
+    if (!enabled && likeCount <= 0L && !liked) return
+    val badgeShape = RoundedCornerShape(Ui.radiusFull)
+    val baseMod = Modifier.clip(badgeShape)
+    val clickMod = if (enabled && onClick != null) {
+        baseMod
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 4.dp)
+    } else {
+        baseMod
+    }
+    Row(modifier = clickMod, verticalAlignment = Alignment.CenterVertically) {
         Glyph(
             name = "thumb_up",
             size = iconSize,

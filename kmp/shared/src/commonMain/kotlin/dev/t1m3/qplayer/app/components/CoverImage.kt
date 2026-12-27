@@ -17,11 +17,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
+import coil3.compose.LocalPlatformContext
 import coil3.decode.DataSource
+import coil3.request.ImageRequest
+import coil3.size.Precision
 import dev.t1m3.qplayer.app.design.Glyph
 import dev.t1m3.qplayer.app.design.Ui
 import kotlinx.coroutines.delay
@@ -77,6 +81,24 @@ internal fun coverModel(source: String?): Any? {
     return if (scheme > 0 || source.startsWith("data:")) source else source.toPath()
 }
 
+/**
+ * Builds a remembered Coil [ImageRequest] with explicit pixel bounds so small rows
+ * decode directly at thumbnail resolution without waiting for a layout pass.
+ */
+@Composable
+internal fun rememberCoverRequest(model: Any?, sizeDp: Dp): Any? {
+    if (model == null) return null
+    val context = LocalPlatformContext.current
+    val px = with(LocalDensity.current) { sizeDp.roundToPx().coerceAtLeast(1) }
+    return remember(context, model, px) {
+        ImageRequest.Builder(context)
+            .data(model)
+            .size(px, px)
+            .precision(Precision.INEXACT)
+            .build()
+    }
+}
+
 @Composable
 private fun CoverImageImpl(
     model: Any?,
@@ -99,8 +121,9 @@ private fun CoverImageImpl(
     }
     val data = if (deferred) null else model
     var loaded by remember(data) { mutableStateOf(false) }
+    var failed by remember(data) { mutableStateOf(false) }
     var fromMemoryCache by remember(data) { mutableStateOf(false) }
-    if (onReady != null) androidx.compose.runtime.SideEffect { onReady(data == null || loaded) }
+    if (onReady != null) androidx.compose.runtime.SideEffect { onReady(data == null || loaded || failed) }
     val alpha = if (fadeIn) remember(data) { Animatable(0f) } else null
     if (alpha != null) {
         LaunchedEffect(data, loaded, fromMemoryCache) {
@@ -131,11 +154,20 @@ private fun CoverImageImpl(
                 },
                 contentScale = if (crop) ContentScale.Crop else ContentScale.Fit,
                 onState = { state ->
-                    if (state is AsyncImagePainter.State.Success) {
-                        fromMemoryCache = state.result.dataSource == DataSource.MEMORY_CACHE
-                        loaded = true
-                    } else {
-                        loaded = false
+                    when (state) {
+                        is AsyncImagePainter.State.Success -> {
+                            fromMemoryCache = state.result.dataSource == DataSource.MEMORY_CACHE
+                            loaded = true
+                            failed = false
+                        }
+                        is AsyncImagePainter.State.Error -> {
+                            loaded = false
+                            failed = true
+                        }
+                        else -> {
+                            loaded = false
+                            failed = false
+                        }
                     }
                 },
             )

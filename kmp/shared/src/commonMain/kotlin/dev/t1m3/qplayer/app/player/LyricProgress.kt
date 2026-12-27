@@ -1,12 +1,12 @@
 package dev.t1m3.qplayer.app.player
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -40,6 +41,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.sin
 
 private val TrackColor = Color(0x33FFFFFF)
@@ -80,10 +82,12 @@ fun LyricProgress(
     modifier: Modifier = Modifier,
     seekSlop: Dp = 0.dp,
     active: Boolean = true,
+    playing: Boolean = true,
     onSeek: ((Float) -> Unit)? = null,
 ) {
     val progressNow by rememberUpdatedState(progress)
     val indeterminateNow by rememberUpdatedState(indeterminate)
+    val playingNow by rememberUpdatedState(playing)
 
     // Shown instead of the value while the post-loading catch-up runs.
     var catchUp by remember { mutableStateOf<Float?>(null) }
@@ -160,11 +164,22 @@ fun LyricProgress(
             }
             wavyIndet = indeterminateNow
             var catchJob: Job? = null
-            val start = withFrameNanos { it }
-            var lastPhase = 0f
+            var start = 0L
+            var pausedOffsetMs = 0L
+            var lastPhase = phase
             while (true) {
+                if (!playingNow && !indeterminateNow && !wavyIndet && catchUp == null) {
+                    snapshotFlow { playingNow || indeterminateNow || wavyIndet || catchUp != null }.first { it }
+                    start = 0L
+                    continue
+                }
                 val now = withFrameNanos { it }
-                val p = (((now - start) / 1_000_000L) % 1000L) / 1000f * TwoPi
+                if (start == 0L) {
+                    start = now - pausedOffsetMs * 1_000_000L
+                }
+                val elapsedMs = ((now - start) / 1_000_000L) % 1000L
+                pausedOffsetMs = elapsedMs
+                val p = elapsedMs / 1000f * TwoPi
                 phase = p
                 if (indeterminateNow && !wavyIndet) {
                     catchJob?.cancel()
@@ -182,33 +197,47 @@ fun LyricProgress(
         }
     }
 
+    var pressed by remember { mutableStateOf(false) }
+    val pressState = animateFloatAsState(
+        if (pressed && onSeek != null) 1f else 0f,
+        Ui.springSnappy(),
+        label = "lyricProgressPress",
+    )
     val trackPath = remember { Path() }
     val activePath = remember { Path() }
+    val strokeCache = remember { WavyStrokeCache() }
     val seek by rememberUpdatedState(onSeek)
     val input = if (onSeek == null) Modifier else Modifier.pointerInput(Unit) {
         fun ratio(x: Float) = (x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
         awaitEachGesture {
             val down = awaitFirstDown()
             down.consume()
-            seek?.invoke(ratio(down.position.x))
-            while (true) {
-                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                if (!change.pressed) {
+            pressed = true
+            try {
+                seek?.invoke(ratio(down.position.x))
+                while (true) {
+                    val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed) {
+                        change.consume()
+                        break
+                    }
+                    if (change.position != change.previousPosition) seek?.invoke(ratio(change.position.x))
                     change.consume()
-                    break
                 }
-                if (change.position != change.previousPosition) seek?.invoke(ratio(change.position.x))
-                change.consume()
+            } finally {
+                pressed = false
             }
         }
     }
-    Box(modifier.then(input).padding(vertical = seekSlop)) {
-        Canvas(Modifier.fillMaxWidth().height(if (wavy) 16.dp else 4.dp)) {
+    val baseH = if (wavy) 16.dp else 4.dp
+    Box(modifier.then(input)) {
+        Canvas(Modifier.fillMaxWidth().height(baseH + seekSlop * 2)) {
             val display = catchUp ?: progress().coerceIn(0f, 1f)
+            val press = pressState.value.coerceAtLeast(0f)
             if (wavy) {
-                drawWavy(display, wavyIndet, phase, trackPath, activePath)
+                drawWavy(display, wavyIndet, phase, trackPath, activePath, strokeCache, press)
             } else {
-                drawStraight(display, straightIndet, bar1, bar2, trackPath)
+                drawStraight(display, straightIndet, bar1, bar2, trackPath, 4.dp.toPx(), press)
             }
         }
     }
@@ -220,24 +249,42 @@ private fun DrawScope.drawStraight(
     bar1: SweepBar,
     bar2: SweepBar,
     trackPath: Path,
+    baseHeightPx: Float,
+    press: Float,
 ) {
     val w = size.width
-    val h = size.height
-    val r = CornerRadius(h / 2)
-    drawRoundRect(TrackColor, cornerRadius = r)
+    val h = (baseHeightPx + 6.dp.toPx() * press).coerceAtMost(size.height)
+    val top = (size.height - h) / 2f
+    val r = CornerRadius(h / 2f)
+    val colorMix = press.coerceIn(0f, 1f)
+    val trackColor = lerp(TrackColor, Color(0x4DFFFFFF), colorMix)
+    val activeColor = lerp(ActiveColor, Color.White, colorMix)
+    drawRoundRect(trackColor, Offset(0f, top), Size(w, h), cornerRadius = r)
     trackPath.rewind()
-    trackPath.addRoundRect(RoundRect(0f, 0f, w, h, r))
+    trackPath.addRoundRect(RoundRect(0f, top, w, top + h, r))
     clipPath(trackPath) {
         if (!indet) {
-            drawRoundRect(ActiveColor, size = Size(w * display, h), cornerRadius = r)
+            drawRoundRect(activeColor, Offset(0f, top), Size(w * display, h), cornerRadius = r)
         } else {
             if (bar1.width > 0f) {
-                drawRoundRect(ActiveColor, Offset(bar1.x * w, 0f), Size(bar1.width * w, h), r)
+                drawRoundRect(activeColor, Offset(bar1.x * w, top), Size(bar1.width * w, h), r)
             }
             if (bar2.width > 0f) {
-                drawRoundRect(ActiveColor, Offset(bar2.x * w, 0f), Size(bar2.width * w, h), r)
+                drawRoundRect(activeColor, Offset(bar2.x * w, top), Size(bar2.width * w, h), r)
             }
         }
+    }
+}
+
+private class WavyStrokeCache {
+    private var lastWidth = Float.NaN
+    private var cached = Stroke(width = 1f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    fun get(width: Float): Stroke {
+        if (width != lastWidth) {
+            lastWidth = width
+            cached = Stroke(width = width, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        }
+        return cached
     }
 }
 
@@ -247,44 +294,106 @@ private fun DrawScope.drawWavy(
     phase: Float,
     trackPath: Path,
     activePath: Path,
+    strokeCache: WavyStrokeCache,
+    press: Float,
 ) {
     val dp = 1.dp.toPx()
-    val lw = 4 * dp
-    val cy = size.height / 2
+    val lw = (4f + 3f * press) * dp
+    val cy = size.height / 2f
     // Inset by half the stroke so the round caps stay inside the canvas.
-    val m = lw / 2 + dp
+    val m = lw / 2f + dp
     val x0 = m
     val x1 = size.width - m
-    val amplitude = minOf(size.height / 4, size.height / 2 - lw / 2)
+    if (x1 <= x0) return
+    val baseAmp = 4f * dp
+    val amplitude = minOf(baseAmp * (1f + 0.15f * press), (size.height - lw) / 2f).coerceAtLeast(0f)
     val frequency = 0.1f / dp
     val step = 2 * dp
-    val stroke = Stroke(width = lw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    val stroke = strokeCache.get(lw)
+    val colorMix = press.coerceIn(0f, 1f)
+    val trackColor = lerp(TrackColor, Color(0x4DFFFFFF), colorMix)
+    val activeColor = lerp(ActiveColor, Color.White, colorMix)
 
-    fun fillWave(path: Path, from: Float, to: Float, exactEnd: Boolean, inclusive: Boolean): Path {
-        path.rewind()
-        var x = from
+    val dAngle = step * frequency
+    val cd = cos(dAngle)
+    val sd = sin(dAngle)
+
+    if (!indet) {
+        val endX = x0 + (x1 - x0) * display.coerceIn(0f, 1f)
+        trackPath.rewind()
+        activePath.rewind()
+        var x = x0
+        val a0 = x0 * frequency + phase
+        var s = sin(a0)
+        var c = cos(a0)
         var started = false
-        while (if (inclusive) x <= to else x < to) {
-            val y = cy + amplitude * sin(x * frequency + phase)
-            if (!started) path.moveTo(x, y) else path.lineTo(x, y)
-            started = true
+        var activeStarted = false
+        var activeEnded = false
+        while (x <= x1) {
+            val y = cy + amplitude * s
+            if (!started) {
+                trackPath.moveTo(x, y)
+                started = true
+            } else {
+                trackPath.lineTo(x, y)
+            }
+            if (x < endX) {
+                if (!activeStarted) {
+                    activePath.moveTo(x, y)
+                    activeStarted = true
+                } else {
+                    activePath.lineTo(x, y)
+                }
+            } else if (!activeEnded && activeStarted) {
+                activePath.lineTo(endX, cy + amplitude * sin(endX * frequency + phase))
+                activeEnded = true
+            }
+            val nextS = s * cd + c * sd
+            val nextC = c * cd - s * sd
+            s = nextS
+            c = nextC
             x += step
         }
-        if (exactEnd && started) path.lineTo(to, cy + amplitude * sin(to * frequency + phase))
+        if (activeStarted && !activeEnded) {
+            activePath.lineTo(endX, cy + amplitude * sin(endX * frequency + phase))
+        }
+        drawPath(trackPath, trackColor, style = stroke)
+        if (activeStarted) {
+            drawPath(activePath, activeColor, style = stroke)
+        }
+        return
+    }
+
+    fun fillWave(path: Path, from: Float, to: Float): Path {
+        path.rewind()
+        var x = from
+        val a0 = from * frequency + phase
+        var s = sin(a0)
+        var c = cos(a0)
+        var started = false
+        while (x <= to) {
+            val y = cy + amplitude * s
+            if (!started) {
+                path.moveTo(x, y)
+                started = true
+            } else {
+                path.lineTo(x, y)
+            }
+            val nextS = s * cd + c * sd
+            val nextC = c * cd - s * sd
+            s = nextS
+            c = nextC
+            x += step
+        }
         return path
     }
 
-    drawPath(fillWave(trackPath, x0, x1, exactEnd = false, inclusive = true), TrackColor, style = stroke)
-    if (indet) {
-        val progress = (phase % TwoPi) / TwoPi
-        val span = x1 - x0
-        val barWidth = span * 0.5f
-        val startX = x0 + (span + barWidth) * progress - barWidth
-        val endX = startX + barWidth
-        val firstX = x0 + maxOf(0f, ceil((startX - x0) / step)) * step
-        drawPath(fillWave(activePath, firstX, minOf(x1, endX), exactEnd = false, inclusive = true), ActiveColor, style = stroke)
-    } else {
-        val endX = x0 + (x1 - x0) * display.coerceIn(0f, 1f)
-        drawPath(fillWave(activePath, x0, endX, exactEnd = true, inclusive = false), ActiveColor, style = stroke)
-    }
+    drawPath(fillWave(trackPath, x0, x1), trackColor, style = stroke)
+    val progress = (phase % TwoPi) / TwoPi
+    val span = x1 - x0
+    val barWidth = span * 0.5f
+    val startX = x0 + (span + barWidth) * progress - barWidth
+    val endX = startX + barWidth
+    val firstX = x0 + maxOf(0f, ceil((startX - x0) / step)) * step
+    drawPath(fillWave(activePath, firstX, minOf(x1, endX)), activeColor, style = stroke)
 }

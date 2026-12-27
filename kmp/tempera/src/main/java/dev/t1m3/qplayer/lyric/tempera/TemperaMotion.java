@@ -77,9 +77,23 @@ public final class TemperaMotion {
     }
 
     public static Frame resolve(Input glyph, double time, float motion, Frame out) {
+        if (time < glyph.startTime) {
+            out.visible = false;
+            out.alpha = 0f;
+            out.x = 0f;
+            out.y = 0f;
+            out.rotation = glyph.rotation;
+            out.scaleX = 1f;
+            out.scaleY = 1f;
+            out.echoX = 0f;
+            out.echoY = 0f;
+            out.echoAlpha = 0f;
+            return out;
+        }
+        double elapsed = time - glyph.startTime;
         float window = Math.max((float) (glyph.settleTime - glyph.startTime), 0.08f);
-        float linear = TemperaMotionEasing.clamp01((time - glyph.startTime) / window);
-        float travel = 1f - TemperaMotionEasing.easeEnter(linear);
+        float linear = elapsed >= window ? 1f : TemperaMotionEasing.clamp01(elapsed / window);
+        float travel = linear >= 1f ? 0f : 1f - TemperaMotionEasing.easeEnter(linear);
         TemperaEnterStyles.Input enterInput = out.enterInput;
         enterInput.enterX = glyph.enterX;
         enterInput.enterY = glyph.enterY;
@@ -89,10 +103,10 @@ public final class TemperaMotion {
                 glyph.enterStyle, enterInput, travel, linear, out.entrance);
         // 不透明度与残影跑在各自有上限的窗口上；位置与缩放保持完整拉伸的那个窗口，
         // 这正是把一行长字变成一次连续运动的原因。
-        float reveal = TemperaMotionEasing.clamp01(
-                (time - glyph.startTime) / Math.min(window, MAX_REVEAL_WINDOW));
+        float revealWindow = Math.min(window, MAX_REVEAL_WINDOW);
+        float reveal = elapsed >= revealWindow ? 1f : TemperaMotionEasing.clamp01(elapsed / revealWindow);
         // 不透明度比位置解算得更快，所以字在还在移动时就已经可读。
-        float alpha = TemperaMotionEasing.easeInOut(TemperaMotionEasing.clamp01(reveal * 2.4));
+        float alpha = reveal * 2.4f >= 1f ? 1f : TemperaMotionEasing.easeInOut(reveal * 2.4);
 
         // 当前字强调是一次很小的缩放起伏，而不是画出来的底块：任何画在字后面的东西都会
         // 成为反色滤镜要读的背景，那正是把效果变成一个色块、而不是对画面的反应的原因。
@@ -101,30 +115,43 @@ public final class TemperaMotion {
         // 让每个字素都脉动一次，不管它有没有被唱到，于是每个合并的标点（构造上零长度，
         // 因为解析器的词不覆盖它）都会自己弹一下。
         double sungWindow = glyph.endTime - glyph.startTime;
-        float attack = (float) Math.min(0.12, sungWindow * 0.5);
-        float emphasis = sungWindow <= 0
-                ? 0f
-                : TemperaMotionEasing.easeInOut(TemperaMotionEasing.clamp01(
-                        (time - glyph.startTime) / Math.max(attack, 0.02f)))
-                        * (1f - TemperaMotionEasing.easeInOut(TemperaMotionEasing.clamp01(
-                                (time - glyph.endTime) / EMPHASIS_DECAY)));
+        float emphasis;
+        if (sungWindow <= 0.0 || time >= glyph.endTime + EMPHASIS_DECAY) {
+            emphasis = 0f;
+        } else {
+            float attack = (float) Math.min(0.12, sungWindow * 0.5);
+            float attackCurve = elapsed >= Math.max(attack, 0.02f) ? 1f
+                    : TemperaMotionEasing.easeInOut(TemperaMotionEasing.clamp01(
+                            elapsed / Math.max(attack, 0.02f)));
+            float decayCurve = time <= glyph.endTime ? 1f
+                    : 1f - TemperaMotionEasing.easeInOut(TemperaMotionEasing.clamp01(
+                            (time - glyph.endTime) / EMPHASIS_DECAY));
+            emphasis = attackCurve * decayCurve;
+        }
 
         // 释放：字素一旦被唱完，整块会慢慢张开字距，而不是冻住。一行早早结束的字否则会在
         // 一个长镜头的余下时间里死着。这是刚性的、由中心向外的一次扩张——没有游荡、没有
         // 漂浮、没有旋转，因为漂移的字会与这个模式赖以成立的确定性排版相矛盾。
         // 斜坡从「唱完」与「落位」的较晚者开始，所以它永远不会和入场打架。
         double releaseStart = Math.max(glyph.endTime, glyph.settleTime);
-        float release = TemperaMotionEasing.easeInOut(TemperaMotionEasing.clamp01(
-                (time - releaseStart) / Math.max(glyph.releaseTime - releaseStart, 0.001)));
-        float spread = release * TemperaMotionEasing.clamp01(motion) * RELEASE_TRACKING;
+        float release;
+        if (time <= releaseStart) {
+            release = 0f;
+        } else if (time >= glyph.releaseTime) {
+            release = 1f;
+        } else {
+            release = TemperaMotionEasing.easeInOut(TemperaMotionEasing.clamp01(
+                    (time - releaseStart) / Math.max(glyph.releaseTime - releaseStart, 0.001)));
+        }
+        float amount = TemperaMotionEasing.clamp01(motion);
+        float spread = release * amount * RELEASE_TRACKING;
         float driftX = glyph.trackingX * spread;
         float driftY = glyph.trackingY * spread;
 
         // 保守的运动量会把入场往静止姿态拉，而不是反过来，所以 glyphMotion: 0
         // 会把每种样式都钉在排版位置上。
-        float amount = TemperaMotionEasing.clamp01(motion);
         float swell = emphasis * CURRENT_EMPHASIS * amount;
-        out.visible = time >= glyph.startTime;
+        out.visible = true;
         out.alpha = alpha;
         out.x = entrance.x * motion + driftX;
         out.y = entrance.y * motion + driftY;
@@ -133,8 +160,8 @@ public final class TemperaMotion {
         out.scaleY = entrance.scaleY + (1f - entrance.scaleY) * (1f - amount) + swell;
         out.echoX = entrance.x * motion;
         out.echoY = entrance.y * motion;
-        out.echoAlpha = entrance.echo * (1f - TemperaMotionEasing.easeEnter(reveal))
-                * ECHO_ALPHA * amount;
+        out.echoAlpha = (reveal >= 1f || entrance.echo == 0f || amount == 0f) ? 0f
+                : entrance.echo * (1f - TemperaMotionEasing.easeEnter(reveal)) * ECHO_ALPHA * amount;
         return out;
     }
 }

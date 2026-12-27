@@ -24,7 +24,9 @@ import java.util.concurrent.Executor;
 public final class QueuePersistence {
     private final Path file;
     private final Executor ioExecutor;
-    private CompletableFuture<Void> pending = CompletableFuture.completedFuture(null);
+    private Snapshot queuedSnapshot;
+    private CompletableFuture<Void> queuedFuture;
+    private boolean writeActive;
 
     public QueuePersistence(Path file, Executor ioExecutor) {
         this.file = Objects.requireNonNull(file, "file");
@@ -74,14 +76,15 @@ public final class QueuePersistence {
      */
     public Snapshot load() throws IOException {
         if (!Files.exists(file)) return new Snapshot(Collections.emptyList(), -1, 0L, 0);
-        JsonObject root = new JsonParser().parse(StorageFiles.readUtf8(file)).getAsJsonObject();
+        JsonObject root = JsonParser.parseString(StorageFiles.readUtf8(file)).getAsJsonObject();
         int savedIndex = integer(root, "playIndex", 0);
         long savedPosition = number(root, "positionMs", 0L);
         int savedMode = integer(root, "playMode", 0);
         JsonArray rows = root.has("tracks") ? root.getAsJsonArray("tracks") : new JsonArray();
         List<Track> loaded = new ArrayList<>(rows.size());
+        LibraryScanner.SidecarCache sidecarCache = new LibraryScanner.SidecarCache();
         for (JsonElement row : rows) {
-            if (row.isJsonObject()) loaded.add(readTrack(row.getAsJsonObject()));
+            if (row.isJsonObject()) loaded.add(readTrack(row.getAsJsonObject(), sidecarCache));
         }
         if (loaded.isEmpty()) return new Snapshot(Collections.emptyList(), -1, 0L, 0);
         return new Snapshot(loaded, Math.max(0, Math.min(savedIndex, loaded.size() - 1)),
@@ -89,22 +92,55 @@ public final class QueuePersistence {
     }
 
     /**
-     * Accept snapshots in invocation order, including when the supplied executor
-     * is a pool. Each write atomically replaces the complete document. A failed
-     * write is reported to its caller but does not poison subsequent saves.
+     * Accept snapshots in invocation order, coalescing intermediate snapshots that
+     * arrive while an earlier write is already in flight on {@code ioExecutor}.
+     * Each write atomically replaces the complete document. A failed write is
+     * reported to its caller(s) but does not poison subsequent saves.
      * Keep the executor alive until the last returned future completes. Cancelling
      * that future does not cancel a write already accepted by this owner.
      */
     public synchronized CompletableFuture<Void> save(Snapshot snapshot) {
         Objects.requireNonNull(snapshot, "snapshot");
-        pending = pending.handle((unused, failure) -> null).thenRunAsync(() -> {
-            try {
-                StorageFiles.writeUtf8Atomic(file, toJson(snapshot));
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
+        if (!writeActive) {
+            writeActive = true;
+            CompletableFuture<Void> firstFuture = new CompletableFuture<>();
+            ioExecutor.execute(() -> runWrite(snapshot, firstFuture));
+            return firstFuture.thenApply(unused -> null);
+        }
+        queuedSnapshot = snapshot;
+        if (queuedFuture == null) {
+            queuedFuture = new CompletableFuture<>();
+        }
+        return queuedFuture.thenApply(unused -> null);
+    }
+
+    private void runWrite(Snapshot snapshot, CompletableFuture<Void> future) {
+        try {
+            StorageFiles.writeUtf8Atomic(file, toJson(snapshot));
+            future.complete(null);
+        } catch (IOException e) {
+            future.completeExceptionally(new UncheckedIOException(e));
+        } catch (Throwable t) {
+            future.completeExceptionally(t);
+        } finally {
+            final Snapshot nextSnapshot;
+            final CompletableFuture<Void> nextFuture;
+            synchronized (this) {
+                if (queuedSnapshot != null) {
+                    nextSnapshot = queuedSnapshot;
+                    nextFuture = queuedFuture;
+                    queuedSnapshot = null;
+                    queuedFuture = null;
+                } else {
+                    writeActive = false;
+                    nextSnapshot = null;
+                    nextFuture = null;
+                }
             }
-        }, ioExecutor);
-        return pending.thenApply(unused -> null);
+            if (nextSnapshot != null) {
+                ioExecutor.execute(() -> runWrite(nextSnapshot, nextFuture));
+            }
+        }
     }
 
     private static String toJson(Snapshot snapshot) {
@@ -155,6 +191,10 @@ public final class QueuePersistence {
     }
 
     static Track readTrack(JsonObject row) {
+        return readTrack(row, null);
+    }
+
+    static Track readTrack(JsonObject row, LibraryScanner.SidecarCache sidecarCache) {
         Track track = new Track();
         String source = text(row, "source", "NETEASE");
         boolean plugin = "PLUGIN".equals(source);
@@ -189,7 +229,7 @@ public final class QueuePersistence {
             track.lyricFilePath = text(row, "lyricFilePath", null);
             track.translationFilePath = text(row, "translationFilePath", null);
             track.romajiFilePath = text(row, "romajiFilePath", null);
-            LibraryScanner.discoverSidecars(track);
+            LibraryScanner.discoverSidecars(track, sidecarCache);
         } else if (track.source == Track.Source.CUSTOM_API || track.source == Track.Source.PLUGIN) {
             track.coverThumbPath = track.coverUrl;
         } else if (!track.coverUrl.isEmpty()) {

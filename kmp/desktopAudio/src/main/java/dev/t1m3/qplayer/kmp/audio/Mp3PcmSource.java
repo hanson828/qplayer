@@ -30,7 +30,6 @@ final class Mp3PcmSource implements PcmSource {
     private int pendingLen = 0;
     private boolean eof = false;
     private TreeMap<Double, Long> seekIndex = new TreeMap<>();
-    private final byte[] scanHeader = new byte[4];
     private long scanOffset;
     private long scannedFrames;
     private double scannedMs;
@@ -149,16 +148,27 @@ final class Mp3PcmSource implements PcmSource {
     }
 
     private void extendIndex(long target) throws IOException {
+        if (scanEnded || scannedMs >= target) return;
+        byte[] scanBuf = new byte[32 * 1024];
+        long bufStart = -1L;
+        int bufLen = 0;
         while (!scanEnded && scannedMs < target) {
-            src.seek(scanOffset);
-            int got = 0;
-            while (got < 4) {
-                int n = src.read(scanHeader, got, 4 - got);
-                if (n < 0) { scanEnded = true; return; }
-                got += n;
+            if (bufStart < 0L || scanOffset < bufStart || scanOffset + 4 > bufStart + bufLen) {
+                src.seek(scanOffset);
+                bufStart = scanOffset;
+                bufLen = 0;
+                while (bufLen < 4) {
+                    int n = src.read(scanBuf, bufLen, scanBuf.length - bufLen);
+                    if (n < 0) {
+                        scanEnded = true;
+                        return;
+                    }
+                    bufLen += n;
+                }
             }
-            int header = ((scanHeader[0] & 255) << 24) | ((scanHeader[1] & 255) << 16)
-                    | ((scanHeader[2] & 255) << 8) | (scanHeader[3] & 255);
+            int idx = (int) (scanOffset - bufStart);
+            int header = ((scanBuf[idx] & 255) << 24) | ((scanBuf[idx + 1] & 255) << 16)
+                    | ((scanBuf[idx + 2] & 255) << 8) | (scanBuf[idx + 3] & 255);
             int versionBits = (header >>> 19) & 3;
             int layerBits = (header >>> 17) & 3;
             int rateIndex = (header >>> 10) & 3;

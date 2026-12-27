@@ -4,7 +4,6 @@ import dev.t1m3.qplayer.app.components.ScrollBarColumn
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
@@ -54,6 +53,7 @@ import dev.t1m3.qplayer.app.design.Glyph
 import dev.t1m3.qplayer.app.design.LocalUiFontFamily
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.shell.BackPriority
+import dev.t1m3.qplayer.app.shell.swallowInput
 import dev.t1m3.qplayer.app.shell.ShellBackHandler
 import kotlinx.coroutines.flow.collectLatest
 import top.yukonga.miuix.kmp.squircle.squircleSurface
@@ -80,9 +80,6 @@ private const val PaddingDp = 24
 private const val CornerRadiusDp = 32
 private const val ActionGapDp = 12
 private const val ButtonHeightDp = 48
-private const val EnterMs = 350
-private const val ExitMs = 260
-private const val ResizeMs = 240
 
 /**
  * The QML miuix `Dialog` (`miuix/Core/Dialog.qml`), rendered in the root miuix Scaffold's
@@ -121,6 +118,7 @@ fun MiuixDialog(
     showNeutralButton: Boolean = false,
     closeOnScrim: Boolean = true,
     closeOnEscape: Boolean = true,
+    maxHeightFraction: Float = 2f / 3f,
     backPriority: BackPriority = BackPriority.Overlay,
     onAccept: () -> Unit = {},
     onReject: () -> Unit = {},
@@ -131,6 +129,7 @@ fun MiuixDialog(
     val progress = remember { Animatable(0f) }
     var mounted by remember { mutableStateOf(false) }
     var closing by remember { mutableStateOf(false) }
+    var actionConsumed by remember { mutableStateOf(false) }
     val dismiss by rememberUpdatedState(onDismissRequest)
     val closed by rememberUpdatedState(onClosed)
     val scrimCloses by rememberUpdatedState(closeOnScrim)
@@ -138,15 +137,24 @@ fun MiuixDialog(
     LaunchedEffect(show) {
         if (show) {
             closing = false
+            actionConsumed = false
             mounted = true
-            progress.animateTo(1f, tween(EnterMs, easing = Ui.easeEnter))
+            progress.animateTo(1f, Ui.springSpatial(visibilityThreshold = 0.001f))
         } else if (mounted) {
             closing = true
-            progress.animateTo(0f, tween(ExitMs, easing = Ui.easeLeave))
+            progress.animateTo(0f, Ui.springSnappy(visibilityThreshold = 0.001f))
             mounted = false
             closing = false
+            actionConsumed = false
             closed()
         }
+    }
+
+    fun invokeOnce(action: () -> Unit) {
+        if (closing || !show || actionConsumed) return
+        actionConsumed = true
+        action()
+        dismiss()
     }
 
     ShellBackHandler(backPriority, enabled = mounted) {
@@ -176,7 +184,7 @@ fun MiuixDialog(
             val windowH = maxHeight
             val largeScreen = windowW >= 840.dp && windowH >= 480.dp
             val available = (windowH - topInset - bottomInset - (OutsideMarginDp * 2).dp).coerceAtLeast(0.dp)
-            val cap = if (largeScreen) available * 2f / 3f else available
+            val cap = if (largeScreen) available * maxHeightFraction.coerceIn(0.4f, 1f) else available
             val panelW = min(MaxWidthDp.toFloat(), (windowW - (OutsideMarginDp * 2).dp).value).coerceAtLeast(0f).dp
 
             // Scrim: swallows every pointer event (wheel included); a tap closes when allowed.
@@ -218,8 +226,8 @@ fun MiuixDialog(
                 var settled = false
                 snapshotFlow { targetHeight }.collectLatest { target ->
                     if (target < 0) return@collectLatest
-                    if (settled && progress.value >= 1f && !closing) {
-                        heightAnim.animateTo(target.toFloat(), tween(ResizeMs, easing = Ui.easeEnter))
+                    if (settled && progress.value >= 0.995f && !closing) {
+                        heightAnim.animateTo(target.toFloat(), Ui.springSpatial(visibilityThreshold = 0.5f))
                     } else {
                         heightAnim.snapTo(target.toFloat())
                     }
@@ -289,9 +297,9 @@ fun MiuixDialog(
                             showAccept = showAcceptButton,
                             showReject = showRejectButton,
                             showNeutral = showNeutralButton,
-                            onAccept = { onAccept(); dismiss() },
-                            onReject = { onReject(); dismiss() },
-                            onNeutral = { onNeutral(); dismiss() },
+                            onAccept = { invokeOnce(onAccept) },
+                            onReject = { invokeOnce(onReject) },
+                            onNeutral = { invokeOnce(onNeutral) },
                         )
                     }
                 },
@@ -322,7 +330,8 @@ fun MiuixDialog(
                             alpha = p.coerceIn(0f, 1f)
                         }
                     }
-                    .squircleSurface(color = panelColor, cornerRadius = CornerRadiusDp.dp),
+                    .squircleSurface(color = panelColor, cornerRadius = CornerRadiusDp.dp)
+                    .swallowInput(),
             ) { measurables, constraints ->
                 val padding = PaddingDp.dp.roundToPx()
                 val width = constraints.maxWidth
@@ -339,7 +348,7 @@ fun MiuixDialog(
                 )
                 val target = body.height + chrome
                 if (targetHeight != target) targetHeight = target
-                val animating = heightAnim.value > 0f && progress.value >= 1f && !closing
+                val animating = heightAnim.value > 0f && progress.value >= 0.995f && !closing
                 val height = if (animating) heightAnim.value.roundToInt() else target
                 viewportPx.floatValue = max(0, height - chrome).toFloat()
                 layout(width, height) {

@@ -52,6 +52,11 @@ kotlin {
     jvmToolchain(21)
 }
 
+configurations.configureEach {
+    // Android uses platform android.icu.* via AndroidUnicodeBreaksBackend instead of icu4j.
+    exclude(group = "com.ibm.icu", module = "icu4j")
+}
+
 dependencies {
     implementation(project(":shared"))
     implementation(project(":tempera"))

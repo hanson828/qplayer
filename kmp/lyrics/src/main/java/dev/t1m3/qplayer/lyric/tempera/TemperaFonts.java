@@ -17,6 +17,8 @@ import java.util.Map;
 final class TemperaFonts {
     private static final int LIMIT = 256;
     private static final Map<Key, Font> CACHE = new LinkedHashMap<>(32, 0.75f, true);
+    private static final java.util.IdentityHashMap<Font, Boolean> HAN_COVERAGE =
+            new java.util.IdentityHashMap<>();
     private static final class Key {
         final int sizeBits;
         final Font template;
@@ -38,6 +40,8 @@ final class TemperaFonts {
     }
     private static Typeface bold;
     private static Typeface heavy;
+    private static boolean boldLoaded;
+    private static boolean heavyLoaded;
     private static Font boldTemplate;
     private static Font heavyTemplate;
 
@@ -52,8 +56,14 @@ final class TemperaFonts {
             return Fonts.get(w, 64f);
         }
         boolean useHeavy = weight > 800;
-        if (useHeavy && heavy == null) heavy = load("SFPro-Heavy.otf");
-        if (!useHeavy && bold == null) bold = load("SFPro-Bold.ttf");
+        if (useHeavy && !heavyLoaded) {
+            heavyLoaded = true;
+            heavy = load("SFPro-Heavy.otf");
+        }
+        if (!useHeavy && !boldLoaded) {
+            boldLoaded = true;
+            bold = load("SFPro-Bold.ttf");
+        }
         Typeface face = useHeavy ? heavy : bold;
         if (face == null) return Fonts.get(Fonts.Weight.MEDIUM, 64f);
         Font template = useHeavy ? heavyTemplate : boldTemplate;
@@ -85,25 +95,41 @@ final class TemperaFonts {
             if (face != null) return scaled(face, size);
         }
         if (needsHan(text)) {
-            try (Typeface face = base.getTypeface()) {
-                if (face == null || face.getUTF32Glyph('汉') == 0) {
-                    return scaled(Fonts.get(Fonts.Weight.MEDIUM, 64f), size);
-                }
+            if (!coversHan(base)) {
+                return scaled(Fonts.get(Fonts.Weight.MEDIUM, 64f), size);
             }
         }
         return scaled(base, size);
     }
 
+    private static boolean coversHan(Font base) {
+        Boolean cached = HAN_COVERAGE.get(base);
+        if (cached != null) return cached;
+        boolean covers;
+        try (Typeface face = base.getTypeface()) {
+            covers = face != null && face.getUTF32Glyph('汉') != 0;
+        }
+        if (HAN_COVERAGE.size() >= 64) HAN_COVERAGE.clear();
+        HAN_COVERAGE.put(base, covers);
+        return covers;
+    }
+
     static Font scaled(Font template, float size) {
-        Key key = new Key(Float.floatToIntBits(size), template);
+        float quantized = Math.round(size * 4f) / 4f;
+        if (quantized <= 0f) quantized = size;
+        Key key = new Key(Float.floatToIntBits(quantized), template);
         Font cached = CACHE.get(key);
         if (cached != null) return cached;
         Font font;
         // getTypeface() hands out an owning reference, and makeWithSize() would leak
         // one without closing it. Keep this temporary reference scoped to font construction.
         try (Typeface face = template.getTypeface()) {
-            font = new Font(face, size, template.getScaleX(), template.getSkewX());
+            font = new Font(face, quantized, template.getScaleX(), template.getSkewX());
         }
+        font.setBaselineSnapped(template.isBaselineSnapped());
+        font.setSubpixel(template.isSubpixel());
+        font.setHinting(template.getHinting());
+        font.setEdging(template.getEdging());
         if (CACHE.size() >= LIMIT) {
             java.util.Iterator<Font> oldest = CACHE.values().iterator();
             Font evicted = oldest.next();
@@ -137,6 +163,7 @@ final class TemperaFonts {
     static void dispose() {
         for (Font font : CACHE.values()) release(font);
         CACHE.clear();
+        HAN_COVERAGE.clear();
         if (boldTemplate != null) boldTemplate.close();
         if (heavyTemplate != null) heavyTemplate.close();
         boldTemplate = null;
@@ -145,6 +172,8 @@ final class TemperaFonts {
         if (heavy != null) heavy.close();
         bold = null;
         heavy = null;
+        boldLoaded = false;
+        heavyLoaded = false;
     }
 
     private static boolean needsHan(String text) {

@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
 import dev.t1m3.qplayer.app.design.Glyph
 import dev.t1m3.qplayer.app.design.Ui
+import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /** QML miuix `IconButton.type`. */
@@ -67,6 +68,8 @@ fun GlyphIconButton(
     contentColor: Color = Color.Unspecified,
     interactionSource: MutableInteractionSource? = null,
     animateIcon: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
+    loading: Boolean = false,
 ) {
     val source = interactionSource ?: remember { MutableInteractionSource() }
     val scheme = MiuixTheme.colorScheme
@@ -107,10 +110,21 @@ fun GlyphIconButton(
                 } else false
             }
             .focusable(enabled, source)
-            .rippleGestures(source, enabled, onClick = onClick),
+            .rippleGestures(
+                interactionSource = source,
+                enabled = enabled,
+                longPressEnabled = onLongClick != null,
+                onLongPress = { onLongClick?.invoke() },
+                onClick = onClick,
+            ),
         contentAlignment = Alignment.Center,
     ) {
-        if (animateIcon) {
+        if (loading) {
+            CircularProgressIndicator(
+                size = (iconSize - 6.dp).coerceAtLeast(14.dp),
+                strokeWidth = 2.dp,
+            )
+        } else if (animateIcon) {
             AnimatedContent(
                 targetState = icon,
                 transitionSpec = {

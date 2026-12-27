@@ -9,7 +9,6 @@ import dev.t1m3.qplayer.store.StorageFiles;
 import dev.t1m3.qplayer.util.Logger;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -25,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -33,6 +33,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.zip.GZIPInputStream;
 
 /** Core-owned, namespaced implementations of the non-UI plugin host services. */
@@ -64,9 +65,46 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
     private final Map<String, PluginManifest> policies = new ConcurrentHashMap<>();
     /** Memoized {@link #allowsReturnedUrl} answers, keyed plugin + scheme + host. */
     private static final int MAX_URL_GRANT_ENTRIES = 512;
+    static final int MAX_DNS_SCREEN_ENTRIES = 256;
+    private static final long DNS_OK_TTL_NS = java.util.concurrent.TimeUnit.SECONDS.toNanos(30);
+    private static final long DNS_FAST_FAIL_TTL_NS = java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
+    private static final long DNS_SLOW_FAIL_TTL_NS = java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+    private static final long DNS_SLOW_THRESHOLD_NS = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(200);
+    private static final java.util.regex.Pattern LOGIN_SCHEME_PATTERN =
+            java.util.regex.Pattern.compile("[a-z][a-z0-9+.-]{0,31}");
+    private static final java.util.regex.Pattern STORAGE_KEY_PATTERN =
+            java.util.regex.Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
+    private static final java.util.regex.Pattern HEADER_NAME_PATTERN =
+            java.util.regex.Pattern.compile("[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}");
+    private static final java.util.regex.Pattern MULTIPART_NAME_PATTERN =
+            java.util.regex.Pattern.compile("[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}");
+    private static final java.util.regex.Pattern MULTIPART_FILENAME_PATTERN =
+            java.util.regex.Pattern.compile("[A-Za-z0-9._-]{1,64}");
+    private static final java.util.regex.Pattern MULTIPART_MIME_PATTERN =
+            java.util.regex.Pattern.compile("^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$");
+    static final Map<String, DnsScreenEntry> DNS_SCREEN_CACHE =
+            new LinkedHashMap<String, DnsScreenEntry>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, DnsScreenEntry> eldest) {
+                    return size() > MAX_DNS_SCREEN_ENTRIES;
+                }
+            };
+    private final java.util.concurrent.atomic.AtomicLong policyEpoch = new java.util.concurrent.atomic.AtomicLong();
     private final Map<String, Boolean> urlGrants = new ConcurrentHashMap<>();
+    private final ConcurrentLinkedQueue<String> urlGrantOrder = new ConcurrentLinkedQueue<>();
+    private static final int MAX_STORAGE_CACHE_ENTRIES = 256;
+    private static final String STORAGE_MISSING = "";
+    private final Map<String, String> storageCache =
+            Collections.synchronizedMap(new LinkedHashMap<String, String>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                    return size() > MAX_STORAGE_CACHE_ENTRIES;
+                }
+            });
     private final PluginNetworkOperations network =
-            new PluginNetworkOperations(4, "qplayer-plugin-net");
+            new PluginNetworkOperations(8, "qplayer-plugin-net");
+    private final PluginNetworkOperations downloads =
+            new PluginNetworkOperations(2, "qplayer-plugin-dl", network.httpClient());
     private final Path storageRoot;
     private final PluginCredentialVault credentials;
     private final Gson gson = new Gson();
@@ -112,12 +150,20 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
         policies.put(manifest.id, manifest);
         // A new or updated manifest carries a different domain grant, so nothing
         // decided under the old one may survive.
+        policyEpoch.incrementAndGet();
         urlGrants.clear();
+        urlGrantOrder.clear();
     }
 
     @Override public void unregister(String pluginId) {
         policies.remove(pluginId);
+        policyEpoch.incrementAndGet();
         urlGrants.clear();
+        urlGrantOrder.clear();
+        String prefix = pluginId + '\0';
+        synchronized (storageCache) {
+            storageCache.keySet().removeIf(k -> k.startsWith(prefix));
+        }
         AppBridge bridge = appBridge;
         if (bridge != null) bridge.unavailable(pluginId);
     }
@@ -141,29 +187,30 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
      * changes, so a re-registered plugin re-screens from scratch.
      */
     public boolean allowsReturnedUrl(String pluginId, String url) {
+        if (url == null || url.isEmpty() || url.length() > MAX_URL_CHARS) return false;
         PluginManifest manifest = policies.get(pluginId);
         if (manifest == null) return false;
-        String host;
-        boolean clearText;
+        final URI uri;
         try {
-            URI uri = URI.create(url);
-            host = uri.getHost();
-            clearText = "http".equalsIgnoreCase(uri.getScheme());
+            uri = URI.create(url);
         } catch (RuntimeException malformed) {
             return false;
         }
+        String host = uri.getHost();
+        String scheme = uri.getScheme();
         if (host == null) return false;
-        String scheme = URI.create(url).getScheme();
-        if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) return false;
+        boolean clearText = "http".equalsIgnoreCase(scheme);
+        if (!clearText && !"https".equalsIgnoreCase(scheme)) return false;
         // Scheme is part of the key: http and https on the same host are different
         // answers, since clear text needs its own permission.
         String key = pluginId + "|" + (clearText ? "http" : "https")
                 + "|" + host.toLowerCase(Locale.ROOT);
         Boolean cached = urlGrants.get(key);
         if (cached != null) return cached;
+        long epoch = policyEpoch.get();
         boolean allowed;
         try {
-            validateNetworkUrl(manifest, url);
+            validateNetworkUri(manifest, uri, true);
             allowed = true;
         } catch (IOException transientFailure) {
             // Resolution/transport failure is not a grant decision. Retry after
@@ -172,10 +219,22 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
         } catch (SecurityException | IllegalArgumentException denied) {
             allowed = false;
         }
-        // A pathological response could otherwise name an unbounded set of hosts.
-        if (urlGrants.size() >= MAX_URL_GRANT_ENTRIES) urlGrants.clear();
-        urlGrants.put(key, allowed);
+        if (policyEpoch.get() == epoch) {
+            // A pathological response could otherwise name an unbounded set of hosts.
+            putUrlGrant(key, allowed);
+        }
         return allowed;
+    }
+
+    private void putUrlGrant(String key, boolean allowed) {
+        while (urlGrants.size() >= MAX_URL_GRANT_ENTRIES) {
+            String evicted = urlGrantOrder.poll();
+            if (evicted == null) break;
+            urlGrants.remove(evicted);
+        }
+        if (urlGrants.put(key, allowed) == null) {
+            urlGrantOrder.offer(key);
+        }
     }
 
     /**
@@ -195,7 +254,7 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
         int sep = url.indexOf("://");
         if (sep <= 0 || sep > 32) return "";
         String scheme = url.substring(0, sep).toLowerCase(Locale.ROOT);
-        if (!scheme.matches("[a-z][a-z0-9+.-]{0,31}")) return "";
+        if (!LOGIN_SCHEME_PATTERN.matcher(scheme).matches()) return "";
         if ("http".equals(scheme) || "file".equals(scheme) || "content".equals(scheme)
                 || "intent".equals(scheme) || "package".equals(scheme)
                 || "javascript".equals(scheme) || "data".equals(scheme)
@@ -255,7 +314,7 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
         final int timeout = Math.max(1_000, Math.min(120_000, timeoutMs));
         final Map<String, String> safeHeaders = headers != null
                 ? new LinkedHashMap<>(headers) : Collections.<String, String>emptyMap();
-        return network.submit(() -> {
+        return downloads.submit(() -> {
             downloadFile(manifest, url, safeHeaders, target, limit, timeout,
                     followPlaybackRedirects);
             return Boolean.TRUE;
@@ -276,8 +335,12 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
                 case "storage.put":
                     storagePut(pluginId, string(args, "key"), args.get("value"));
                     return completed(Boolean.TRUE);
-                case "storage.delete":
-                    return completed(Files.deleteIfExists(storagePath(pluginId, string(args, "key"))));
+                case "storage.delete": {
+                    String delKey = string(args, "key");
+                    boolean deleted = Files.deleteIfExists(storagePath(pluginId, delKey));
+                    storageCache.put(pluginId + '\0' + delKey, STORAGE_MISSING);
+                    return completed(deleted);
+                }
                 case "credentials.get":
                     return completed(readCredential(pluginId, string(args, "key")));
                 case "credentials.put":
@@ -325,8 +388,19 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
 
     private Object storageGet(String pluginId, String key) throws IOException {
         Path file = storagePath(pluginId, key);
-        if (!Files.isRegularFile(file)) return null;
-        StoredValue stored = gson.fromJson(StorageFiles.readUtf8(file), StoredValue.class);
+        String cacheKey = pluginId + '\0' + key;
+        String raw = storageCache.get(cacheKey);
+        if (raw == null) {
+            if (!Files.isRegularFile(file)) {
+                storageCache.put(cacheKey, STORAGE_MISSING);
+                return null;
+            }
+            raw = StorageFiles.readUtf8(file);
+            storageCache.put(cacheKey, raw);
+        } else if (raw.isEmpty()) {
+            return null;
+        }
+        StoredValue stored = gson.fromJson(raw, StoredValue.class);
         if (stored == null || !key.equals(stored.key)) throw new IOException("plugin storage namespace mismatch");
         return stored.value;
     }
@@ -336,14 +410,16 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
         stored.key = key;
         stored.value = value;
         String json = gson.toJson(stored);
-        if (json.getBytes(StandardCharsets.UTF_8).length > MAX_STORAGE_BYTES) {
+        byte[] utf8 = json.getBytes(StandardCharsets.UTF_8);
+        if (utf8.length > MAX_STORAGE_BYTES) {
             throw new IOException("plugin storage value is too large");
         }
-        StorageFiles.writeUtf8Atomic(storagePath(pluginId, key), json);
+        StorageFiles.writeBytesAtomic(storagePath(pluginId, key), utf8);
+        storageCache.put(pluginId + '\0' + key, json);
     }
 
     private Path storagePath(String pluginId, String key) {
-        if (key == null || !key.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")) {
+        if (key == null || !STORAGE_KEY_PATTERN.matcher(key).matches()) {
             throw new IllegalArgumentException("invalid storage key");
         }
         Path pluginRoot = storageRoot.resolve(pluginId).normalize();
@@ -366,16 +442,15 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
         String current = string(args, "url");
         String method = args.containsKey("method")
                 ? string(args, "method").toUpperCase(Locale.ROOT) : "GET";
-        Set<String> methods = new LinkedHashSet<>(manifest.networkMethods);
-        if (methods.isEmpty()) {
-            methods.add("GET");
-            methods.add("POST");
+        Outgoing outgoing = outgoing(args);
+        byte[] body = outgoing.body;
+        if (body != null && body.length > 0 && "GET".equals(method)) {
+            method = "POST";
         }
+        Set<String> methods = manifest.effectiveNetworkMethods();
         if (!methods.contains(method)) throw new SecurityException("HTTP method is not declared: " + method);
         int timeout = number(args.get("timeoutMs"), 10_000);
         timeout = Math.max(1_000, Math.min(30_000, timeout));
-        Outgoing outgoing = outgoing(args);
-        byte[] body = outgoing.body;
         Map<String, String> requestHeaders = stringMap(args.get("headers"));
         if (outgoing.contentType != null && !hasHeader(requestHeaders, "Content-Type")) {
             requestHeaders.put("Content-Type", outgoing.contentType);
@@ -399,7 +474,7 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
                 int status = response.code();
                 collectSetCookies(response, setCookies);
                 String location = response.header("Location");
-                if (status >= 300 && status < 400 && followRedirects) {
+                if (isRedirectStatus(status) && followRedirects) {
                     if (isPtloginHandoff(url, location)) {
                         return ptloginHandoffResult(status, current, location, setCookies,
                                 response, Boolean.TRUE.equals(args.get("includeBase64")));
@@ -407,26 +482,34 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
                     if (location == null || redirect == MAX_REDIRECTS) {
                         throw new IOException("HTTP redirect limit reached");
                     }
-                    current = new URL(url, location).toString();
+                    URL nextUrl = new URL(url, location);
+                    requestHeaders = stripRedirectHeaders(requestHeaders, url, nextUrl);
+                    current = nextUrl.toString();
                     if (status == 303 || ((status == 301 || status == 302) && "POST".equals(method))) {
                         method = "GET";
                         body = null;
+                        removeHeaderIgnoreCase(requestHeaders, "Content-Type");
                         if (!methods.contains(method)) {
                             throw new SecurityException("redirected HTTP method is not declared: " + method);
                         }
                     }
                     continue;
                 }
-                byte[] bytes = readLimited(response.body().byteStream(), MAX_HTTP_BYTES);
+                long contentLength = response.body().contentLength();
+                if (contentLength > MAX_HTTP_BYTES) {
+                    throw new IOException("plugin HTTP response is too large");
+                }
                 boolean decoded = hostNegotiatedGzip
                         && "gzip".equalsIgnoreCase(trimmed(response.header("Content-Encoding")));
-                if (decoded) bytes = gunzipLimited(bytes, MAX_HTTP_BYTES);
+                ExposedByteArrayOutputStream bodyStream = decoded
+                        ? readMaybeGzipLimitedStream(response.body().byteStream(), MAX_HTTP_BYTES, contentLength)
+                        : readLimitedStream(response.body().byteStream(), MAX_HTTP_BYTES, contentLength);
                 Map<String, Object> result = new LinkedHashMap<>();
                 result.put("status", status);
                 result.put("finalUrl", current);
-                result.put("body", new String(bytes, StandardCharsets.UTF_8));
+                result.put("body", bodyStream.toUtf8String());
                 if (Boolean.TRUE.equals(args.get("includeBase64"))) {
-                    result.put("bodyBase64", Base64.getEncoder().encodeToString(bytes));
+                    result.put("bodyBase64", bodyStream.toBase64String());
                 }
                 Map<String, String> responseHeaders = new LinkedHashMap<>();
                 for (Map.Entry<String, List<String>> header : response.headers().toMultimap().entrySet()) {
@@ -441,6 +524,70 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
             }
         }
         throw new IOException("HTTP request failed");
+    }
+
+    private static boolean isRedirectStatus(int status) {
+        return status == 301 || status == 302 || status == 303
+                || status == 307 || status == 308;
+    }
+
+    private static boolean sameOrigin(URL from, URL to) {
+        String fromScheme = from.getProtocol();
+        String toScheme = to.getProtocol();
+        String fromHost = from.getHost();
+        String toHost = to.getHost();
+        return fromScheme != null && fromScheme.equalsIgnoreCase(toScheme)
+                && fromHost != null && fromHost.equalsIgnoreCase(toHost)
+                && effectivePort(from) == effectivePort(to);
+    }
+
+    private static int effectivePort(URL url) {
+        int port = url.getPort();
+        if (port >= 0) return port;
+        if ("https".equalsIgnoreCase(url.getProtocol())) return 443;
+        if ("http".equalsIgnoreCase(url.getProtocol())) return 80;
+        return url.getDefaultPort();
+    }
+
+    private static Map<String, String> stripRedirectHeaders(Map<String, String> headers,
+                                                            URL from, URL to) {
+        if (headers.isEmpty()) return headers;
+        boolean crossOrigin = !sameOrigin(from, to);
+        boolean schemeDowngrade = "https".equalsIgnoreCase(from.getProtocol())
+                && !"https".equalsIgnoreCase(to.getProtocol());
+        if (!crossOrigin && !schemeDowngrade) return headers;
+        boolean needsCopy = false;
+        for (String key : headers.keySet()) {
+            if (shouldStripOnRedirect(key, crossOrigin, schemeDowngrade)) {
+                needsCopy = true;
+                break;
+            }
+        }
+        if (!needsCopy) return headers;
+        Map<String, String> filtered = new LinkedHashMap<>(headers.size());
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            if (!shouldStripOnRedirect(entry.getKey(), crossOrigin, schemeDowngrade)) {
+                filtered.put(entry.getKey(), entry.getValue());
+            }
+        }
+        return filtered;
+    }
+
+    private static boolean shouldStripOnRedirect(String name, boolean crossOrigin,
+                                                 boolean schemeDowngrade) {
+        if (crossOrigin && ("Authorization".equalsIgnoreCase(name)
+                || "Proxy-Authorization".equalsIgnoreCase(name)
+                || "Cookie".equalsIgnoreCase(name))) {
+            return true;
+        }
+        return schemeDowngrade && "Cookie".equalsIgnoreCase(name);
+    }
+
+    private static void removeHeaderIgnoreCase(Map<String, String> headers, String name) {
+        if (headers.isEmpty()) return;
+        for (Iterator<String> it = headers.keySet().iterator(); it.hasNext(); ) {
+            if (name.equalsIgnoreCase(it.next())) it.remove();
+        }
     }
 
     /** ptlogin QR success is a 302 whose Location is the next login hop.
@@ -495,20 +642,25 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
                                 Map<String, String> headers, long limit, int timeout)
             throws IOException {
         String current = initial;
+        Map<String, String> currentHeaders = headers;
         for (int redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
             URL url = validateNetworkUrl(manifest, current);
-            try (Response response = network.execute(url, "GET", headers, null, timeout, timeout)) {
+            try (Response response = network.execute(url, "GET", currentHeaders, null, timeout, timeout)) {
                 int status = response.code();
-                if (status >= 300 && status < 400) {
+                if (isRedirectStatus(status)) {
                     String location = response.header("Location");
                     if (location == null || redirect == MAX_REDIRECTS) {
                         throw new IOException("HTTP redirect limit reached");
                     }
-                    current = new URL(url, location).toString();
+                    URL nextUrl = new URL(url, location);
+                    currentHeaders = stripRedirectHeaders(currentHeaders, url, nextUrl);
+                    current = nextUrl.toString();
                     continue;
                 }
-                if (status >= 400) throw new IOException("HTTP " + status);
-                return readLimited(response.body().byteStream(), limit);
+                if (status < 200 || status >= 300) throw new IOException("HTTP " + status);
+                long contentLength = response.body().contentLength();
+                if (contentLength > limit) throw new IOException("plugin HTTP response is too large");
+                return readLimited(response.body().byteStream(), limit, contentLength);
             }
         }
         throw new IOException("HTTP request failed");
@@ -519,6 +671,7 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
                               long limit, int timeout,
                               boolean followPlaybackRedirects) throws IOException {
         String current = initial;
+        Map<String, String> currentHeaders = headers;
         Path normalized = target.toAbsolutePath().normalize();
         Path parent = normalized.getParent();
         if (parent == null) throw new IOException("download target has no parent");
@@ -528,33 +681,35 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
             for (int redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
                 boolean enforceDomain = !followPlaybackRedirects || redirect == 0;
                 URL url = validateNetworkUrl(manifest, current, enforceDomain);
-                try (Response response = network.execute(url, "GET", headers, null, timeout, timeout)) {
+                try (Response response = downloads.execute(url, "GET", currentHeaders, null, timeout, timeout)) {
                     int status = response.code();
-                    if (status >= 300 && status < 400) {
+                    if (isRedirectStatus(status)) {
                         String location = response.header("Location");
                         if (location == null || redirect == MAX_REDIRECTS) {
                             throw new IOException("HTTP redirect limit reached");
                         }
-                        current = new URL(url, location).toString();
+                        URL nextUrl = new URL(url, location);
+                        currentHeaders = stripRedirectHeaders(currentHeaders, url, nextUrl);
+                        current = nextUrl.toString();
                         continue;
                     }
-                    if (status >= 400) throw new IOException("HTTP " + status);
+                    if (status < 200 || status >= 300) throw new IOException("HTTP " + status);
                     if (response.body().contentLength() > limit) {
                         throw new IOException("plugin download exceeds size limit");
                     }
                     try (InputStream input = response.body().byteStream();
-                         OutputStream output = Files.newOutputStream(pending)) {
+                         OutputStream output = new java.io.FileOutputStream(pending.toFile())) {
                         byte[] buffer = new byte[32 * 1024];
                         long total = 0L;
                         int count;
                         while ((count = input.read(buffer)) >= 0) {
                             total += count;
                             if (total > limit) throw new IOException("plugin download exceeds size limit");
-                            network.checkCancelled();
+                            downloads.checkCancelled();
                             output.write(buffer, 0, count);
                         }
                     }
-                    network.checkCancelled();
+                    downloads.checkCancelled();
                     StorageFiles.replace(pending, normalized);
                     return;
                 }
@@ -576,7 +731,7 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
         }
     }
 
-    private static URL validateNetworkUrl(PluginManifest manifest, String raw) throws IOException {
+    private URL validateNetworkUrl(PluginManifest manifest, String raw) throws IOException {
         return validateNetworkUrl(manifest, raw, true);
     }
 
@@ -588,6 +743,11 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
         final URI uri;
         try { uri = URI.create(raw); }
         catch (IllegalArgumentException error) { throw new IOException("invalid plugin URL", error); }
+        return validateNetworkUri(manifest, uri, enforceDomainGrant);
+    }
+
+    private static URL validateNetworkUri(PluginManifest manifest, URI uri,
+                                          boolean enforceDomainGrant) throws IOException {
         String scheme = uri.getScheme();
         String host = uri.getHost();
         if (host == null || !("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))) {
@@ -597,46 +757,178 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
                 && !manifest.permissionSet().contains(PluginPermission.CLEAR_TEXT_NETWORK)) {
             throw new SecurityException("clear-text HTTP permission was not granted");
         }
+        String normalizedHost = host.toLowerCase(Locale.ROOT);
         if (enforceDomainGrant) {
-            String normalized = host.toLowerCase(Locale.ROOT);
             boolean allowed = false;
             for (String declared : manifest.networkDomains) {
                 String domain = declared.toLowerCase(Locale.ROOT);
                 if (domain.startsWith("*.")) {
                     String suffix = domain.substring(1);
-                    if (normalized.endsWith(suffix) && normalized.length() > suffix.length()) allowed = true;
-                } else if (normalized.equals(domain)) {
+                    if (normalizedHost.endsWith(suffix) && normalizedHost.length() > suffix.length()) {
+                        allowed = true;
+                        break;
+                    }
+                } else if (normalizedHost.equals(domain)) {
                     allowed = true;
+                    break;
                 }
             }
             if (!allowed) throw new SecurityException("network domain is not declared: " + host);
         }
-        // Screen the declared host's addresses so a plugin cannot aim a permitted
-        // name at the loopback/LAN services around it.
-        //
-        // Note this is resolve-then-connect: the transport performs its own
-        // lookup afterwards, so a hostile DNS server answering with a public address
-        // here and 127.0.0.1 there (classic rebinding) is not excluded by this check
-        // alone. What closes it in practice is TLS — the local service the second
-        // answer points at cannot present a valid certificate for the declared name,
-        // so the handshake fails before any body is read. That leaves plain HTTP as
-        // the only exposed shape, and reaching it already requires the separately
-        // declared, user-visible CLEAR_TEXT_NETWORK permission checked above.
-        // A request-specific pinned DNS resolver is not configured here.
         if (!manifest.permissionSet().contains(PluginPermission.LOCAL_NETWORK)) {
-            for (InetAddress address : InetAddress.getAllByName(host)) {
-                if (address.isAnyLocalAddress() || address.isLoopbackAddress()
-                        || address.isLinkLocalAddress() || address.isSiteLocalAddress()
-                        || address.isMulticastAddress()) {
-                    throw new SecurityException("private and local network addresses are blocked");
-                }
-            }
+            screenPublicHost(host, normalizedHost);
         }
         return uri.toURL();
     }
 
+    private static void screenPublicHost(String host, String normalizedHost) throws IOException {
+        long now = System.nanoTime();
+        DnsScreenEntry cached = getDnsScreenEntry(normalizedHost, now);
+        if (cached != null) {
+            if (cached.publicOk) return;
+            throw new IOException("cached DNS failure for " + host);
+        }
+        long started = now;
+        final InetAddress[] addresses;
+        try {
+            addresses = InetAddress.getAllByName(host);
+        } catch (IOException error) {
+            long elapsed = System.nanoTime() - started;
+            long ttl = elapsed >= DNS_SLOW_THRESHOLD_NS
+                    ? DNS_SLOW_FAIL_TTL_NS : DNS_FAST_FAIL_TTL_NS;
+            putDnsScreenEntry(normalizedHost, new DnsScreenEntry(false, System.nanoTime() + ttl));
+            throw error;
+        }
+        for (InetAddress address : addresses) {
+            if (isPrivateOrNonGlobalAddress(address)) {
+                removeDnsScreenEntry(normalizedHost);
+                throw new SecurityException("private and local network addresses are blocked");
+            }
+        }
+        putDnsScreenEntry(normalizedHost, new DnsScreenEntry(true, System.nanoTime() + DNS_OK_TTL_NS));
+    }
+
+    /** Block loopback, private, link-local, ULA, CGNAT, 0.0.0.0/8, multicast, and reserved ranges. */
+    public static boolean isPrivateOrNonGlobalAddress(InetAddress address) {
+        if (address == null) return true;
+        if (address.isAnyLocalAddress() || address.isLoopbackAddress()
+                || address.isLinkLocalAddress() || address.isSiteLocalAddress()
+                || address.isMulticastAddress()) {
+            return true;
+        }
+        byte[] raw = address.getAddress();
+        if (raw.length == 4) {
+            return isNonGlobalIpv4(raw, 0);
+        }
+        if (raw.length == 16) {
+            int b0 = raw[0] & 0xFF;
+            int b1 = raw[1] & 0xFF;
+            // RFC 4193 IPv6 Unique Local (fc00::/7)
+            if ((b0 & 0xFE) == 0xFC) return true;
+            // fe80::/10 link-local, fec0::/10 deprecated site-local, ff00::/8 multicast
+            if (b0 == 0xFE && (b1 & 0xC0) == 0x80) return true;
+            if (b0 == 0xFE && (b1 & 0xC0) == 0xC0) return true;
+            if (b0 == 0xFF) return true;
+            // 2001:db8::/32 documentation
+            if (b0 == 0x20 && b1 == 0x01 && (raw[2] & 0xFF) == 0x0D && (raw[3] & 0xFF) == 0xB8) return true;
+            // 100::/64 discard-only
+            if (b0 == 0x01 && b1 == 0x00 && hasZeroPrefix(raw, 2, 8)) return true;
+            // IPv4-compatible ::/96 and IPv4-mapped ::ffff:0:0/96
+            if (hasZeroPrefix(raw, 0, 10)
+                    && ((raw[10] == 0 && raw[11] == 0)
+                    || ((raw[10] & 0xFF) == 0xFF && (raw[11] & 0xFF) == 0xFF))) {
+                return isNonGlobalIpv4(raw, 12);
+            }
+            // NAT64 well-known prefix 64:ff9b::/96 and 64:ff9b:1::/48
+            if (b0 == 0x00 && b1 == 0x64 && (raw[2] & 0xFF) == 0xFF && (raw[3] & 0xFF) == 0x9B) {
+                if (hasZeroPrefix(raw, 4, 12)) return isNonGlobalIpv4(raw, 12);
+                if (raw[4] == 0 && raw[5] == 1) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasZeroPrefix(byte[] raw, int from, int to) {
+        for (int i = from; i < to; i++) {
+            if (raw[i] != 0) return false;
+        }
+        return true;
+    }
+
+    private static boolean isNonGlobalIpv4(byte[] raw, int off) {
+        int b0 = raw[off] & 0xFF;
+        int b1 = raw[off + 1] & 0xFF;
+        int b2 = raw[off + 2] & 0xFF;
+        if (b0 == 0 || b0 == 10 || b0 == 127 || b0 >= 224) return true;
+        if (b0 == 100 && (b1 & 0xC0) == 64) return true; // 100.64.0.0/10 CGNAT
+        if (b0 == 169 && b1 == 254) return true; // link-local
+        if (b0 == 172 && (b1 & 0xF0) == 16) return true; // 172.16.0.0/12
+        if (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2)) return true; // 192.0.0.0/24, TEST-NET-1
+        if (b0 == 192 && b1 == 168) return true; // 192.168.0.0/16
+        if (b0 == 198 && (b1 == 18 || b1 == 19)) return true; // benchmarking
+        if (b0 == 198 && b1 == 51 && b2 == 100) return true; // TEST-NET-2
+        return b0 == 203 && b1 == 0 && b2 == 113; // TEST-NET-3
+    }
+
+    static DnsScreenEntry getDnsScreenEntry(String key, long nowNs) {
+        synchronized (DNS_SCREEN_CACHE) {
+            DnsScreenEntry entry = DNS_SCREEN_CACHE.get(key);
+            if (entry == null) return null;
+            if (entry.expiresAtNs - nowNs <= 0L) {
+                DNS_SCREEN_CACHE.remove(key);
+                return null;
+            }
+            return entry;
+        }
+    }
+
+    static void removeDnsScreenEntry(String key) {
+        synchronized (DNS_SCREEN_CACHE) {
+            DNS_SCREEN_CACHE.remove(key);
+        }
+    }
+
+    static void clearDnsScreenCache() {
+        synchronized (DNS_SCREEN_CACHE) {
+            DNS_SCREEN_CACHE.clear();
+        }
+    }
+
+    static void putDnsScreenEntry(String key, DnsScreenEntry entry) {
+        long now = System.nanoTime();
+        synchronized (DNS_SCREEN_CACHE) {
+            if (DNS_SCREEN_CACHE.size() >= MAX_DNS_SCREEN_ENTRIES) {
+                DNS_SCREEN_CACHE.entrySet().removeIf(e -> e.getValue().expiresAtNs - now <= 0L);
+            }
+            DNS_SCREEN_CACHE.put(key, entry);
+        }
+    }
+
+    static final class DnsScreenEntry {
+        final boolean publicOk;
+        final long expiresAtNs;
+        DnsScreenEntry(boolean publicOk, long expiresAtNs) {
+            this.publicOk = publicOk;
+            this.expiresAtNs = expiresAtNs;
+        }
+    }
+
     private static byte[] readLimited(InputStream input, long limit) throws IOException {
-        try (InputStream source = input; ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+        return readLimited(input, limit, -1L);
+    }
+
+    private static byte[] readLimited(InputStream input, long limit, long contentLengthHint) throws IOException {
+        return readLimitedStream(input, limit, contentLengthHint).toExactByteArray();
+    }
+
+    private static ExposedByteArrayOutputStream readLimitedStream(
+            InputStream input, long limit, long contentLengthHint) throws IOException {
+        int initialSize = contentLengthHint > 0L
+                ? (int) Math.min(Math.min(contentLengthHint, limit), 2 * 1024 * 1024L)
+                : 4096;
+        try (InputStream source = input) {
+            ExposedByteArrayOutputStream output =
+                    new ExposedByteArrayOutputStream(Math.max(256, initialSize));
             byte[] buffer = new byte[8192];
             long total = 0;
             int count;
@@ -645,7 +937,61 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
                 if (total > limit) throw new IOException("plugin HTTP response is too large");
                 output.write(buffer, 0, count);
             }
-            return output.toByteArray();
+            return output;
+        }
+    }
+
+    private static ExposedByteArrayOutputStream readMaybeGzipLimitedStream(
+            InputStream input, long limit, long compressedHint) throws IOException {
+        try (java.io.PushbackInputStream pb = new java.io.PushbackInputStream(
+                new BoundedInputStream(input, limit), 2)) {
+            int b0 = pb.read();
+            if (b0 < 0) return new ExposedByteArrayOutputStream(0);
+            int b1 = pb.read();
+            if (b1 < 0) {
+                ExposedByteArrayOutputStream single = new ExposedByteArrayOutputStream(1);
+                single.write(b0);
+                return single;
+            }
+            pb.unread(b1);
+            pb.unread(b0);
+            if ((b0 & 0xFF) == 0x1F && (b1 & 0xFF) == 0x8B) {
+                long inflatedHint = compressedHint > 0L ? Math.min(limit, compressedHint * 3L) : -1L;
+                try (GZIPInputStream gz = new GZIPInputStream(pb, 8192)) {
+                    return readLimitedStream(gz, limit, inflatedHint);
+                }
+            }
+            return readLimitedStream(pb, limit, compressedHint);
+        }
+    }
+
+    private static final class BoundedInputStream extends InputStream {
+        private final InputStream delegate;
+        private final long limit;
+        private long read;
+
+        BoundedInputStream(InputStream delegate, long limit) {
+            this.delegate = delegate;
+            this.limit = limit;
+        }
+
+        @Override public int read() throws IOException {
+            int v = delegate.read();
+            if (v >= 0 && ++read > limit) throw new IOException("plugin HTTP response is too large");
+            return v;
+        }
+
+        @Override public int read(byte[] b, int off, int len) throws IOException {
+            int n = delegate.read(b, off, len);
+            if (n > 0) {
+                read += n;
+                if (read > limit) throw new IOException("plugin HTTP response is too large");
+            }
+            return n;
+        }
+
+        @Override public void close() throws IOException {
+            delegate.close();
         }
     }
 
@@ -712,7 +1058,7 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
         }
         Map<?, ?> spec = (Map<?, ?>) raw;
         String boundary = "----QPlayerForm" + Long.toUnsignedString(System.nanoTime(), 16);
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ExposedByteArrayOutputStream headerPart = new ExposedByteArrayOutputStream(512);
         Object fields = spec.get("fields");
         if (fields instanceof Map) {
             Map<?, ?> map = (Map<?, ?>) fields;
@@ -725,42 +1071,55 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
                 if (value.length() > 4096) {
                     throw new IllegalArgumentException("multipart field is too large");
                 }
-                writeMultipartDisposition(out, boundary, name, null, null);
-                out.write(value.getBytes(StandardCharsets.UTF_8));
-                out.write(new byte[]{'\r', '\n'});
+                writeMultipartDisposition(headerPart, boundary, name, null, null);
+                headerPart.write(value.getBytes(StandardCharsets.UTF_8));
+                headerPart.write('\r');
+                headerPart.write('\n');
             }
         }
+        byte[] fileData = null;
         Object file = spec.get("file");
         if (file instanceof Map) {
             Map<?, ?> part = (Map<?, ?>) file;
             String name = multipartName(stringOr(part, "field", "file"));
             String filename = multipartFilename(stringOr(part, "filename", "upload.bin"));
             String mime = multipartMime(stringOr(part, "mimeType", "application/octet-stream"));
-            byte[] data;
             try {
-                data = Base64.getDecoder().decode(stringOr(part, "bodyBase64", ""));
+                fileData = Base64.getDecoder().decode(stringOr(part, "bodyBase64", ""));
             } catch (IllegalArgumentException malformed) {
                 throw new IllegalArgumentException("multipart file bodyBase64 is not valid base64", malformed);
             }
-            if (data.length == 0) {
+            if (fileData.length == 0) {
                 throw new IllegalArgumentException("multipart file is empty");
             }
-            if (data.length > MAX_HTTP_BYTES) {
+            if (fileData.length > MAX_HTTP_BYTES) {
                 throw new IOException("plugin HTTP request body is too large");
             }
-            writeMultipartDisposition(out, boundary, name, filename, mime);
-            out.write(data);
-            out.write(new byte[]{'\r', '\n'});
+            writeMultipartDisposition(headerPart, boundary, name, filename, mime);
         }
-        out.write(("--" + boundary + "--\r\n").getBytes(StandardCharsets.US_ASCII));
-        byte[] body = out.toByteArray();
-        if (body.length > MAX_HTTP_BYTES) {
+        byte[] closing = ("--" + boundary + "--\r\n").getBytes(StandardCharsets.US_ASCII);
+        int headerLen = headerPart.length();
+        long totalLen = (long) headerLen
+                + (fileData != null ? (long) fileData.length + 2L : 0L)
+                + closing.length;
+        if (totalLen > MAX_HTTP_BYTES) {
             throw new IOException("plugin HTTP request body is too large");
         }
+        byte[] body = new byte[(int) totalLen];
+        int offset = 0;
+        System.arraycopy(headerPart.rawBuffer(), 0, body, offset, headerLen);
+        offset += headerLen;
+        if (fileData != null) {
+            System.arraycopy(fileData, 0, body, offset, fileData.length);
+            offset += fileData.length;
+            body[offset++] = '\r';
+            body[offset++] = '\n';
+        }
+        System.arraycopy(closing, 0, body, offset, closing.length);
         return new Outgoing(body, "multipart/form-data; boundary=" + boundary);
     }
 
-    private static void writeMultipartDisposition(ByteArrayOutputStream out, String boundary,
+    private static void writeMultipartDisposition(ExposedByteArrayOutputStream out, String boundary,
                                                   String name, String filename, String mime)
             throws IOException {
         StringBuilder header = new StringBuilder();
@@ -785,7 +1144,7 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
     }
 
     private static String multipartName(String value) {
-        if (value == null || !value.matches("[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")) {
+        if (value == null || !MULTIPART_NAME_PATTERN.matcher(value).matches()) {
             throw new IllegalArgumentException("invalid multipart field name");
         }
         return value;
@@ -794,7 +1153,7 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
     private static String multipartFilename(String value) {
         int slash = Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'));
         String name = slash >= 0 ? value.substring(slash + 1) : value;
-        if (!name.matches("[A-Za-z0-9._-]{1,64}")) {
+        if (!MULTIPART_FILENAME_PATTERN.matcher(name).matches()) {
             name = "cover.bin";
         }
         return name;
@@ -802,7 +1161,7 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
 
     private static String multipartMime(String value) {
         String mime = value.toLowerCase(Locale.ROOT);
-        if (!mime.matches("^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$") || mime.length() > 64) {
+        if (!MULTIPART_MIME_PATTERN.matcher(mime).matches() || mime.length() > 64) {
             return "application/octet-stream";
         }
         return mime;
@@ -863,7 +1222,7 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
         for (Map.Entry<?, ?> item : ((Map<?, ?>) value).entrySet()) {
             String name = String.valueOf(item.getKey());
             String headerValue = String.valueOf(item.getValue());
-            if (!name.matches("[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}")
+            if (!HEADER_NAME_PATTERN.matcher(name).matches()
                     || headerValue.length() > MAX_HEADER_VALUE_CHARS
                     || headerValue.indexOf('\r') >= 0 || headerValue.indexOf('\n') >= 0) {
                 throw new IllegalArgumentException("invalid plugin HTTP header");
@@ -895,7 +1254,9 @@ public final class CorePluginHostApi implements PolicyAwarePluginHostApi, AutoCl
      * clean pending files; callers may then release cache-path leases.
      */
     public CompletableFuture<Void> cancelPendingOperations() {
-        return network.cancelPendingOperations();
+        return CompletableFuture.allOf(
+                network.cancelPendingOperations(),
+                downloads.cancelPendingOperations());
     }
 
     @Override public void close() {

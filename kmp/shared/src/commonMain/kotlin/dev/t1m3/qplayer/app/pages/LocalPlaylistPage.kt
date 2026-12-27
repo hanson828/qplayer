@@ -161,8 +161,7 @@ fun LocalPlaylistPage(host: PageHost, modifier: Modifier = Modifier) {
         val gutter = Ui.gutter(width)
         val heroHeight = heroHeaderHeight(width, heroSubtitle, heroMeta)
         val headerHeight = heroHeight + toolbarHeight
-        val contentY = with(density) { state.contentY.toDp() }
-        val progress = titleProgress(contentY, heroTitleBottom(width, heroSubtitle, heroMeta))
+        val titleBottom = heroTitleBottom(width, heroSubtitle, heroMeta)
 
         VirtualSongList(
             bridge = bridge,
@@ -252,11 +251,15 @@ fun LocalPlaylistPage(host: PageHost, modifier: Modifier = Modifier) {
                     }
                     if (showFilter) {
                         val fieldY = heroHeight + sourcesHeight + 8.dp
+                        val thresholdPx = with(density) { (fieldY - Ui.headerHeight + 4.dp).toPx() }
+                        val filterEnabled by remember(state, thresholdPx) {
+                            androidx.compose.runtime.derivedStateOf { state.contentY <= thresholdPx }
+                        }
                         FilterField(
                             bridge = bridge,
                             text = filterText,
                             onTextChange = { filterText = it },
-                            enabled = contentY <= fieldY - Ui.headerHeight + 4.dp,
+                            enabled = filterEnabled,
                             width = filterWidth(width),
                             modifier = Modifier.offset(gutter, fieldY),
                         )
@@ -285,7 +288,13 @@ fun LocalPlaylistPage(host: PageHost, modifier: Modifier = Modifier) {
 
         // Empty and no-match states sit under the header block, not over the hero.
         if (total == 0) {
-            Box(Modifier.offset(0.dp, headerHeight - contentY).fillMaxWidth().height(260.dp)) {
+            val headerHeightPx = with(density) { headerHeight.roundToPx() }
+            Box(
+                Modifier
+                    .offset { androidx.compose.ui.unit.IntOffset(0, headerHeightPx - state.contentY.toInt()) }
+                    .fillMaxWidth()
+                    .height(260.dp),
+            ) {
                 EmptyState(
                     icon = "queue_music",
                     title = bridge.text("playlist.local.tracksEmpty.title"),
@@ -295,9 +304,13 @@ fun LocalPlaylistPage(host: PageHost, modifier: Modifier = Modifier) {
             }
         }
         if (filterText.isNotEmpty() && filtered.isEmpty() && total > 0) {
+            val gutterPx = with(density) { gutter.roundToPx() }
+            val topBasePx = with(density) { (headerHeight + 24.dp).roundToPx() }
             NoMatchesText(
                 bridge,
-                Modifier.offset(gutter, headerHeight - contentY + 24.dp).width(width - gutter * 2),
+                Modifier
+                    .offset { androidx.compose.ui.unit.IntOffset(gutterPx, topBasePx - state.contentY.toInt()) }
+                    .width(width - gutter * 2),
             )
         }
 
@@ -336,8 +349,8 @@ fun LocalPlaylistPage(host: PageHost, modifier: Modifier = Modifier) {
             RouteHeader(
                 title = local.title.ifEmpty { bridge.text("detail.kind.localPlaylist") },
                 onBack = host::popPage,
-                titleOpacity = progress,
-                elevated = progress > 0.01f,
+                titleOpacityProvider = { titleProgress(with(density) { state.contentY.toDp() }, titleBottom) },
+                elevatedProvider = { titleProgress(with(density) { state.contentY.toDp() }, titleBottom) > 0.01f },
             ) {
                 if (total > 0 || selectMode) {
                     GlyphIconButton(
@@ -353,11 +366,20 @@ fun LocalPlaylistPage(host: PageHost, modifier: Modifier = Modifier) {
                     MiuixMenu(
                         expanded = overflowOpen,
                         onDismissRequest = { overflowOpen = false },
-                        entries = buildList {
+                        entries = if (!overflowOpen) emptyList() else buildList {
                             add(MenuEntry.Item(bridge.text("queue.tab.queue"), "queue_music") { host.openQueue() })
                             if (transferAvailable) {
                                 add(MenuEntry.Item(bridge.text("playlist.local.export"), "file_upload") {
                                     bridge.localPlaylist.requestLocalPlaylistExport(playlistId)
+                                })
+                            }
+                            if (all.isNotEmpty()) {
+                                add(MenuEntry.Item(bridge.text("playlist.local.copyTracklist"), "content_copy") {
+                                    val text = all.mapIndexed { idx, s ->
+                                        val tail = if (s.artist.isNotEmpty()) " - ${s.artist}" else ""
+                                        "${idx + 1}. ${s.title}$tail"
+                                    }.joinToString("\n")
+                                    bridge.system.copyText(text, bridge.text("toast.localPlaylist.copied", all.size))
                                 })
                             }
                             if (total > 1) {

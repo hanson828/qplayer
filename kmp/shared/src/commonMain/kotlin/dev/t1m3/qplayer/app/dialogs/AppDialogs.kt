@@ -25,6 +25,7 @@ fun AppDialogs(host: PageHost, open: AppDialog?, onDismiss: () -> Unit) {
     VolumeDialog(host, active = open == AppDialog.Volume, onDismiss = onDismiss)
     SleepTimerDialog(host, active = open == AppDialog.SleepTimer, onDismiss = onDismiss)
     SongArtistsDialog(host)
+    TrackInfoDialog(host)
     PluginDialogs(host)
     PluginDialog(host)
     DownloadQualityDialog(host)

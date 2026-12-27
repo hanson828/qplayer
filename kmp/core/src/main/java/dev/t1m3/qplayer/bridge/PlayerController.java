@@ -16,6 +16,8 @@ import dev.t1m3.qplayer.library.LibraryScanner;
 import dev.t1m3.qplayer.lyric.LyricExport;
 import dev.t1m3.qplayer.lyric.LyricLine;
 import dev.t1m3.qplayer.lyric.LyricParser;
+import dev.t1m3.qplayer.lyric.LyricTranslationCache;
+import dev.t1m3.qplayer.lyric.LyricTranslator;
 import dev.t1m3.qplayer.lyric.TtmlParser;
 import dev.t1m3.qplayer.lyric.LyricConfig;
 import dev.t1m3.qplayer.media.AccountProfile;
@@ -145,6 +147,13 @@ public final class PlayerController {
             Executors.newSingleThreadExecutor(
                     r -> {
                         Thread thread = new Thread(r, "qplayer-io");
+                        thread.setDaemon(true);
+                        return thread;
+                    });
+    private final ExecutorService translateWorker =
+            Executors.newSingleThreadExecutor(
+                    r -> {
+                        Thread thread = new Thread(r, "qplayer-translate");
                         thread.setDaemon(true);
                         return thread;
                     });
@@ -379,6 +388,16 @@ public final class PlayerController {
                     return size() > LYRIC_MEM_MAX;
                 }
             });
+    private final LyricTranslationCache lyricTranslationCache = new LyricTranslationCache();
+    private final LyricTranslator lyricTranslator = new LyricTranslator();
+    private final AtomicLong lyricTranslateGeneration = new AtomicLong();
+    private List<LyricLine> baseLyrics = Collections.emptyList();
+    private volatile boolean lyricAutoTranslate = false;
+    private volatile int lyricTranslateTarget = 0;
+    private volatile int lyricTranslateEngine = LyricTranslator.ENGINE_ONLINE;
+    private volatile String lyricTranslateAiBaseUrl = "https://api.openai.com/v1";
+    private volatile String lyricTranslateAiApiKey = "";
+    private volatile String lyricTranslateAiModel = "gpt-4o-mini";
 
     // True after loadQueue() restores a previous session's track — toggle() will
     // call playAt() instead of resume() so the URL is freshly resolved.
@@ -536,6 +555,14 @@ public final class PlayerController {
     public final Property<Boolean> lyricOffsetPanelOpen = new Property<>(false);
     /** Timing correction for the current song only, in milliseconds. */
     public final Property<Integer> lyricOffsetMs = new Property<>(0);
+    /** Whether lyric translations should be rendered across player surfaces. */
+    public final Property<Boolean> lyricTranslationVisible = new Property<>(Boolean.TRUE);
+    /** True while an on-demand or automatic translation request is in flight for the current song. */
+    public final Property<Boolean> lyricTranslating = new Property<>(Boolean.FALSE);
+    /** True when the current lyric lines carry either provider or translated sidecar lines. */
+    public final Property<Boolean> lyricHasTranslation = new Property<>(Boolean.FALSE);
+    /** True when the active translations came from {@link LyricTranslator} / its cache. */
+    public final Property<Boolean> lyricTranslatedByEngine = new Property<>(Boolean.FALSE);
     /** Immutable per-comment reply thread state published to UI bridges. */
     public static final class SongCommentRepliesBucket {
         public final List<SongComment> items;
@@ -560,6 +587,11 @@ public final class PlayerController {
     // --- Song comments ----------------------------------------------------
     public final Property<Boolean> songCommentsSupported = new Property<>(false);
     public final Property<Boolean> songCommentRepliesSupported = new Property<>(false);
+    public final Property<Boolean> songCommentPostSupported = new Property<>(false);
+    public final Property<Boolean> songCommentLikeSupported = new Property<>(false);
+    public final Property<Boolean> songCommentSubmitting = new Property<>(false);
+    private long songCommentSubmitToken = 0L;
+    public final Property<Integer> songCommentPostSeq = new Property<>(0);
     public final Property<Boolean> songCommentsPanelOpen = new Property<>(false);
     public final Property<Boolean> songCommentsLoading = new Property<>(false);
     public final Property<Boolean> songCommentsLoadingMore = new Property<>(false);
@@ -573,6 +605,14 @@ public final class PlayerController {
     public final Property<Map<String, SongCommentRepliesBucket>> songCommentReplies =
             new Property<>(Collections.<String, SongCommentRepliesBucket>emptyMap());
     private long songCommentsSeq;
+    /** Increments only when the top-level comment session resets (track switch, reload/sort change,
+     *  or background trim), never on top-level pagination ({@code append = true}), so in-flight
+     *  reply requests remain valid. */
+    private long songCommentsSessionSeq;
+    private long songCommentReplyNextSeq;
+    private final Map<String, Long> songCommentReplySeqs = new HashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String, CompletableFuture<String>> inFlightCommentAvatars =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private String songCommentsLoadedMediaId = "";
     private String songCommentsLoadedSort = "hot";
     private String songCommentsNextCursor = "";
@@ -1059,6 +1099,10 @@ public final class PlayerController {
                                         cancelFadeAtGain(1f);
                                         notifyPlayback();
                                     }));
+            // A permanent focus loss with the screen on (another app's video) is a real
+            // pause: keeping the intent made the UI show "playing" over silence and let
+            // ensurePlaying() restart the music on return (issue #185).
+            backend.setOnFocusLost(() -> onMain(() -> pauseIntent(false)));
             backend.setOnResumed(
                     () ->
                             onMain(
@@ -1098,6 +1142,7 @@ public final class PlayerController {
         mediaPlaylistCacheIndex.load();
 
         diskCache.loadActivelyCached();
+        ioWorker.submit(lyricTranslationCache::refreshCount);
         pluginManager.startEnabled();
         loadQueue();
         playbackHistoryStore.setOnChanged(() -> onMain(this::playbackHistoryResourcesChanged));
@@ -1107,7 +1152,7 @@ public final class PlayerController {
         // LocalPlaylistStore owns the old custom-playlist file migration.
         localPlaylistStore.load();
         publishLocalPlaylists();
-        saveLocalPlaylists();
+        if (localPlaylistStore.isDirty()) saveLocalPlaylists();
         myPlaylistOrderStore.load();
         librarySortMode.set(myPlaylistOrderStore.mode());
         legacySourceMigrationAvailable.set(detectLegacySourceMigration());
@@ -2109,69 +2154,80 @@ public final class PlayerController {
                 pluginHostApi.downloadReturnedFile(
                                 id.provider(), url, headers, java.nio.file.Paths.get(path),
                                 1024L * 1024L * 1024L, 120_000, true)
-                        .thenApplyAsync(ok -> {
-                            if (Boolean.TRUE.equals(ok)) saveDownloadedLyricsAndTags(id, track, path);
-                            return ok;
-                        }, ioWorker)
+                        .thenCompose(ok -> {
+                            if (!Boolean.TRUE.equals(ok)) {
+                                return CompletableFuture.completedFuture(Boolean.FALSE);
+                            }
+                            return saveDownloadedLyricsAndTagsAsync(id, track, path)
+                                    .thenApply(unused -> Boolean.TRUE);
+                        })
                         .whenComplete((ok, error) -> done.accept(error == null && Boolean.TRUE.equals(ok))));
     }
 
-    private void saveDownloadedLyricsAndTags(MediaId id, Track track, String path) {
-        LyricsPayload payload = loadLyricsForDownload(id);
-        try {
-            LyricExport.write(java.nio.file.Paths.get(path), payload);
-        } catch (RuntimeException error) {
-            Logger.warn("download lyrics failed for {}: {}", path, safeMessage(error));
-        }
-        try {
-            byte[] cover = loadCoverBytesForDownload(id, track);
-            metadataReader.writeTags(path,
-                    track.title != null ? track.title : "",
-                    track.artist != null ? track.artist : "",
-                    track.album != null ? track.album : "",
-                    cover, lyricText(payload));
-        } catch (Throwable error) {
-            Logger.warn("download tags failed for {}: {}", path, safeMessage(error));
-        }
-    }
-
-    private byte[] loadCoverBytesForDownload(MediaId id, Track track) {
-        if (track.coverBytes != null && track.coverBytes.length > 0) return track.coverBytes;
-        String url = track.coverUrl;
-        if (url == null || url.isEmpty()) return null;
-        String sized = trackCoverUrl(track, "1024");
-        String cached = diskCache.getImage(sized);
-        if (cached != null) {
-            byte[] data = readBytesFromFile(cached);
-            if (data != null && data.length > 0) return data;
-        }
-        try {
-            byte[] data = pluginHostApi.fetchReturnedBytes(id.provider(), sized,
-                    java.util.Collections.emptyMap(), 16L * 1024L * 1024L, 8_000)
-                    .get(12, java.util.concurrent.TimeUnit.SECONDS);
-            if (data != null && data.length > 0) {
-                String imgPath = diskCache.imagePath(sized);
-                if (imgPath != null) writeBytesToFile(data, imgPath);
-                return data;
+    private CompletableFuture<Void> saveDownloadedLyricsAndTagsAsync(MediaId id, Track track, String path) {
+        CompletableFuture<LyricsPayload> lyricsFuture = fetchLyricsForDownloadAsync(id);
+        CompletableFuture<byte[]> coverFuture = fetchCoverBytesForDownloadAsync(id, track);
+        return CompletableFuture.allOf(lyricsFuture, coverFuture).thenRunAsync(() -> {
+            LyricsPayload payload = lyricsFuture.getNow(null);
+            byte[] cover = coverFuture.getNow(null);
+            try {
+                LyricExport.write(java.nio.file.Paths.get(path), payload);
+            } catch (RuntimeException error) {
+                Logger.warn("download lyrics failed for {}: {}", path, safeMessage(error));
             }
-        } catch (Throwable error) {
-            Logger.warn("download cover fetch failed: {}", safeMessage(error));
-        }
-        return null;
+            try {
+                metadataReader.writeTags(path,
+                        track.title != null ? track.title : "",
+                        track.artist != null ? track.artist : "",
+                        track.album != null ? track.album : "",
+                        cover, lyricText(payload));
+            } catch (Throwable error) {
+                Logger.warn("download tags failed for {}: {}", path, safeMessage(error));
+            }
+        }, ioWorker);
     }
 
-    private LyricsPayload loadLyricsForDownload(MediaId id) {
-        if (!pluginHasCapability(id.provider(), ProviderCapability.LYRICS)) return null;
-        try {
-            return pluginProviders.lyrics(id)
-                    .get(12, java.util.concurrent.TimeUnit.SECONDS);
-        } catch (InterruptedException error) {
-            Thread.currentThread().interrupt();
+    private CompletableFuture<byte[]> fetchCoverBytesForDownloadAsync(MediaId id, Track track) {
+        if (track.coverBytes != null && track.coverBytes.length > 0) {
+            return CompletableFuture.completedFuture(track.coverBytes);
+        }
+        String url = track.coverUrl;
+        if (url == null || url.isEmpty()) return CompletableFuture.completedFuture(null);
+        String sized = trackCoverUrl(track, "1024");
+        return CompletableFuture.supplyAsync(() -> {
+            String cached = diskCache.getImage(sized);
+            if (cached != null) {
+                byte[] data = readBytesFromFile(cached);
+                if (data != null && data.length > 0) return data;
+            }
             return null;
-        } catch (Exception error) {
+        }, ioWorker).thenCompose(cachedData -> {
+            if (cachedData != null) return CompletableFuture.completedFuture(cachedData);
+            return pluginHostApi.fetchReturnedBytes(id.provider(), sized,
+                            java.util.Collections.emptyMap(), 16L * 1024L * 1024L, 8_000)
+                    .thenApplyAsync(data -> {
+                        if (data != null && data.length > 0) {
+                            String imgPath = diskCache.imagePath(sized);
+                            if (imgPath != null) writeBytesToFile(data, imgPath);
+                            return data;
+                        }
+                        return null;
+                    }, ioWorker)
+                    .exceptionally(error -> {
+                        Logger.warn("download cover fetch failed: {}", safeMessage(error));
+                        return null;
+                    });
+        });
+    }
+
+    private CompletableFuture<LyricsPayload> fetchLyricsForDownloadAsync(MediaId id) {
+        if (!pluginHasCapability(id.provider(), ProviderCapability.LYRICS)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return pluginProviders.lyrics(id).exceptionally(error -> {
             Logger.warn("download lyric fetch failed: {}", safeMessage(error));
             return null;
-        }
+        });
     }
 
     static String lyricText(LyricsPayload payload) {
@@ -3135,12 +3191,22 @@ public final class PlayerController {
         }
     }
 
-    /** Network policy for remote resources the UI loads (images): a URL is accepted only if at
-     *  least one active source plugin declared it. */
-    public boolean allowRemoteResource(String url) {
-        synchronized (ControllerLock.MONITOR) {
-            return pluginHostApi.allowsAnyReturnedUrl(url);
+    /** Copy arbitrary text to the platform clipboard and optionally announce it with a toast. */
+    public void copyText(String text, String toastMessage) {
+        if (text == null || text.isEmpty()) return;
+        java.util.function.Consumer<String> sink = clipboard;
+        if (sink != null) {
+            sink.accept(text);
+            if (toastMessage != null && !toastMessage.isEmpty()) {
+                showToast(toastMessage);
+            }
         }
+    }
+
+    /** Network policy for remote resources the UI loads (images): a URL is accepted only if at
+     *  least one active source plugin declared it. Thread-safe without holding ControllerLock. */
+    public boolean allowRemoteResource(String url) {
+        return pluginHostApi.allowsAnyReturnedUrl(url);
     }
 
     @FunctionalInterface
@@ -3463,9 +3529,7 @@ public final class PlayerController {
     /** Drain queued UI mutations, refresh the play head + log. Call once per frame. */
     public void pump() {
         synchronized (ControllerLock.MONITOR) {
-            synchronized (ControllerLock.MONITOR) {
-                pumpLocked();
-            }
+            pumpLocked();
         }
     }
 
@@ -3690,6 +3754,11 @@ public final class PlayerController {
 
     /** Show the cover as soon as the outgoing track's lyrics stop applying. */
     void clearLyricsPending() {
+        baseLyrics = Collections.emptyList();
+        lyricTranslateGeneration.incrementAndGet();
+        lyricTranslating.set(false);
+        lyricHasTranslation.set(false);
+        lyricTranslatedByEngine.set(false);
         lyrics.set(Collections.emptyList());
         lyricIndex.set(-1);
         lyricsCoverOnly.set(true);
@@ -3698,7 +3767,62 @@ public final class PlayerController {
 
     /** Publish a new lyric list and derive {@link #lyricsCoverOnly}. */
     private void applyLyrics(List<LyricLine> ly) {
+        List<LyricLine> normalized = ly != null ? ly : Collections.emptyList();
+        baseLyrics = normalized;
+        final long gen = lyricTranslateGeneration.incrementAndGet();
+        lyricTranslating.set(false);
+
+        if (LyricTranslator.hasTranslations(normalized)) {
+            publishLyricLines(normalized, true, false);
+            return;
+        }
+        if (normalized.isEmpty()) {
+            publishLyricLines(Collections.emptyList(), false, false);
+            return;
+        }
+
+        final String sig = LyricTranslator.lyricsSignature(normalized);
+        final String targetLang = LyricTranslator.resolveTargetLanguage(lyricTranslateTarget);
+        Map<String, String> memHit = !sig.isEmpty() ? lyricTranslationCache.peekMemory(sig, targetLang) : null;
+        if (memHit != null && !memHit.isEmpty()) {
+            publishLyricLines(LyricTranslator.copyLinesWithTranslations(normalized, memHit, false), true, true);
+            return;
+        }
+
+        publishLyricLines(normalized, false, false);
+        if (sig.isEmpty()) return;
+
+        final Track cur = playbackSession.current();
+        final boolean autoEnabled = lyricAutoTranslate && Boolean.TRUE.equals(lyricTranslationVisible.peek());
+        final int priorityLine = Math.max(0, lyricIndex.peek() != null ? lyricIndex.peek() : 0);
+        final String title = cur != null ? cur.title : "";
+        final String artist = cur != null ? cur.artist : "";
+        final LyricTranslator.Config config = currentTranslateConfig(targetLang);
+        submitTranslateTask(() -> {
+            if (lyricTranslateGeneration.get() != gen) return;
+            Map<String, String> diskHit = lyricTranslationCache.get(sig, targetLang);
+            if (diskHit != null && !diskHit.isEmpty()) {
+                onMain(() -> {
+                    if (lyricTranslateGeneration.get() != gen || !isCurrentTrack(cur)) return;
+                    publishLyricLines(
+                            LyricTranslator.copyLinesWithTranslations(normalized, diskHit, false),
+                            true,
+                            true);
+                });
+                return;
+            }
+            if (!autoEnabled || !LyricTranslator.needsAutoTranslation(normalized, targetLang)) {
+                return;
+            }
+            executeLyricTranslationTask(
+                    gen, cur, normalized, sig, title, artist, config, priorityLine, false, false);
+        });
+    }
+
+    private void publishLyricLines(List<LyricLine> ly, boolean hasTranslation, boolean byEngine) {
         lyrics.set(ly);
+        lyricHasTranslation.set(hasTranslation);
+        lyricTranslatedByEngine.set(byEngine);
         lyricsCoverOnly.set(computeCoverOnly(ly));
         // Sync the highlighted line to wherever the transport already sits. Normally
         // redundant — pump() re-derives lyricIndex from backend.position() every ~200ms
@@ -3712,6 +3836,109 @@ public final class PlayerController {
         // never sees a wake. Compact hosts (overlay) read peek() immediately;
         // the full lyric page still needs a frame to re-feed LyricRenderer.
         wakeRenderer();
+    }
+
+    private boolean submitTranslateTask(Runnable task) {
+        if (appShuttingDown || translateWorker.isShutdown()) return false;
+        try {
+            translateWorker.submit(task);
+            return true;
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            return false;
+        }
+    }
+
+    private LyricTranslator.Config currentTranslateConfig(String targetLang) {
+        return new LyricTranslator.Config(
+                lyricTranslateEngine,
+                targetLang,
+                lyricTranslateAiBaseUrl,
+                lyricTranslateAiApiKey,
+                lyricTranslateAiModel);
+    }
+
+    private void executeLyricTranslationTask(
+            long gen,
+            Track track,
+            List<LyricLine> sourceLines,
+            String signature,
+            String title,
+            String artist,
+            LyricTranslator.Config config,
+            int priorityLine,
+            boolean overwriteExisting,
+            boolean interactiveFeedback) {
+        if (lyricTranslateGeneration.get() != gen) return;
+        onMain(() -> {
+            if (lyricTranslateGeneration.get() == gen) lyricTranslating.set(true);
+        });
+        try {
+            Map<String, String> translated = lyricTranslator.translate(
+                    sourceLines,
+                    title,
+                    artist,
+                    config,
+                    () -> lyricTranslateGeneration.get() != gen,
+                    priorityLine,
+                    partial -> {
+                        if (partial == null || partial.isEmpty() || lyricTranslateGeneration.get() != gen) {
+                            return;
+                        }
+                        onMain(() -> {
+                            if (lyricTranslateGeneration.get() != gen || !isCurrentTrack(track)) return;
+                            List<LyricLine> merged = LyricTranslator.copyLinesWithTranslations(
+                                    sourceLines, partial, overwriteExisting);
+                            publishLyricLines(merged, LyricTranslator.hasTranslations(merged), true);
+                        });
+                    });
+            if (lyricTranslateGeneration.get() != gen) return;
+            if (translated.isEmpty()) {
+                if (interactiveFeedback) showToast(I18n.tr("toast.lyricTranslate.failed"));
+                return;
+            }
+            int expectedLines = LyricTranslator.countTranslatableLines(sourceLines, config.targetLang);
+            boolean completeEnough = expectedLines > 0
+                    && (translated.size() >= expectedLines
+                    || translated.size() * 100L >= expectedLines * 85L);
+            if (completeEnough) {
+                String engineTag = config.engine == LyricTranslator.ENGINE_AI ? "ai" : "online";
+                lyricTranslationCache.put(signature, config.targetLang, engineTag, translated);
+            }
+            onMain(() -> {
+                if (lyricTranslateGeneration.get() != gen || !isCurrentTrack(track)) return;
+                List<LyricLine> merged = LyricTranslator.copyLinesWithTranslations(
+                        sourceLines, translated, overwriteExisting);
+                boolean hasAny = LyricTranslator.hasTranslations(merged);
+                publishLyricLines(merged, hasAny, hasAny);
+                if (interactiveFeedback) {
+                    showToast(I18n.tr(hasAny && completeEnough
+                            ? "toast.lyricTranslate.done"
+                            : "toast.lyricTranslate.failed"));
+                }
+            });
+        } catch (LyricTranslator.TranslationException error) {
+            if (error.code == LyricTranslator.TranslationException.Code.CANCELLED
+                    || lyricTranslateGeneration.get() != gen) {
+                return;
+            }
+            Logger.warn("Lyric translation failed ({}): {}", error.code, safeMessage(error));
+            if (interactiveFeedback) {
+                if (error.code == LyricTranslator.TranslationException.Code.MISSING_API_KEY) {
+                    showToast(I18n.tr("toast.lyricTranslate.missingKey"));
+                } else if (error.code == LyricTranslator.TranslationException.Code.INVALID_BASE_URL) {
+                    showToast(I18n.tr("toast.lyricTranslate.invalidUrl"));
+                } else {
+                    showToast(I18n.tr("toast.lyricTranslate.failed"));
+                }
+            }
+        } catch (Throwable error) {
+            Logger.warn("Lyric translation failed unexpectedly: {}", safeMessage(error));
+            if (interactiveFeedback) showToast(I18n.tr("toast.lyricTranslate.failed"));
+        } finally {
+            onMain(() -> {
+                if (lyricTranslateGeneration.get() == gen) lyricTranslating.set(false);
+            });
+        }
     }
 
     /** Cover-only when there are no lyrics, or an instrumental marker ("纯音乐") with
@@ -3885,10 +4112,17 @@ public final class PlayerController {
                 && providerForMediaHas(nextId, ProviderCapability.SONG_COMMENTS);
         boolean repliesSupported = !nextId.isEmpty()
                 && providerForMediaHas(nextId, ProviderCapability.SONG_COMMENT_REPLIES);
+        boolean postSupported = !nextId.isEmpty()
+                && providerForMediaHas(nextId, ProviderCapability.SONG_COMMENT_POST);
+        boolean likeSupported = !nextId.isEmpty()
+                && providerForMediaHas(nextId, ProviderCapability.SONG_COMMENT_LIKE);
         songCommentsSupported.set(supported);
         songCommentRepliesSupported.set(repliesSupported);
+        songCommentPostSupported.set(postSupported);
+        songCommentLikeSupported.set(likeSupported);
         if (!Objects.equals(songCommentsLoadedMediaId, nextId)) {
             songCommentsSeq++;
+            resetSongCommentRepliesSession();
             songCommentsLoadedMediaId = nextId;
             songCommentsLoadedSort = "hot";
             songCommentsNextCursor = "";
@@ -3896,11 +4130,12 @@ public final class PlayerController {
             songCommentsSupportsLatest.set(true);
             songCommentsLoading.set(false);
             songCommentsLoadingMore.set(false);
+            songCommentSubmitToken++;
+            songCommentSubmitting.set(false);
             songCommentsError.set("");
             songCommentsTotal.set(-1L);
             songCommentsHasMore.set(false);
             songComments.set(Collections.<SongComment>emptyList());
-            songCommentReplies.set(Collections.<String, SongCommentRepliesBucket>emptyMap());
         }
         if (!supported && Boolean.TRUE.equals(songCommentsPanelOpen.peek())) {
             songCommentsPanelOpen.set(false);
@@ -3935,13 +4170,13 @@ public final class PlayerController {
         if (append) {
             songCommentsLoadingMore.set(true);
         } else {
+            resetSongCommentRepliesSession();
             songCommentsLoadedMediaId = requestedMediaId;
             songCommentsLoadedSort = normalizedSort;
             songCommentsNextCursor = "";
             songCommentsLoading.set(true);
             songCommentsLoadingMore.set(false);
             songComments.set(Collections.emptyList());
-            songCommentReplies.set(Collections.emptyMap());
             songCommentsTotal.set(-1L);
             songCommentsHasMore.set(false);
         }
@@ -3983,6 +4218,16 @@ public final class PlayerController {
     }
 
     private static final int SONG_COMMENT_REPLIES_PAGE_SIZE = 5;
+    private static final long MAX_COMMENT_AVATAR_BYTES = 2L * 1024L * 1024L;
+    private static final int COMMENT_AVATAR_TIMEOUT_MS = 8_000;
+    private static final long MAX_COMMENT_IMAGE_BYTES = 8L * 1024L * 1024L;
+    private static final int COMMENT_IMAGE_TIMEOUT_MS = 15_000;
+
+    private void resetSongCommentRepliesSession() {
+        songCommentsSessionSeq++;
+        songCommentReplySeqs.clear();
+        songCommentReplies.set(Collections.<String, SongCommentRepliesBucket>emptyMap());
+    }
 
     /** Load (or paginate) replies for a specific song comment. */
     public void loadSongCommentReplies(String commentId, boolean append) {
@@ -4035,7 +4280,9 @@ public final class PlayerController {
                         I18n.tr("lyric.comments.repliesFailed")));
                 return;
             }
-            final long seq = songCommentsSeq;
+            final long sessionSeq = songCommentsSessionSeq;
+            final long replySeq = ++songCommentReplyNextSeq;
+            songCommentReplySeqs.put(targetId, replySeq);
             final String requestedMediaId = mediaIdRaw;
             final String cursor = append && existing != null ? orEmpty(existing.nextCursor) : "";
             final List<SongComment> seedItems = append && existing != null
@@ -4053,8 +4300,9 @@ public final class PlayerController {
 
             pluginProviders.songCommentReplies(id, targetId, cursor, SONG_COMMENT_REPLIES_PAGE_SIZE)
                     .whenComplete((page, error) -> post(() -> {
-                        if (seq != songCommentsSeq
-                                || !requestedMediaId.equals(orEmpty(currentMediaId.peek()))) {
+                        if (sessionSeq != songCommentsSessionSeq
+                                || !requestedMediaId.equals(orEmpty(currentMediaId.peek()))
+                                || !Objects.equals(songCommentReplySeqs.get(targetId), replySeq)) {
                             return;
                         }
                         Map<String, SongCommentRepliesBucket> latestMap = songCommentReplies.peek();
@@ -4094,12 +4342,412 @@ public final class PlayerController {
         }
     }
 
+    /**
+     * Fetch a comment/reply avatar strictly within the owning song provider's resource boundary
+     * ({@link CorePluginHostApi#fetchReturnedBytes}), enforcing that provider's network domains,
+     * DNS, private-IP, and redirect-hop policy instead of letting the UI image loader hit the
+     * network directly.
+     *
+     * @return provider-scoped local cache file path, or {@code ""} if disallowed or unavailable
+     */
+    public CompletableFuture<String> fetchSongCommentAvatar(String canonicalMediaId, String avatarUrl) {
+        return fetchProviderBoundImage(
+                canonicalMediaId,
+                avatarUrl,
+                "provider-avatar:",
+                MAX_COMMENT_AVATAR_BYTES,
+                COMMENT_AVATAR_TIMEOUT_MS);
+    }
+
+    /**
+     * Resolve a song comment image attachment through the owning provider's host network
+     * boundary, enforcing allowed domains, DNS, private-IP, and redirect-hop policy.
+     */
+    public CompletableFuture<String> fetchSongCommentImage(String canonicalMediaId, String imageUrl) {
+        return fetchProviderBoundImage(
+                canonicalMediaId,
+                imageUrl,
+                "provider-comment-img:",
+                MAX_COMMENT_IMAGE_BYTES,
+                COMMENT_IMAGE_TIMEOUT_MS);
+    }
+
+    private CompletableFuture<String> fetchProviderBoundImage(
+            String canonicalMediaId,
+            String imageUrl,
+            String keyPrefix,
+            long maxBytes,
+            int timeoutMs) {
+        String mediaRaw = orEmpty(canonicalMediaId).trim();
+        String url = orEmpty(imageUrl).trim();
+        if (mediaRaw.isEmpty() || url.isEmpty()) {
+            return CompletableFuture.completedFuture("");
+        }
+        final String provider;
+        try {
+            provider = MediaId.parse(mediaRaw).requireKind(MediaKind.SONG).provider();
+        } catch (IllegalArgumentException ignored) {
+            return CompletableFuture.completedFuture("");
+        }
+        final String cacheKey = keyPrefix + provider + ":" + url;
+        CompletableFuture<String> existing = inFlightCommentAvatars.get(cacheKey);
+        if (existing != null) {
+            return existing;
+        }
+        CompletableFuture<String> created = new CompletableFuture<>();
+        CompletableFuture<String> raced = inFlightCommentAvatars.putIfAbsent(cacheKey, created);
+        if (raced != null) {
+            return raced;
+        }
+        try {
+            CompletableFuture.supplyAsync(() -> {
+                        if (!pluginHostApi.allowsReturnedUrl(provider, url)) {
+                            return "";
+                        }
+                        String cached = diskCache.getImage(cacheKey);
+                        return cached != null ? cached : null;
+                    }, ioWorker)
+                    .thenCompose(cached -> {
+                        if (cached != null) {
+                            return CompletableFuture.completedFuture(cached);
+                        }
+                        return pluginHostApi
+                                .fetchReturnedBytes(
+                                        provider,
+                                        url,
+                                        Collections.emptyMap(),
+                                        maxBytes,
+                                        timeoutMs)
+                                .handleAsync(
+                                        (data, error) -> {
+                                            if (error != null || data == null || data.length == 0) {
+                                                return "";
+                                            }
+                                            String target = diskCache.imagePath(cacheKey);
+                                            if (target == null) return "";
+                                            writeBytesToFile(data, target);
+                                            return new java.io.File(target).isFile() ? target : "";
+                                        },
+                                        ioWorker);
+                    })
+                    .whenComplete((path, error) -> {
+                        inFlightCommentAvatars.remove(cacheKey, created);
+                        created.complete(error == null && path != null ? path : "");
+                    });
+        } catch (RuntimeException error) {
+            inFlightCommentAvatars.remove(cacheKey, created);
+            created.complete("");
+        }
+        return created;
+    }
+
     private void putSongCommentRepliesBucket(String commentId, SongCommentRepliesBucket bucket) {
         Map<String, SongCommentRepliesBucket> current = songCommentReplies.peek();
         Map<String, SongCommentRepliesBucket> next = new LinkedHashMap<>();
         if (current != null) next.putAll(current);
         next.put(commentId, bucket);
         songCommentReplies.set(Collections.unmodifiableMap(next));
+    }
+
+    /** Post a top-level comment or reply on the currently playing song. */
+    public void postSongComment(String content, String replyToCommentId,
+                                String rootCommentId, String replyToAuthor) {
+        synchronized (ControllerLock.MONITOR) {
+            String trimmedContent = orEmpty(content).trim();
+            if (trimmedContent.isEmpty() || Boolean.TRUE.equals(songCommentSubmitting.peek())) {
+                return;
+            }
+            if (trimmedContent.length() > 2000) {
+                showToast(I18n.tr("lyric.comments.postFailed"));
+                return;
+            }
+            String mediaIdRaw = orEmpty(currentMediaId.peek());
+            if (mediaIdRaw.isEmpty() || !providerForMediaHas(mediaIdRaw, ProviderCapability.SONG_COMMENT_POST)) {
+                return;
+            }
+            final MediaId id;
+            try {
+                id = MediaId.parse(mediaIdRaw).requireKind(dev.t1m3.qplayer.media.MediaKind.SONG);
+            } catch (IllegalArgumentException error) {
+                showToast(I18n.tr("lyric.comments.postFailed"));
+                return;
+            }
+            final String targetReplyId = orEmpty(replyToCommentId).trim();
+            final String targetRootId = orEmpty(rootCommentId).trim();
+            final String targetReplyAuthor = orEmpty(replyToAuthor).trim();
+            final boolean isReply = !targetReplyId.isEmpty();
+            final String effectiveRootId = !targetRootId.isEmpty() ? targetRootId : targetReplyId;
+            final long sessionSeq = songCommentsSessionSeq;
+            final String requestedMediaId = mediaIdRaw;
+            final long submitToken = ++songCommentSubmitToken;
+            songCommentSubmitting.set(true);
+
+            final java.util.concurrent.CompletableFuture<SongComment> future;
+            try {
+                future = pluginProviders.postSongComment(id, trimmedContent, targetReplyId);
+            } catch (Throwable error) {
+                if (submitToken == songCommentSubmitToken) {
+                    songCommentSubmitting.set(false);
+                }
+                showToast(commentErrorToast(error, "lyric.comments.postFailed"));
+                return;
+            }
+            future.whenComplete((posted, error) -> post(() -> {
+                        if (submitToken == songCommentSubmitToken) {
+                            songCommentSubmitting.set(false);
+                        }
+                        if (error != null) {
+                            showToast(commentErrorToast(error, "lyric.comments.postFailed"));
+                            return;
+                        }
+                        showToast(I18n.tr(isReply ? "lyric.comments.replySuccess" : "lyric.comments.postSuccess"));
+                        if (!requestedMediaId.equals(orEmpty(currentMediaId.peek()))) {
+                            return;
+                        }
+                        if (submitToken == songCommentSubmitToken) {
+                            songCommentPostSeq.set(songCommentPostSeq.peek() + 1);
+                        }
+                        if (sessionSeq != songCommentsSessionSeq) {
+                            return;
+                        }
+                        if (!isReply) {
+                            if (posted != null) {
+                                List<SongComment> next = new ArrayList<>();
+                                next.add(posted);
+                                List<SongComment> existing = songComments.peek();
+                                if (existing != null) {
+                                    for (SongComment c : existing) {
+                                        if (posted.id.isEmpty() || !posted.id.equals(c.id)) {
+                                            next.add(c);
+                                        }
+                                    }
+                                }
+                                songComments.set(Collections.unmodifiableList(next));
+                                long total = songCommentsTotal.peek();
+                                if (total >= 0L) songCommentsTotal.set(total + 1L);
+                            } else if ("latest".equals(songCommentsSort.peek())) {
+                                fetchSongComments("latest", false);
+                            } else {
+                                long total = songCommentsTotal.peek();
+                                if (total >= 0L) songCommentsTotal.set(total + 1L);
+                            }
+                            return;
+                        }
+
+                        if (posted != null && posted.replyToAuthor.isEmpty() && !targetReplyAuthor.isEmpty()) {
+                            posted.replyToAuthor = targetReplyAuthor;
+                        }
+                        List<SongComment> currentComments = songComments.peek();
+                        Map<String, SongCommentRepliesBucket> repliesMap = songCommentReplies.peek();
+                        SongCommentRepliesBucket existingBucket = repliesMap != null ? repliesMap.get(effectiveRootId) : null;
+                        if (currentComments != null && !currentComments.isEmpty()) {
+                            List<SongComment> updatedComments = new ArrayList<>(currentComments.size());
+                            for (SongComment c : currentComments) {
+                                if (effectiveRootId.equals(c.id)) {
+                                    SongComment copy = copySongComment(c);
+                                    copy.replyCount = Math.max(0L, c.replyCount) + 1L;
+                                    if (posted != null && existingBucket == null) {
+                                        List<SongComment> nextInline = new ArrayList<>();
+                                        nextInline.add(posted);
+                                        for (SongComment r : c.replies) {
+                                            if (posted.id.isEmpty() || !posted.id.equals(r.id)) {
+                                                nextInline.add(r);
+                                            }
+                                        }
+                                        copy.replies = nextInline;
+                                    }
+                                    updatedComments.add(copy);
+                                } else {
+                                    updatedComments.add(c);
+                                }
+                            }
+                            songComments.set(Collections.unmodifiableList(updatedComments));
+                        }
+                        if (posted != null && existingBucket != null) {
+                            List<SongComment> nextBucketItems = new ArrayList<>();
+                            nextBucketItems.add(posted);
+                            for (SongComment r : existingBucket.items) {
+                                if (posted.id.isEmpty() || !posted.id.equals(r.id)) {
+                                    nextBucketItems.add(r);
+                                }
+                            }
+                            long nextTotal = existingBucket.totalCount >= 0L
+                                    ? existingBucket.totalCount + 1L
+                                    : nextBucketItems.size();
+                            putSongCommentRepliesBucket(effectiveRootId, new SongCommentRepliesBucket(
+                                    nextBucketItems,
+                                    nextTotal,
+                                    existingBucket.nextCursor,
+                                    existingBucket.hasMore,
+                                    false,
+                                    existingBucket.error));
+                        } else if (posted == null
+                                && providerForMediaHas(requestedMediaId, ProviderCapability.SONG_COMMENT_REPLIES)) {
+                            loadSongCommentReplies(effectiveRootId, false);
+                        }
+                    }));
+        }
+    }
+
+    /** Toggle like/unlike on a song comment or reply with optimistic UI update. */
+    public void toggleSongCommentLike(String commentId, boolean liked, String rootCommentId) {
+        synchronized (ControllerLock.MONITOR) {
+            final String targetId = orEmpty(commentId).trim();
+            final String targetRootId = orEmpty(rootCommentId).trim();
+            if (targetId.isEmpty()) return;
+            String mediaIdRaw = orEmpty(currentMediaId.peek());
+            if (mediaIdRaw.isEmpty() || !providerForMediaHas(mediaIdRaw, ProviderCapability.SONG_COMMENT_LIKE)) {
+                return;
+            }
+            final MediaId id;
+            try {
+                id = MediaId.parse(mediaIdRaw).requireKind(dev.t1m3.qplayer.media.MediaKind.SONG);
+            } catch (IllegalArgumentException error) {
+                showToast(I18n.tr("lyric.comments.likeFailed"));
+                return;
+            }
+            final long sessionSeq = songCommentsSessionSeq;
+            final String requestedMediaId = mediaIdRaw;
+            final boolean changed = applyCommentLikeUpdate(targetId, liked, targetRootId);
+
+            pluginProviders.likeSongComment(id, targetId, liked)
+                    .whenComplete((ok, error) -> post(() -> {
+                        if (error != null || !Boolean.TRUE.equals(ok)) {
+                            if (changed && sessionSeq == songCommentsSessionSeq
+                                    && requestedMediaId.equals(orEmpty(currentMediaId.peek()))) {
+                                applyCommentLikeUpdate(targetId, !liked, targetRootId);
+                            }
+                            showToast(commentErrorToast(error, "lyric.comments.likeFailed"));
+                        }
+                    }));
+        }
+    }
+
+    private String commentErrorToast(Throwable error, String fallbackKey) {
+        if (error == null) return I18n.tr(fallbackKey);
+        String msg = safeMessage(error);
+        if (msg.isEmpty() || msg.equals(I18n.tr("error.unknown"))) {
+            return I18n.tr(fallbackKey);
+        }
+        return msg;
+    }
+
+    private boolean applyCommentLikeUpdate(String targetId, boolean liked, String rootCommentId) {
+        boolean anyChanged = false;
+        List<SongComment> currentComments = songComments.peek();
+        if (currentComments != null && !currentComments.isEmpty()) {
+            boolean listChanged = false;
+            List<SongComment> updatedList = new ArrayList<>(currentComments.size());
+            for (SongComment c : currentComments) {
+                SongComment nextItem = updateLikeRecursive(c, targetId, liked);
+                if (nextItem != c) listChanged = true;
+                updatedList.add(nextItem);
+            }
+            if (listChanged) {
+                anyChanged = true;
+                songComments.set(Collections.unmodifiableList(updatedList));
+            }
+        }
+        Map<String, SongCommentRepliesBucket> currentBuckets = songCommentReplies.peek();
+        if (currentBuckets != null && !currentBuckets.isEmpty()) {
+            boolean mapChanged = false;
+            Map<String, SongCommentRepliesBucket> nextMap = new LinkedHashMap<>();
+            for (Map.Entry<String, SongCommentRepliesBucket> entry : currentBuckets.entrySet()) {
+                SongCommentRepliesBucket bucket = entry.getValue();
+                if (!rootCommentId.isEmpty() && !rootCommentId.equals(entry.getKey())) {
+                    nextMap.put(entry.getKey(), bucket);
+                    continue;
+                }
+                boolean bucketChanged = false;
+                List<SongComment> nextItems = new ArrayList<>(bucket.items.size());
+                for (SongComment reply : bucket.items) {
+                    SongComment nextReply = updateLikeSingle(reply, targetId, liked);
+                    if (nextReply != reply) bucketChanged = true;
+                    nextItems.add(nextReply);
+                }
+                if (bucketChanged) {
+                    mapChanged = true;
+                    nextMap.put(entry.getKey(), new SongCommentRepliesBucket(
+                            nextItems, bucket.totalCount, bucket.nextCursor,
+                            bucket.hasMore, bucket.loading, bucket.error));
+                } else {
+                    nextMap.put(entry.getKey(), bucket);
+                }
+            }
+            if (mapChanged) {
+                anyChanged = true;
+                songCommentReplies.set(Collections.unmodifiableMap(nextMap));
+            }
+        }
+        return anyChanged;
+    }
+
+    private static SongComment updateLikeRecursive(SongComment comment, String targetId, boolean liked) {
+        SongComment updated = updateLikeSingle(comment, targetId, liked);
+        if (comment.replies != null && !comment.replies.isEmpty()) {
+            boolean replyChanged = false;
+            List<SongComment> nextReplies = new ArrayList<>(comment.replies.size());
+            for (SongComment reply : comment.replies) {
+                SongComment nextReply = updateLikeSingle(reply, targetId, liked);
+                if (nextReply != reply) replyChanged = true;
+                nextReplies.add(nextReply);
+            }
+            if (replyChanged) {
+                if (updated == comment) updated = copySongComment(comment);
+                updated.replies = nextReplies;
+            }
+        }
+        return updated;
+    }
+
+    private static SongComment updateLikeSingle(SongComment comment, String targetId, boolean liked) {
+        if (!targetId.equals(comment.id) || comment.liked == liked) return comment;
+        SongComment copy = copySongComment(comment);
+        copy.liked = liked;
+        copy.likeCount = Math.max(0L, comment.likeCount + (liked ? 1L : -1L));
+        return copy;
+    }
+
+    private static SongComment copySongComment(SongComment src) {
+        SongComment copy = new SongComment();
+        copy.id = src.id;
+        copy.author = src.author;
+        copy.avatarUrl = src.avatarUrl;
+        copy.content = src.content;
+        copy.timeText = src.timeText;
+        copy.timeMs = src.timeMs;
+        copy.likeCount = src.likeCount;
+        copy.liked = src.liked;
+        copy.ipLocation = src.ipLocation;
+        copy.replyToAuthor = src.replyToAuthor;
+        copy.replyToContent = src.replyToContent;
+        copy.replyCount = src.replyCount;
+        copy.replies = src.replies != null ? new ArrayList<>(src.replies) : new ArrayList<>();
+        copy.images = src.images != null ? new ArrayList<>(src.images) : new ArrayList<>();
+        return copy;
+    }
+
+    /** Release transient UI and background caches while in the background. */
+    public void trimBackgroundMemory() {
+        synchronized (ControllerLock.MONITOR) {
+            if (!Boolean.TRUE.equals(songCommentsPanelOpen.peek())
+                    && (!songComments.peek().isEmpty() || !songCommentReplies.peek().isEmpty())) {
+                songCommentsSeq++;
+                resetSongCommentRepliesSession();
+                songCommentsLoadedMediaId = "";
+                songCommentsNextCursor = "";
+                songCommentsLoading.set(false);
+                songCommentsLoadingMore.set(false);
+                songCommentsError.set("");
+                songCommentsTotal.set(-1L);
+                songCommentsHasMore.set(false);
+                songComments.set(Collections.<SongComment>emptyList());
+            }
+            artworkResolver.clearWarmed();
+            mediaPlaylistCacheIndex.trimMemory();
+            pluginLyricMem.clear();
+            lyricMem.clear();
+        }
     }
 
     /** Set from the fixed-step lyric-page slider. */
@@ -4590,6 +5238,7 @@ public final class PlayerController {
                 pendingResumeIndex = -1;
                 pendingResumeMs = 0L;
                 needsReplay = false;
+                sleepTimerWaitingTrackEnd.set(false);
                 beginLyricClockLoad(0L);
                 applyLyrics(Collections.emptyList());
                 saveQueue();
@@ -4608,6 +5257,7 @@ public final class PlayerController {
                 index.set(playbackSession.index);
             } else if (position == current) {
                 playbackSession.invalidate();
+                sleepTimerWaitingTrackEnd.set(false);
                 playAt(Math.min(current, playbackSession.queue.size() - 1));
             }
             saveQueue();
@@ -4676,11 +5326,168 @@ public final class PlayerController {
             pendingResumeIndex = -1;
             pendingResumeMs = 0L;
             needsReplay = false;
+            sleepTimerWaitingTrackEnd.set(false);
             beginLyricClockLoad(0L);
             applyLyrics(Collections.emptyList());
             queueTracks.set(new ArrayList<>());
             saveQueue();
             notifyPlayback();
+        }
+    }
+
+    private static String queueDedupKey(Track track) {
+        if (track == null) return "";
+        String cid = track.canonicalId();
+        if (cid != null && !cid.isEmpty()) return "id:" + cid;
+        if (track.filePath != null && !track.filePath.isEmpty()) return "file:" + track.filePath;
+        return "meta:" + orEmpty(track.title) + "\0" + orEmpty(track.artist) + "\0" + track.durationMs;
+    }
+
+    /**
+     * Remove duplicate tracks from the playback queue while preserving playback of the
+     * currently active track (if an identical track exists before it, the earlier copy is dropped).
+     */
+    public void deduplicateQueue() {
+        synchronized (ControllerLock.MONITOR) {
+            List<Track> current = playbackSession.queue;
+            if (current.size() <= 1) {
+                showToast(I18n.tr("toast.queue.noDuplicates"));
+                return;
+            }
+            int activeIdx = playbackSession.index;
+            int resumeIdx = pendingResumeIndex;
+            Track activeTrack = (activeIdx >= 0 && activeIdx < current.size()) ? current.get(activeIdx) : null;
+            String activeKey = activeTrack != null ? queueDedupKey(activeTrack) : null;
+            java.util.Set<String> seen = new java.util.LinkedHashSet<>();
+            if (activeKey != null && !activeKey.isEmpty()) seen.add(activeKey);
+            List<Track> deduped = new ArrayList<>(current.size());
+            int nextActiveIdx = -1;
+            int nextResumeIdx = -1;
+            for (int i = 0; i < current.size(); i++) {
+                Track t = current.get(i);
+                if (i == activeIdx) {
+                    nextActiveIdx = deduped.size();
+                    if (i == resumeIdx) nextResumeIdx = deduped.size();
+                    deduped.add(t);
+                    continue;
+                }
+                String key = queueDedupKey(t);
+                if (key.isEmpty() || seen.add(key)) {
+                    if (i == resumeIdx) nextResumeIdx = deduped.size();
+                    deduped.add(t);
+                }
+            }
+            int removed = current.size() - deduped.size();
+            if (removed <= 0) {
+                showToast(I18n.tr("toast.queue.noDuplicates"));
+                return;
+            }
+            current.clear();
+            current.addAll(deduped);
+            playbackSession.index = nextActiveIdx;
+            if (resumeIdx >= 0) {
+                pendingResumeIndex = nextResumeIdx;
+                if (nextResumeIdx < 0) pendingResumeMs = 0L;
+            }
+            index.set(nextActiveIdx);
+            queueTracks.set(new ArrayList<>(current));
+            saveQueue();
+            notifyPlayback();
+            showToast(I18n.tr("toast.queue.deduped", removed));
+        }
+    }
+
+    /** Create a new local playlist populated with all valid tracks currently in the queue. */
+    public void saveQueueAsLocalPlaylist(String name) {
+        try {
+            synchronized (ControllerLock.MONITOR) {
+                if (playbackSession.queue.isEmpty()) return;
+                String trimmed = name != null ? name.trim() : "";
+                if (trimmed.isEmpty()) trimmed = I18n.tr("queue.saveDefaultName");
+                LocalPlaylist created = localPlaylistStore.create(trimmed);
+                final long now = System.currentTimeMillis();
+                final List<Track> snapshot = new ArrayList<>(playbackSession.queue);
+                localPlaylistStore.mutate(
+                        created.id,
+                        playlist -> {
+                            List<PlaylistTrack> entries = new ArrayList<>(snapshot.size());
+                            for (Track t : snapshot) {
+                                PlaylistTrack entry = PlaylistTrack.from(t, PlaylistTrack.MANUAL, now);
+                                if (entry.valid()) entries.add(entry);
+                            }
+                            return playlist.addAll(entries) > 0;
+                        });
+                publishLocalPlaylists();
+                saveLocalPlaylists()
+                        .thenAccept(
+                                saved -> {
+                                    if (saved) {
+                                        showToast(I18n.tr("toast.queue.savedAsPlaylist", created.name));
+                                    }
+                                });
+            }
+        } catch (IllegalStateException error) {
+            Logger.warn("save queue as playlist failed: {}", safeMessage(error));
+            showToast(I18n.tr("toast.actionFailed", safeMessage(error)));
+        }
+    }
+
+    /** Shuffle the queue while keeping the currently playing track pinned at index 0. */
+    public void shuffleQueue() {
+        synchronized (ControllerLock.MONITOR) {
+            List<Track> current = playbackSession.queue;
+            if (current.size() <= 1) return;
+            int activeIdx = playbackSession.index;
+            Track resumeTrack = (pendingResumeIndex >= 0 && pendingResumeIndex < current.size())
+                    ? current.get(pendingResumeIndex) : null;
+            if (activeIdx >= 0 && activeIdx < current.size()) {
+                Collections.swap(current, 0, activeIdx);
+                if (current.size() > 2) {
+                    Collections.shuffle(current.subList(1, current.size()));
+                }
+                playbackSession.index = 0;
+            } else {
+                Collections.shuffle(current);
+                playbackSession.index = -1;
+            }
+            if (resumeTrack != null) {
+                int movedResume = -1;
+                for (int i = 0; i < current.size(); i++) {
+                    if (current.get(i) == resumeTrack) {
+                        movedResume = i;
+                        break;
+                    }
+                }
+                pendingResumeIndex = movedResume;
+                if (movedResume < 0) pendingResumeMs = 0L;
+            }
+            index.set(playbackSession.index);
+            queueTracks.set(new ArrayList<>(current));
+            saveQueue();
+            notifyPlayback();
+            showToast(I18n.tr("toast.queue.shuffled"));
+        }
+    }
+
+    /** Reverse queue order while keeping playback centered on the currently playing track. */
+    public void reverseQueue() {
+        synchronized (ControllerLock.MONITOR) {
+            List<Track> current = playbackSession.queue;
+            if (current.size() <= 1) return;
+            int activeIdx = playbackSession.index;
+            Collections.reverse(current);
+            int nextIdx = (activeIdx >= 0 && activeIdx < current.size())
+                    ? (current.size() - 1 - activeIdx)
+                    : -1;
+            if (pendingResumeIndex >= 0 && pendingResumeIndex < current.size()) {
+                pendingResumeIndex = current.size() - 1 - pendingResumeIndex;
+            }
+            playbackSession.index = nextIdx;
+            index.set(nextIdx);
+            queueTracks.set(new ArrayList<>(current));
+            saveQueue();
+            notifyPlayback();
+            showToast(I18n.tr("toast.queue.reversed"));
         }
     }
 
@@ -4709,11 +5516,27 @@ public final class PlayerController {
                 () -> {
                     try {
                         List<Track> out = new ArrayList<>();
-                        for (Track track : mediaMetaIndex.all()) {
-                            if (!diskCache.hasAudio(track.canonicalId())) continue;
-                            String local = artworkResolver.cachedPath(track);
-                            if (local != null) track.coverThumbPath = local;
-                            out.add(track);
+                        java.util.Set<String> audioStems = diskCache.cachedAudioStems();
+                        if (!audioStems.isEmpty()) {
+                            for (Track track : mediaMetaIndex.all()) {
+                                String canonical = track.canonicalId();
+                                String stem = DiskCache.audioCacheStem(canonical);
+                                boolean hit = !stem.isEmpty() && audioStems.contains(stem);
+                                if (!hit) {
+                                    String legacyId = track.neteaseId > 0L
+                                            ? Long.toString(track.neteaseId)
+                                            : canonical.startsWith("netease:song:")
+                                            ? canonical.substring("netease:song:".length())
+                                            : "";
+                                    if (!legacyId.isEmpty() && audioStems.contains(legacyId)) {
+                                        hit = diskCache.hasAudio(canonical);
+                                    }
+                                }
+                                if (!hit) continue;
+                                String local = artworkResolver.cachedPath(track);
+                                if (local != null) track.coverThumbPath = local;
+                                out.add(track);
+                            }
                         }
                         post(
                                 () -> {
@@ -4751,7 +5574,7 @@ public final class PlayerController {
         }
         List<List<Song>> visibleLists = java.util.Arrays.asList(
                 sourceRecommendations.peek(), sourcePlaylistTracks.peek(),
-                sourceArtistSongs.peek(), sourceAlbumTracks.peek());
+                sourceArtistSongs.peek(), sourceArtistAllSongs.peek(), sourceAlbumTracks.peek());
         for (List<Song> values : visibleLists) {
             if (values == null) continue;
             for (Song song : values) if (mediaId.equals(song.id)) return song;
@@ -4864,7 +5687,10 @@ public final class PlayerController {
     private void publishOpenLocalPlaylist() {
         String id = openLocalPlaylistId.peek();
         if (id == null || id.isEmpty()) return;
-        LocalPlaylist playlist = localPlaylistStore.get(id);
+        publishOpenLocalPlaylist(localPlaylistStore.get(id));
+    }
+
+    private void publishOpenLocalPlaylist(LocalPlaylist playlist) {
         if (playlist == null) {
             closeLocalPlaylist();
             return;
@@ -4877,19 +5703,24 @@ public final class PlayerController {
         localPlaylistReorderable.set(LocalPlaylist.SORT_CUSTOM.equals(playlist.sortField));
         List<PlaylistTrack> ordered = playlist.sortedTracks();
         List<Track> rows = new ArrayList<>(ordered.size());
+        Map<String, Track> libraryByPath = null;
         for (PlaylistTrack stored : ordered) {
             Track track = stored.toTrack();
             if (track.source != Track.Source.LOCAL) {
                 track.coverThumbPath = trackCoverUrl(track, "128");
-            } else {
+            } else if (track.filePath != null) {
                 // A local song's own cached thumbnail lives in the library, not in
                 // the playlist record; recover it so rows aren't blank after restart.
-                for (Track known : library) {
-                    if (known.filePath != null && known.filePath.equals(track.filePath)) {
-                        track.coverThumbPath = known.coverThumbPath;
-                        track.coverLocalPath = known.coverLocalPath;
-                        break;
+                if (libraryByPath == null) {
+                    libraryByPath = new HashMap<>(Math.max(16, library.size() * 2));
+                    for (Track known : library) {
+                        if (known.filePath != null) libraryByPath.putIfAbsent(known.filePath, known);
                     }
+                }
+                Track known = libraryByPath.get(track.filePath);
+                if (known != null) {
+                    track.coverThumbPath = known.coverThumbPath;
+                    track.coverLocalPath = known.coverLocalPath;
                 }
             }
             rows.add(track);
@@ -4974,7 +5805,7 @@ public final class PlayerController {
     public void deleteLocalPlaylist(String playlistId) {
         try {
             synchronized (ControllerLock.MONITOR) {
-                LocalPlaylist doomed = localPlaylistStore.get(playlistId);
+                String coverPath = localPlaylistStore.coverPathOf(playlistId);
                 if (!localPlaylistStore.delete(playlistId)) return;
                 if (playlistId.equals(openLocalPlaylistId.peek())) closeLocalPlaylist();
                 publishLocalPlaylists();
@@ -4982,8 +5813,8 @@ public final class PlayerController {
                         .thenAccept(
                                 saved -> {
                                     if (!saved) return;
-                                    if (doomed != null && doomed.hasCustomCover())
-                                        deleteQuietly(doomed.coverPath);
+                                    if (!coverPath.isEmpty())
+                                        deleteQuietly(coverPath);
                                     showToast(I18n.tr("toast.localPlaylist.deleted"));
                                 });
             }
@@ -5003,11 +5834,11 @@ public final class PlayerController {
                 return;
             }
             openLocalPlaylistId.set(playlistId);
-            publishOpenLocalPlaylist();
+            publishOpenLocalPlaylist(playlist);
             resetSyncIndicatorFor(playlistId);
             // Opening is also the sync trigger, subject to the cooldown so flipping
             // between playlists doesn't hammer every source.
-            syncLocalPlaylist(playlistId, false);
+            syncLocalPlaylist(playlist, false);
         }
     }
 
@@ -5467,8 +6298,7 @@ public final class PlayerController {
     /** Whether a local playlist already follows this source playlist. */
     public boolean isSourcePlaylistFollowed(String playlistId, String sourcePlaylistId) {
         synchronized (ControllerLock.MONITOR) {
-            LocalPlaylist playlist = localPlaylistStore.get(playlistId);
-            return playlist != null && playlist.subscribed(sourcePlaylistId);
+            return localPlaylistStore.isSubscribed(playlistId, sourcePlaylistId);
         }
     }
 
@@ -5555,8 +6385,12 @@ public final class PlayerController {
      * spinner cleared once the last one settles.
      */
     private void syncLocalPlaylist(String playlistId, boolean force) {
-        LocalPlaylist playlist = localPlaylistStore.get(playlistId);
+        syncLocalPlaylist(localPlaylistStore.get(playlistId), force);
+    }
+
+    private void syncLocalPlaylist(LocalPlaylist playlist, boolean force) {
         if (playlist == null || playlist.subscriptions.isEmpty()) return;
+        final String playlistId = playlist.id;
         long now = System.currentTimeMillis();
         List<PlaylistSubscription> due = new ArrayList<>();
         for (PlaylistSubscription subscription : playlist.subscriptions) {
@@ -5664,8 +6498,7 @@ public final class PlayerController {
                 if (key.equals(playlist.id) && playlist.name != null) return playlist.name;
             }
         }
-        Playlist cached = mediaPlaylistCacheIndex.get(key);
-        return cached != null && cached.name != null ? cached.name : "";
+        return mediaPlaylistCacheIndex.displayName(key);
     }
 
     private String sourcePlaylistArtwork(MediaId id) {
@@ -5675,8 +6508,7 @@ public final class PlayerController {
                 if (key.equals(playlist.id) && playlist.artworkUrl != null) return playlist.artworkUrl;
             }
         }
-        Playlist cached = mediaPlaylistCacheIndex.get(key);
-        return cached != null && cached.artworkUrl != null ? cached.artworkUrl : "";
+        return mediaPlaylistCacheIndex.artworkUrl(key);
     }
 
     /** Resolve a song media id to a Track from whichever list is showing it. */
@@ -6362,8 +7194,11 @@ public final class PlayerController {
                                                     showToast(I18n.tr("toast.playlist.empty"));
                                                     return;
                                                 }
-                                                mediaPlaylistCacheIndex.upsert(resolved);
-                                                worker.submit(mediaPlaylistCacheIndex::save);
+                                                final Playlist toCache = resolved;
+                                                worker.submit(() -> {
+                                                    mediaPlaylistCacheIndex.upsert(toCache);
+                                                    mediaPlaylistCacheIndex.save();
+                                                });
                                                 playPluginSongList(
                                                         resolved.songs, 0, id.toString());
                                             }));
@@ -6570,6 +7405,7 @@ public final class PlayerController {
             historyRecordedForSelection = false;
             scrobbledForSelection = false;
             listeningDurationRecordedForSelection = false;
+            sleepTimerWaitingTrackEnd.set(false);
         }
         needsReplay = false;
         long revision = coverRevision.incrementAndGet();
@@ -6647,15 +7483,23 @@ public final class PlayerController {
      * a skipped-past track is dropped (see {@link #applyCoverAndPath} for why the queue index
      * cannot do that job).
      */
+    private volatile String activeCoverFetchKey = "";
+
     private void updateCover(Track t, long revision) {
         ioWorker.submit(() -> updateCoverOnIo(t, revision));
     }
 
     private void updateCoverOnIo(Track track, long revision) {
         if (coverRevision.get() != revision) return;
+        String url = track.source == Track.Source.PLUGIN ? trackCoverUrl(track, "1024") : "";
+        String fetchKey = revision + "\0" + url;
+        if (track.source == Track.Source.PLUGIN && fetchKey.equals(activeCoverFetchKey)) {
+            return;
+        }
         try {
             ArtworkResolver.Cover cached = artworkResolver.cachedCover(track);
             if (cached.bytes() != null && cached.bytes().length > 0) {
+                if (track.source == Track.Source.PLUGIN) activeCoverFetchKey = fetchKey;
                 publishArtwork(track, cached.bytes(), cached.path(), revision);
                 return;
             }
@@ -6664,8 +7508,8 @@ public final class PlayerController {
         }
         scheduleFastMonet(track, revision);
         if (track.source != Track.Source.PLUGIN) return;
-        String url = trackCoverUrl(track, "1024");
         if (url.isEmpty()) return;
+        activeCoverFetchKey = fetchKey;
         String provider = providerOf(track);
         pluginHostApi
                 .fetchReturnedBytes(
@@ -6673,6 +7517,7 @@ public final class PlayerController {
                 .whenCompleteAsync(
                         (data, error) -> {
                             if (error != null || data == null || data.length == 0) {
+                                if (fetchKey.equals(activeCoverFetchKey)) activeCoverFetchKey = "";
                                 Logger.warn(
                                         "plugin {} cover fetch failed: {}",
                                         provider,
@@ -7222,23 +8067,30 @@ public final class PlayerController {
     public void switchCurrentQuality(String level) {
         synchronized (ControllerLock.MONITOR) {
             if (appShuttingDown) return;
-            String sanitized = sanitizeDownloadQuality(level, "standard");
-            playLevel = sanitized;
-            currentQuality.set(sanitized);
             Track current = currentTrack();
             if (current == null || current.source == Track.Source.LOCAL) return;
             final MediaId id;
             try {
-                id = MediaId.parse(current.canonicalId());
+                id = playbackSession.activeMediaId != null
+                        ? playbackSession.activeMediaId
+                        : MediaId.parse(current.canonicalId());
             } catch (IllegalArgumentException ignored) {
                 return;
             }
             if (!pluginHasCapability(id.provider(), ProviderCapability.RESOLVE_STREAM)) return;
+            String prevPlayLevel = playLevel;
+            String prevQuality = currentQuality.peek();
+            String sanitized = sanitizeDownloadQuality(level, "standard");
+            playLevel = sanitized;
+            currentQuality.set(sanitized);
             long pos = Math.max(0L, mediaSessionPosition());
             playbackSession.startPositionMs = pos;
             playbackSession.resolving = true;
-            long request = playbackSession.request();
-            requestPluginStream(id, sanitized, request, current, coverRevision.get(), false);
+            long request = playbackSession.nextRequest();
+            requestPluginStream(id, sanitized, request, current, coverRevision.get(), false, false, () -> {
+                playLevel = prevPlayLevel;
+                currentQuality.set(prevQuality);
+            });
         }
     }
 
@@ -7251,8 +8103,11 @@ public final class PlayerController {
             long pos = Math.max(0L, mediaSessionPosition());
             playbackSession.startPositionMs = pos;
             playbackSession.resolving = true;
-            long request = playbackSession.request();
+            long request = playbackSession.nextRequest();
             long expectedCoverRev = coverRevision.get();
+            String prevProvider = currentProvider.peek();
+            List<String> prevCandidates = availableCrossSources.peek();
+            MediaId prevActiveId = playbackSession.activeMediaId;
             matchTrackAcrossProviders(current, Collections.singletonList(providerId))
                     .whenComplete((matched, matchErr) -> onMain(() -> {
                         if (!playbackSession.accepts(request, current)) return;
@@ -7267,7 +8122,11 @@ public final class PlayerController {
                         if (fallbackId != null) {
                             currentProvider.set(fallbackId.provider());
                             availableCrossSources.set(crossSourcePlaybackCandidates(fallbackId.provider()));
-                            requestPluginStream(fallbackId, playLevel, request, current, expectedCoverRev, false);
+                            requestPluginStream(fallbackId, playLevel, request, current, expectedCoverRev, false, false, () -> {
+                                currentProvider.set(prevProvider);
+                                availableCrossSources.set(prevCandidates);
+                                playbackSession.activeMediaId = prevActiveId;
+                            });
                         } else {
                             playbackSession.resolving = false;
                             showToast(I18n.tr("toast.rematch.notFound"));
@@ -7339,14 +8198,44 @@ public final class PlayerController {
         }
     }
 
+    /** Settings option (Android): allow mixing playback with other apps (ignore audio focus). */
+    public void setAllowMixWithOtherApps(boolean allow) {
+        synchronized (ControllerLock.MONITOR) {
+            backend.setHandleAudioFocus(!allow);
+        }
+    }
+
+    private volatile boolean preferWordTimedLyrics = false;
+
+    /** Settings option: prefer word-timed lyrics (TTML/YRC/QRC/LYS) over plain LRC. */
+    public void setPreferWordTimedLyrics(boolean prefer) {
+        synchronized (ControllerLock.MONITOR) {
+            if (this.preferWordTimedLyrics == prefer) return;
+            this.preferWordTimedLyrics = prefer;
+            pluginLyricMem.clear();
+            Track cur = currentTrack();
+            if (prefer && cur != null && cur.source != Track.Source.LOCAL
+                    && !LyricParser.hasWordTiming(lyrics.peek())) {
+                loadPluginLyrics(cur);
+            }
+        }
+    }
+
+    public boolean preferWordTimedLyrics() {
+        return preferWordTimedLyrics;
+    }
+
     /**
      * Load a netease track's lyrics off-thread (AMLL TTML mirror, else Netease's own). tryAmllTtml
      * hits the disk cache first, so a previously-played song shows its lyrics with no network.
      * Called on every netease play — including the audio-cache fast path, which bypasses the URL
      * resolve that used to fetch them.
      */
+    private volatile String lastPluginLyricsRequestedId = "";
+
     private void loadPluginLyrics(Track track) {
         final String canonical = track.canonicalId();
+        lastPluginLyricsRequestedId = canonical;
         final MediaId id;
         try {
             id = MediaId.parse(canonical);
@@ -7357,18 +8246,29 @@ public final class PlayerController {
         ioWorker.submit(
                 () -> {
                     try {
-                        List<LyricLine> cached = pluginLyricMem.get(canonical);
-                        if (cached == null && "netease".equals(id.provider())) {
+                        final boolean preferWord = preferWordTimedLyrics;
+                        List<LyricLine> memHit = pluginLyricMem.get(canonical);
+                        if (memHit != null && !memHit.isEmpty()) {
+                            applyLyricsIfCurrent(track, memHit);
+                            return;
+                        }
+                        List<LyricLine> cached = null;
+                        if ("netease".equals(id.provider())) {
                             try {
                                 cached = fetchNeteaseLyrics(Long.parseLong(id.nativeId()));
                             } catch (NumberFormatException ignored) {
                                 cached = Collections.emptyList();
                             }
                         }
-                        if (cached != null && !cached.isEmpty()) applyLyricsIfCurrent(track, cached);
+                        final List<LyricLine> cachedLines = cached;
+                        if (cachedLines != null && !cachedLines.isEmpty()) applyLyricsIfCurrent(track, cachedLines);
                         // A source without lyrics leaves the cover fallback in place;
                         // preserve any lyrics already published from its cache.
                         if (!pluginHasCapability(id.provider(), ProviderCapability.LYRICS)) {
+                            if (preferWord && !LyricParser.hasWordTiming(cachedLines)) {
+                                tryCrossSourceWordTimedLyrics(
+                                        track, id.provider(), canonical, cachedLines);
+                            }
                             publishNoLyricsIfPending(track);
                             return;
                         }
@@ -7381,15 +8281,34 @@ public final class PlayerController {
                                                         "plugin {} lyric fetch failed: {}",
                                                         id.provider(),
                                                         safeMessage(error));
+                                                if (preferWord && !LyricParser.hasWordTiming(cachedLines)) {
+                                                    tryCrossSourceWordTimedLyrics(
+                                                            track, id.provider(), canonical, cachedLines);
+                                                }
                                                 publishNoLyricsIfPending(track);
                                                 return;
                                             }
                                             try {
                                                 List<LyricLine> lines =
-                                                        LyricParser.fromPluginAssets(payload);
+                                                        LyricParser.fromPluginAssets(payload, preferWord);
+                                                if (preferWord
+                                                        && LyricParser.hasWordTiming(cachedLines)
+                                                        && !LyricParser.hasWordTiming(lines)) {
+                                                    List<LyricLine> merged =
+                                                            LyricParser.mergeMissingSidecars(cachedLines, lines);
+                                                    pluginLyricMem.put(canonical, merged);
+                                                    if (merged != cachedLines) {
+                                                        applyLyricsIfCurrent(track, merged);
+                                                    }
+                                                    return;
+                                                }
                                                 if (!lines.isEmpty())
                                                     pluginLyricMem.put(canonical, lines);
                                                 applyLyricsIfCurrent(track, lines);
+                                                if (preferWord && !LyricParser.hasWordTiming(lines)) {
+                                                    tryCrossSourceWordTimedLyrics(
+                                                            track, id.provider(), canonical, lines);
+                                                }
                                             } catch (RuntimeException parseError) {
                                                 Logger.warn(
                                                         "plugin {} lyric parse failed: {}",
@@ -7405,6 +8324,88 @@ public final class PlayerController {
                         publishNoLyricsIfPending(track);
                     }
                 });
+    }
+
+    /**
+     * Best-effort background upgrade when {@link #preferWordTimedLyrics} is enabled and the
+     * active source only returned plain line-by-line LRC: ask other enabled match-capable
+     * providers for a word-timed lyric (TTML/YRC/QRC/LYS) and swap it in if the track is
+     * still current.
+     */
+    private void tryCrossSourceWordTimedLyrics(Track track, String excludeProvider,
+                                              String canonical, List<LyricLine> fallbackLines) {
+        if (!preferWordTimedLyrics || track == null || !isCurrentTrack(track)) return;
+        String titleText = track.title != null ? track.title.trim() : "";
+        if (titleText.isEmpty()) return;
+        String artistText = track.artist != null ? track.artist.trim() : "";
+        String albumText = track.album != null ? track.album.trim() : "";
+        long duration = Math.max(0L, track.durationMs);
+        List<String> candidates = new ArrayList<>();
+        for (String providerId : matchSongProviderIds()) {
+            if (!providerId.equals(excludeProvider)
+                    && pluginHasCapability(providerId, ProviderCapability.LYRICS)) {
+                candidates.add(providerId);
+            }
+        }
+        if (candidates.isEmpty()) return;
+        tryNextWordTimedLyricProvider(track, canonical, titleText, artistText, albumText,
+                duration, candidates, 0, fallbackLines);
+    }
+
+    private void tryNextWordTimedLyricProvider(Track track, String canonical, String titleText,
+                                               String artistText, String albumText, long duration,
+                                               List<String> candidates, int idx,
+                                               List<LyricLine> fallbackLines) {
+        if (!preferWordTimedLyrics || idx >= candidates.size() || !isCurrentTrack(track)) return;
+        String providerId = candidates.get(idx);
+        pluginProviders.matchSong(providerId, titleText, artistText, albumText, duration)
+                .whenCompleteAsync((matched, matchErr) -> {
+                    if (!preferWordTimedLyrics || !isCurrentTrack(track)) return;
+                    if (matchErr != null || matched == null || matched.id == null || matched.id.isEmpty()) {
+                        tryNextWordTimedLyricProvider(track, canonical, titleText, artistText, albumText,
+                                duration, candidates, idx + 1, fallbackLines);
+                        return;
+                    }
+                    final MediaId matchedId;
+                    try {
+                        matchedId = MediaId.parse(matched.id).requireKind(MediaKind.SONG);
+                    } catch (IllegalArgumentException ignored) {
+                        tryNextWordTimedLyricProvider(track, canonical, titleText, artistText, albumText,
+                                duration, candidates, idx + 1, fallbackLines);
+                        return;
+                    }
+                    if ("netease".equals(matchedId.provider())) {
+                        try {
+                            List<LyricLine> amll = tryAmllTtml(Long.parseLong(matchedId.nativeId()));
+                            if (LyricParser.hasWordTiming(amll)) {
+                                List<LyricLine> merged =
+                                        LyricParser.mergeMissingSidecars(amll, fallbackLines);
+                                pluginLyricMem.put(canonical, merged);
+                                applyLyricsIfCurrent(track, merged);
+                                return;
+                            }
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                    pluginProviders.lyrics(matchedId).whenCompleteAsync((altPayload, lyrErr) -> {
+                        if (!preferWordTimedLyrics || !isCurrentTrack(track)) return;
+                        if (lyrErr == null && altPayload != null) {
+                            try {
+                                List<LyricLine> altLines = LyricParser.fromPluginAssets(altPayload, true);
+                                if (LyricParser.hasWordTiming(altLines)) {
+                                    List<LyricLine> merged =
+                                            LyricParser.mergeMissingSidecars(altLines, fallbackLines);
+                                    pluginLyricMem.put(canonical, merged);
+                                    applyLyricsIfCurrent(track, merged);
+                                    return;
+                                }
+                            } catch (RuntimeException ignored) {
+                            }
+                        }
+                        tryNextWordTimedLyricProvider(track, canonical, titleText, artistText, albumText,
+                                duration, candidates, idx + 1, fallbackLines);
+                    }, ioWorker);
+                }, ioWorker);
     }
 
     /**
@@ -7477,6 +8478,9 @@ public final class PlayerController {
     private void preparePluginPlayback(Track track, boolean keepLyrics, long coverRevision) {
         playbackSession.resolving = true;
         long request = playbackSession.request();
+        // Start lyrics lookup immediately in parallel with audio cache check & stream resolution
+        // instead of waiting for resolveStream() network round-trip to finish.
+        if (!keepLyrics) loadPluginLyrics(track);
         ioWorker.submit(
                 () -> {
                     String cached = diskCache.getAudio(track.canonicalId());
@@ -7500,7 +8504,6 @@ public final class PlayerController {
                                             playbackSession.startPositionMs);
                                 if (!playbackSession.playing) backend.pause();
                                 playing.set(playbackSession.playing);
-                                if (!keepLyrics) loadPluginLyrics(track);
                                 if (cached == null) cachePluginAudioAfterStart(track);
                                 notifyPlayback();
                             });
@@ -7532,11 +8535,12 @@ public final class PlayerController {
      */
     private void requestPluginStream(MediaId id, String level, long request, Track track,
                                      long expectedCoverRevision) {
-        requestPluginStream(id, level, request, track, expectedCoverRevision, true);
+        requestPluginStream(id, level, request, track, expectedCoverRevision, true, true, null);
     }
 
     private void requestPluginStream(MediaId id, String level, long request, Track track,
-                                     long expectedCoverRevision, boolean allowCrossSourceFallback) {
+                                     long expectedCoverRevision, boolean allowCrossSourceFallback,
+                                     boolean skipOnFailure, Runnable onSwitchFailed) {
         final String requestedLevel = level == null || level.isEmpty() ? "standard" : level;
         pluginProviders
                 .resolveStream(id, requestedLevel)
@@ -7556,17 +8560,21 @@ public final class PlayerController {
                                                         "plugin {} resolve failed at {}, retrying at standard",
                                                         id.provider(), requestedLevel);
                                                 requestPluginStream(id, "standard", request, track,
-                                                        expectedCoverRevision, allowCrossSourceFallback);
+                                                        expectedCoverRevision, allowCrossSourceFallback,
+                                                        skipOnFailure, onSwitchFailed);
                                                 return;
                                             }
                                             completePluginResolution(
                                                     request,
                                                     track,
                                                     id,
+                                                    requestedLevel,
                                                     stream,
                                                     error,
                                                     expectedCoverRevision,
-                                                    allowCrossSourceFallback);
+                                                    allowCrossSourceFallback,
+                                                    skipOnFailure,
+                                                    onSwitchFailed);
                                         }));
     }
 
@@ -7577,17 +8585,20 @@ public final class PlayerController {
             StreamDescriptor stream,
             Throwable error,
             long expectedCoverRevision) {
-        completePluginResolution(request, track, id, stream, error, expectedCoverRevision, true);
+        completePluginResolution(request, track, id, null, stream, error, expectedCoverRevision, true, true, null);
     }
 
     private void completePluginResolution(
             long request,
             Track track,
             MediaId id,
+            String resolvedLevel,
             StreamDescriptor stream,
             Throwable error,
             long expectedCoverRevision,
-            boolean allowCrossSourceFallback) {
+            boolean allowCrossSourceFallback,
+            boolean skipOnFailure,
+            Runnable onSwitchFailed) {
         if (!playbackSession.accepts(request, track)) return;
         playbackSession.resolving = false;
         if (error != null || stream == null || stream.url == null || stream.url.isEmpty()) {
@@ -7620,21 +8631,37 @@ public final class PlayerController {
                                             request,
                                             track,
                                             expectedCoverRevision,
-                                            false);
+                                            false,
+                                            skipOnFailure,
+                                            onSwitchFailed);
                                 } else {
                                     playbackSession.resolving = false;
                                     Logger.warn(
                                             "plugin {} stream resolve failed and cross-source fallback found no match: {}",
                                             id.provider(), reason);
-                                    skipUnplayable(track, I18n.tr("toast.play.pluginStreamFailed"));
+                                    if (skipOnFailure) {
+                                        skipUnplayable(track, I18n.tr("toast.play.pluginStreamFailed"));
+                                    } else {
+                                        if (onSwitchFailed != null) onSwitchFailed.run();
+                                        showToast(I18n.tr("toast.play.pluginStreamFailed"));
+                                    }
                                 }
                             }));
                     return;
                 }
             }
             Logger.warn("plugin {} stream resolve failed: {}", id.provider(), reason);
-            skipUnplayable(track, I18n.tr("toast.play.pluginStreamFailed"));
+            if (skipOnFailure) {
+                skipUnplayable(track, I18n.tr("toast.play.pluginStreamFailed"));
+            } else {
+                if (onSwitchFailed != null) onSwitchFailed.run();
+                showToast(I18n.tr("toast.play.pluginStreamFailed"));
+            }
             return;
+        }
+        playbackSession.activeMediaId = id;
+        if (resolvedLevel != null && !resolvedLevel.isEmpty()) {
+            currentQuality.set(resolvedLevel);
         }
         track.streamUrl = stream.url;
         track.streamHeaders.clear();
@@ -7653,8 +8680,13 @@ public final class PlayerController {
                     durationMs.set(track.durationMs);
                     if (stream.trial) showToast(I18n.tr("toast.play.trialOnly"));
                 });
-        updateCover(track, expectedCoverRevision);
-        loadPluginLyrics(track);
+        String nextCover = orEmpty(track.coverUrl);
+        if (!nextCover.isEmpty() && !nextCover.equals(coverUrl.peek())) {
+            updateCover(track, expectedCoverRevision);
+        }
+        if (!track.canonicalId().equals(lastPluginLyricsRequestedId)) {
+            loadPluginLyrics(track);
+        }
         Logger.info("play plugin {}: {}", id.provider(), track.title);
         playBackend(stream.url, stream.headers, playbackSession.startPositionMs);
         if (!playbackSession.playing) backend.pause();
@@ -8999,6 +10031,29 @@ public final class PlayerController {
         }
         searchRows.set(rows);
         if ("song".equals(searchMode.peek())) resultCount.set(rows.size());
+    }
+
+    /**
+     * Start the selected song in its source queue by stable identity ({@code mediaId} or
+     * {@code filePath}) so async search reordering never plays the wrong track (issue #202).
+     */
+    public void playSearchRow(String mediaId, String filePath) {
+        synchronized (ControllerLock.MONITOR) {
+            String safeMediaId = orEmpty(mediaId);
+            String safeFilePath = orEmpty(filePath);
+            if (safeMediaId.isEmpty() && safeFilePath.isEmpty()) return;
+            List<SearchRow> rows = searchRows.peek();
+            if (rows == null) return;
+            for (int i = 0; i < rows.size(); i++) {
+                SearchRow row = rows.get(i);
+                boolean match = safeMediaId.isEmpty()
+                        ? safeFilePath.equals(row.filePath)
+                        : safeMediaId.equals(row.mediaId);
+                if (!match) continue;
+                playSearchRow(i);
+                return;
+            }
+        }
     }
 
     /**
@@ -10665,46 +11720,99 @@ public final class PlayerController {
                                         }));
     }
 
+    private static final int UNLIKE_BATCH_CONCURRENCY = 3;
+    volatile long unlikeItemTimeoutMs = 15_000L;
+
     public void unlikeMediaMany(String idsText) {
+        final List<MediaId> eligible = new ArrayList<>();
         synchronized (ControllerLock.MONITOR) {
             List<String> ids = splitIds(idsText);
             if (ids.isEmpty()) return;
-            worker.submit(
-                    () -> {
-                        int count = 0;
-                        for (String raw : ids) {
-                            if (unlikeOne(raw)) count++;
-                        }
-                        final int removed = count;
-                        post(
-                                () -> {
-                                    showToast(
-                                            removed > 0
-                                                    ? I18n.tr(
-                                                            "toast.playlist.songsUnliked", removed)
-                                                    : I18n.tr("toast.unlike.failed"));
-                                    // Same staleness as the single-song toggle: refresh once for
-                                    // the
-                                    // whole batch rather than once per song.
-                                    if (removed > 0) loadMyPlaylists();
-                                });
-                    });
+            for (String raw : ids) {
+                try {
+                    MediaId id = MediaId.parse(raw).requireKind(dev.t1m3.qplayer.media.MediaKind.SONG);
+                    if (providerLoggedIn(id.provider())
+                            && pluginHasCapability(id.provider(), ProviderCapability.LIKE)) {
+                        eligible.add(id);
+                    }
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
+        }
+        if (eligible.isEmpty()) {
+            post(() -> showToast(I18n.tr("toast.unlike.failed")));
+            return;
+        }
+        final java.util.concurrent.atomic.AtomicInteger nextIndex =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.concurrent.atomic.AtomicInteger remaining =
+                new java.util.concurrent.atomic.AtomicInteger(eligible.size());
+        final java.util.concurrent.atomic.AtomicInteger removedCount =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        int initial = Math.min(UNLIKE_BATCH_CONCURRENCY, eligible.size());
+        for (int i = 0; i < initial; i++) {
+            dispatchNextUnlike(eligible, nextIndex, remaining, removedCount);
         }
     }
 
-    private boolean unlikeOne(String raw) {
+    private void dispatchNextUnlike(
+            List<MediaId> eligible,
+            java.util.concurrent.atomic.AtomicInteger nextIndex,
+            java.util.concurrent.atomic.AtomicInteger remaining,
+            java.util.concurrent.atomic.AtomicInteger removedCount) {
+        int idx = nextIndex.getAndIncrement();
+        if (idx >= eligible.size()) return;
+        final MediaId id = eligible.get(idx);
+        final CompletableFuture<Boolean> guarded = new CompletableFuture<>();
+        java.util.concurrent.ScheduledFuture<?> timeoutTask = null;
+        long timeoutMs = Math.max(50L, unlikeItemTimeoutMs);
         try {
-            MediaId id = MediaId.parse(raw).requireKind(dev.t1m3.qplayer.media.MediaKind.SONG);
-            if (!providerLoggedIn(id.provider())
-                    || !pluginHasCapability(id.provider(), ProviderCapability.LIKE)) return false;
-            Boolean success = pluginProviders.setLiked(id, false).get();
-            if (!Boolean.TRUE.equals(success)) return false;
-            post(() -> applyPluginLiked(id, false));
-            return true;
-        } catch (Exception error) {
-            Logger.warn("unlike {} failed: {}", raw, safeMessage(error));
-            return false;
+            if (!fadeWorker.isShutdown()) {
+                timeoutTask = fadeWorker.schedule(
+                        () -> guarded.completeExceptionally(
+                                new java.util.concurrent.TimeoutException("unlike timed out: " + id)),
+                        timeoutMs,
+                        TimeUnit.MILLISECONDS);
+            }
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            guarded.complete(Boolean.FALSE);
         }
+        final java.util.concurrent.ScheduledFuture<?> scheduledTimeout = timeoutTask;
+        try {
+            pluginProviders.setLiked(id, false).whenComplete((ok, err) -> {
+                if (err != null) guarded.completeExceptionally(err);
+                else guarded.complete(ok);
+            });
+        } catch (Throwable error) {
+            guarded.completeExceptionally(error);
+        }
+        guarded.whenComplete((ok, error) -> {
+            if (scheduledTimeout != null) scheduledTimeout.cancel(false);
+            if (error == null && Boolean.TRUE.equals(ok)) {
+                removedCount.incrementAndGet();
+                post(() -> applyPluginLiked(id, false));
+            } else if (error != null) {
+                Logger.warn("unlike {} failed: {}", id, safeMessage(error));
+            }
+            if (remaining.decrementAndGet() == 0) {
+                final int removed = removedCount.get();
+                post(() -> {
+                    showToast(
+                            removed > 0
+                                    ? I18n.tr("toast.playlist.songsUnliked", removed)
+                                    : I18n.tr("toast.unlike.failed"));
+                    // Same staleness as the single-song toggle: refresh once for the
+                    // whole batch rather than once per song.
+                    if (removed > 0) loadMyPlaylists();
+                });
+            } else {
+                try {
+                    ioWorker.execute(() -> dispatchNextUnlike(
+                            eligible, nextIndex, remaining, removedCount));
+                } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                }
+            }
+        });
     }
 
     // --- Liking an arbitrary row (search results, queue) --------------------
@@ -11043,7 +12151,10 @@ public final class PlayerController {
         likedCount.set(pluginLikedSet.size());
         likedRevision.set(likedRevision.peek() + 1);
         Track current = currentTrack();
-        if (current != null && key.equals(current.canonicalId())) currentLiked.set(liked);
+        if (current != null && key.equals(current.canonicalId())) {
+            currentLiked.set(liked);
+            notifyPlayback();
+        }
     }
 
     /** Like / unlike the current netease track. */
@@ -11435,8 +12546,24 @@ public final class PlayerController {
 
     /** Mint a login key + matrix off-thread; publishes to {@link #qrImage}/{@link #qrStatus}. */
     public void startQrLogin() {
+        startQrLogin(null);
+    }
+
+    /** Mint a login key + matrix for a specific QR method (or the default when null/empty). */
+    public void startQrLogin(String methodId) {
         synchronized (ControllerLock.MONITOR) {
             if (!Boolean.TRUE.equals(pluginLoginMethodsReady.peek())) return;
+            if (methodId != null && !methodId.isEmpty()) {
+                List<LoginMethod> methods = loginMethods.peek();
+                if (methods != null) {
+                    for (LoginMethod m : methods) {
+                        if (m != null && "qr".equals(m.type) && methodId.equals(m.id)) {
+                            pluginQrMethodId = m.id;
+                            break;
+                        }
+                    }
+                }
+            }
             final long generation = invalidatePluginLoginAttempt();
             qrStatus.set(0);
             qrImage.set(Collections.<List<Boolean>>emptyList());
@@ -11445,8 +12572,9 @@ public final class PlayerController {
             webLoginError.set("");
             if (!pendingPluginLoginProvider.isEmpty() && !pluginQrMethodId.isEmpty()) {
                 final String provider = pendingPluginLoginProvider;
+                final String activeMethodId = pluginQrMethodId;
                 pluginAccounts
-                        .begin(provider, pluginQrMethodId)
+                        .begin(provider, activeMethodId)
                         .whenComplete(
                                 (challenge, error) ->
                                         post(
@@ -11836,7 +12964,9 @@ public final class PlayerController {
                 fadeCompleteAction = null;
             }
             stopLoginPoll();
+            lyricTranslateGeneration.incrementAndGet();
             worker.shutdownNow();
+            translateWorker.shutdownNow();
             fadeWorker.shutdownNow();
             monetFetchWorker.shutdownNow();
             monetWorker.shutdownNow();
@@ -11876,6 +13006,7 @@ public final class PlayerController {
         }
         awaitStopped(worker);
         awaitStopped(fadeWorker);
+        awaitStopped(translateWorker);
         awaitStopped(monetFetchWorker);
         awaitStopped(monetWorker);
         // No worker can re-enable a runtime after this point. Closing actors also
@@ -11957,6 +13088,7 @@ public final class PlayerController {
         ioWorker.submit(
                 () -> {
                     long bytes = diskCache.totalSize();
+                    lyricTranslationCache.refreshCount();
                     post(() -> cacheSizeMB.set(bytes / (1024 * 1024)));
                 });
     }
@@ -11987,10 +13119,189 @@ public final class PlayerController {
         }
     }
 
+    public void onAppLanguageChanged() {
+        synchronized (ControllerLock.MONITOR) {
+            wakeRenderer();
+            if (lyricTranslateTarget == 0
+                    && !baseLyrics.isEmpty()
+                    && !LyricTranslator.hasTranslations(baseLyrics)) {
+                applyLyrics(baseLyrics);
+            }
+        }
+    }
+
+    public void notifyLyricConfigChanged() {
+        synchronized (ControllerLock.MONITOR) {
+            wakeRenderer();
+        }
+    }
+
+    public void setLyricTranslationVisible(boolean visible) {
+        synchronized (ControllerLock.MONITOR) {
+            lyricTranslationVisible.set(visible);
+            LyricConfig.instance.showTranslation.setValue(visible);
+            wakeRenderer();
+            if (visible && lyricAutoTranslate
+                    && !Boolean.TRUE.equals(lyricHasTranslation.peek())
+                    && !Boolean.TRUE.equals(lyricTranslating.peek())
+                    && !baseLyrics.isEmpty()) {
+                applyLyrics(baseLyrics);
+            }
+        }
+    }
+
+    public void setLyricAutoTranslate(boolean auto) {
+        synchronized (ControllerLock.MONITOR) {
+            if (this.lyricAutoTranslate == auto) return;
+            this.lyricAutoTranslate = auto;
+            if (auto && !Boolean.TRUE.equals(lyricHasTranslation.peek())
+                    && !Boolean.TRUE.equals(lyricTranslating.peek())
+                    && !baseLyrics.isEmpty()) {
+                applyLyrics(baseLyrics);
+            }
+        }
+    }
+
+    public void setLyricTranslateTarget(int target) {
+        synchronized (ControllerLock.MONITOR) {
+            if (this.lyricTranslateTarget == target) return;
+            this.lyricTranslateTarget = target;
+            if (!baseLyrics.isEmpty() && !LyricTranslator.hasTranslations(baseLyrics)) {
+                applyLyrics(baseLyrics);
+            }
+        }
+    }
+
+    public void setLyricTranslateEngine(int engine) {
+        synchronized (ControllerLock.MONITOR) {
+            this.lyricTranslateEngine = engine == LyricTranslator.ENGINE_AI
+                    ? LyricTranslator.ENGINE_AI
+                    : LyricTranslator.ENGINE_ONLINE;
+        }
+    }
+
+    public void setLyricTranslateAiBaseUrl(String url) {
+        synchronized (ControllerLock.MONITOR) {
+            this.lyricTranslateAiBaseUrl = url != null ? url.trim() : "";
+        }
+    }
+
+    public void setLyricTranslateAiApiKey(String key) {
+        synchronized (ControllerLock.MONITOR) {
+            this.lyricTranslateAiApiKey = key != null ? key.trim() : "";
+        }
+    }
+
+    public void setLyricTranslateAiModel(String model) {
+        synchronized (ControllerLock.MONITOR) {
+            this.lyricTranslateAiModel = model != null ? model.trim() : "";
+        }
+    }
+
+    /** Translate current lyrics on demand (uses cache first unless none exists). */
+    public void toggleLyricTranslation() {
+        requestCurrentLyricTranslation(false, false);
+    }
+
+    /** Force re-translate current lyrics with the active engine and update cache. */
+    public void retranslateCurrentLyrics() {
+        requestCurrentLyricTranslation(true, true);
+    }
+
+    private void requestCurrentLyricTranslation(boolean forceRefresh, boolean overwriteExisting) {
+        final List<LyricLine> source;
+        final Track cur;
+        final long gen;
+        final int priorityLine;
+        final String sig;
+        final String targetLang;
+        final LyricTranslator.Config config;
+        synchronized (ControllerLock.MONITOR) {
+            if (baseLyrics == null || baseLyrics.isEmpty()
+                    || Boolean.TRUE.equals(lyricsCoverOnly.peek())) {
+                showToast(I18n.tr("toast.lyricTranslate.empty"));
+                return;
+            }
+            if (Boolean.TRUE.equals(lyricTranslating.peek())) return;
+            if (!forceRefresh && Boolean.TRUE.equals(lyricHasTranslation.peek())) {
+                return;
+            }
+            sig = LyricTranslator.lyricsSignature(baseLyrics);
+            if (sig.isEmpty()) {
+                showToast(I18n.tr("toast.lyricTranslate.empty"));
+                return;
+            }
+            source = baseLyrics;
+            cur = playbackSession.current();
+            priorityLine = Math.max(0, lyricIndex.peek() != null ? lyricIndex.peek() : 0);
+            targetLang = LyricTranslator.resolveTargetLanguage(lyricTranslateTarget);
+            config = currentTranslateConfig(targetLang);
+            gen = lyricTranslateGeneration.incrementAndGet();
+            lyricTranslating.set(true);
+        }
+        final String title = cur != null ? cur.title : "";
+        final String artist = cur != null ? cur.artist : "";
+        boolean queued = submitTranslateTask(() -> {
+            if (lyricTranslateGeneration.get() != gen) return;
+            if (!forceRefresh) {
+                Map<String, String> diskHit = lyricTranslationCache.get(sig, targetLang);
+                if (diskHit != null && !diskHit.isEmpty()) {
+                    onMain(() -> {
+                        if (lyricTranslateGeneration.get() != gen || !isCurrentTrack(cur)) return;
+                        lyricTranslating.set(false);
+                        publishLyricLines(
+                                LyricTranslator.copyLinesWithTranslations(source, diskHit, false),
+                                true,
+                                true);
+                        showToast(I18n.tr("toast.lyricTranslate.done"));
+                    });
+                    return;
+                }
+            }
+            executeLyricTranslationTask(
+                    gen, cur, source, sig, title, artist, config, priorityLine, overwriteExisting, true);
+        });
+        if (!queued) {
+            synchronized (ControllerLock.MONITOR) {
+                if (lyricTranslateGeneration.get() == gen) lyricTranslating.set(false);
+            }
+        }
+    }
+
+    public int lyricTranslationCacheCount() {
+        return lyricTranslationCache.peekCount();
+    }
+
+    public void clearLyricTranslationCache() {
+        synchronized (ControllerLock.MONITOR) {
+            lyricTranslateGeneration.incrementAndGet();
+            lyricTranslating.set(false);
+        }
+        ioWorker.submit(() -> {
+            lyricTranslationCache.clearAll();
+            onMain(() -> {
+                if (Boolean.TRUE.equals(lyricTranslatedByEngine.peek()) && !baseLyrics.isEmpty()) {
+                    publishLyricLines(baseLyrics, LyricTranslator.hasTranslations(baseLyrics), false);
+                }
+            });
+            showToast(I18n.tr("toast.lyricTranslate.cacheCleared"));
+        });
+    }
+
     public void clearDiskCache() {
+        synchronized (ControllerLock.MONITOR) {
+            lyricTranslateGeneration.incrementAndGet();
+            lyricTranslating.set(false);
+        }
         ioWorker.submit(
                 () -> {
                     diskCache.clearAll();
+                    lyricTranslationCache.clearAll();
+                    onMain(() -> {
+                        if (Boolean.TRUE.equals(lyricTranslatedByEngine.peek()) && !baseLyrics.isEmpty()) {
+                            publishLyricLines(baseLyrics, LyricTranslator.hasTranslations(baseLyrics), false);
+                        }
+                    });
                     refreshCacheSize();
                     showToast(I18n.tr("toast.cache.cleared"));
                 });

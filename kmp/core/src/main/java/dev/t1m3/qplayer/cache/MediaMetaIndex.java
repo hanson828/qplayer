@@ -47,6 +47,7 @@ public final class MediaMetaIndex {
                 synchronized (byId) {
                     for (Entry entry : state.items) if (valid(entry)) byId.put(entry.id, entry);
                 }
+                return;
             }
             migrateLegacy();
         } catch (Throwable error) {
@@ -123,8 +124,7 @@ public final class MediaMetaIndex {
         List<Track> result = new ArrayList<>();
         for (int i = values.size() - 1; i >= 0 && result.size() < limit; i--) {
             Entry entry = values.get(i);
-            if (entry.title.toLowerCase(Locale.ROOT).contains(query)
-                    || entry.artist.toLowerCase(Locale.ROOT).contains(query)) {
+            if (entry.titleLower().contains(query) || entry.artistLower().contains(query)) {
                 result.add(toTrack(entry));
             }
         }
@@ -169,7 +169,7 @@ public final class MediaMetaIndex {
     private static Track toTrack(Entry entry) {
         Track track = new Track();
         track.mediaId = entry.id;
-        track.source = "local".equals(MediaId.parse(entry.id).provider())
+        track.source = entry.id.startsWith("local:")
                 ? Track.Source.LOCAL : Track.Source.PLUGIN;
         track.title = entry.title;
         track.artist = entry.artist;
@@ -206,5 +206,25 @@ public final class MediaMetaIndex {
         String album = "";
         String artworkUrl = "";
         long durationMs;
+        private transient String titleLowerCache;
+        private transient String artistLowerCache;
+
+        String titleLower() {
+            String cached = titleLowerCache;
+            if (cached == null) {
+                cached = title != null ? title.toLowerCase(Locale.ROOT) : "";
+                titleLowerCache = cached;
+            }
+            return cached;
+        }
+
+        String artistLower() {
+            String cached = artistLowerCache;
+            if (cached == null) {
+                cached = artist != null ? artist.toLowerCase(Locale.ROOT) : "";
+                artistLowerCache = cached;
+            }
+            return cached;
+        }
     }
 }

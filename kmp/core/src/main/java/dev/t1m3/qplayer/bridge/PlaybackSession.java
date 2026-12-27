@@ -1,5 +1,6 @@
 package dev.t1m3.qplayer.bridge;
 
+import dev.t1m3.qplayer.media.MediaId;
 import dev.t1m3.qplayer.model.Track;
 import java.util.ArrayList;
 import java.util.List;
@@ -11,12 +12,19 @@ final class PlaybackSession {
     boolean playing;
     boolean resolving;
     long startPositionMs;
+    MediaId activeMediaId;
     private long request;
 
     long select(boolean desiredPlaying) {
         requireOwner();
         playing = desiredPlaying;
         resolving = false;
+        activeMediaId = null;
+        return ++request;
+    }
+
+    long nextRequest() {
+        requireOwner();
         return ++request;
     }
 
@@ -39,6 +47,7 @@ final class PlaybackSession {
     void invalidate() {
         requireOwner();
         resolving = false;
+        activeMediaId = null;
         ++request;
     }
 

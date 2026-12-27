@@ -32,14 +32,23 @@ fun PlaylistContextMenu(
     point: DpOffset? = null,
     onDelete: () -> Unit = {},
     onUnsubscribe: () -> Unit = {},
+    onHide: (() -> Unit)? = null,
 ) {
     val open by rememberUpdatedState(onOpen)
     val delete by rememberUpdatedState(onDelete)
     val unsubscribe by rememberUpdatedState(onUnsubscribe)
-    var entries by remember(expanded, playlist) { mutableStateOf<List<MenuEntry>>(emptyList()) }
+    val hide by rememberUpdatedState(onHide)
+    var entries by remember(expanded, playlist, onHide != null) { mutableStateOf<List<MenuEntry>>(emptyList()) }
     if (expanded && playlist != null && playlist.id.isNotEmpty()) {
-        LaunchedEffect(playlist) {
-            entries = buildPlaylistMenu(bridge, playlist, { open() }, { delete() }, { unsubscribe() })
+        LaunchedEffect(playlist, onHide != null) {
+            entries = buildPlaylistMenu(
+                bridge = bridge,
+                playlist = playlist,
+                onOpen = { open() },
+                onDelete = { delete() },
+                onUnsubscribe = { unsubscribe() },
+                onHide = if (onHide != null) { { hide?.invoke() } } else null,
+            )
         }
     }
     MiuixMenu(
@@ -56,6 +65,7 @@ private suspend fun buildPlaylistMenu(
     onOpen: () -> Unit,
     onDelete: () -> Unit,
     onUnsubscribe: () -> Unit,
+    onHide: (() -> Unit)? = null,
 ): List<MenuEntry> {
     val pid = playlist.id
     val items = mutableListOf<MenuEntry>(
@@ -73,6 +83,9 @@ private suspend fun buildPlaylistMenu(
     items += MenuEntry.Item(bridge.text("menu.copyLink"), "link") {
         if (pid.contains(':')) bridge.songActions.shareMedia(pid)
         else pid.toLongOrNull()?.let { bridge.library.copyPlaylistLink(it) }
+    }
+    if (onHide != null && !pid.startsWith("local:playlist:")) {
+        items += MenuEntry.Item(bridge.text("menu.hidePlaylist"), "visibility_off", action = onHide)
     }
     if (playlist.subscribed) {
         items += MenuEntry.Item(bridge.text("menu.unsubscribePlaylist"), "bookmark_remove", action = onUnsubscribe)

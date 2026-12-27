@@ -1,4 +1,7 @@
 {
+  "reflection": [
+    { "type": "dev.t1m3.qplayer.lyric.Icu4jUnicodeBreaksBackend", "methods": [{ "name": "<init>", "parameterTypes": [] }] }
+  ],
   "resources": [
     { "glob": "fonts/PingFangSC-*.otf.xz" }
   ]

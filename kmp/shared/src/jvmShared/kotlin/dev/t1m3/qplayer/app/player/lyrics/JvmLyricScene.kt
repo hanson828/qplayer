@@ -66,7 +66,8 @@ private fun JvmLyricBody(
     val timeline by bridge.lyricRenderTimeline.collectAsState()
     val insets = system.insets
     val visible by remember(motion) { derivedStateOf { motion.slide > 0.001f } }
-    val active = lyrics.lyricsOpen || visible
+    val occludedByTempera by remember(motion) { derivedStateOf { motion.temperaOpacity >= 0.999f } }
+    val active = (lyrics.lyricsOpen || visible) && !occludedByTempera
     val coverOnly = lyrics.lyricsCoverOnly || lyrics.coverModeManual
     val duration by rememberUpdatedState(playback.durationMs)
     val latestPlaying by rememberUpdatedState(playback.playing)

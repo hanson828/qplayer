@@ -69,7 +69,14 @@ public final class Fonts {
     // bundled faces.
     private static String activeFamily;
     private static final Map<Long, Font> cache = new HashMap<>();
+    private static final java.util.concurrent.atomic.AtomicLong GENERATION =
+            new java.util.concurrent.atomic.AtomicLong();
     private static final Object LOCK = new Object();
+
+    /** Monotonically incremented whenever active faces change across any global font selection or index reload. */
+    public static long generation() {
+        return GENERATION.get();
+    }
     private static final Executor WARMUP = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "qplayer-font-warmup");
         thread.setDaemon(true);
@@ -151,7 +158,7 @@ public final class Fonts {
         try {
             FontMgr mgr = FontMgr.Companion.getDefault();
             byte[] bytes = indexBytes(family, weight);
-            if (mgr != null && bytes != null) face = atWeight(make(mgr, bytes), weight);
+            if (mgr != null && bytes != null) face = atWeightOwned(make(mgr, bytes), weight);
         } catch (Throwable ignored) {
             // An unreadable or unparseable file is just a family we can't offer.
         }
@@ -290,14 +297,20 @@ public final class Fonts {
                 // matchFamilyStyle returns the closest face even for an unknown
                 // family, so confirm the result actually carries the glyph.
                 Typeface t = SkiaInterop.matchFamilyStyle(mgr, name, weight);
-                if (t != null && covers(t, probe)) return atWeight(t, weight);
+                if (t != null) {
+                    if (covers(t, probe)) return atWeightOwned(t, weight);
+                    t.close();
+                }
             }
             // Ask for ANY installed font covering the character instead of guessing
             // family names — some OEM skins ship their CJK face under a name no
             // candidate list would have.
             try {
                 Typeface t = SkiaInterop.matchFamilyStyleCharacter(mgr, null, weight, bcp47, probe);
-                if (t != null && covers(t, probe)) return atWeight(t, weight);
+                if (t != null) {
+                    if (covers(t, probe)) return atWeightOwned(t, weight);
+                    t.close();
+                }
             } catch (Throwable ignored) {
                 // fall through
             }
@@ -392,6 +405,7 @@ public final class Fonts {
         FontMgr mgr = FontMgr.Companion.getDefault();
         if (selection != null && mgr != null) {
             Typeface base;
+            boolean baseOwned = true;
             if (SYSTEM.equals(selection)) {
                 base = systemDefaultFace(mgr);
             } else {
@@ -402,7 +416,11 @@ public final class Fonts {
                 // Trust the name, not the non-null.
                 if (!isFamily(base, selection)) {
                     Typeface fromFile = indexFace(selection, WEIGHT_VALUES[Weight.REGULAR.ordinal()]);
-                    if (fromFile != null) base = fromFile;
+                    if (fromFile != null) {
+                        if (base != null && base != fromFile) base.close();
+                        base = fromFile;
+                        baseOwned = false;
+                    }
                 }
             }
             // A system default with no CJK coverage never becomes `base` (see
@@ -410,7 +428,20 @@ public final class Fonts {
             // (uninstalled, renamed) leaves it null. Either way fall through to
             // the bundled faces rather than leaving faces on a stale typeface.
             String family = base != null ? familyNameOf(base, selection) : null;
-            if (base != null && applyFamilyFaces(mgr, family, base)) {
+            boolean applied = base != null && applyFamilyFaces(mgr, family, base);
+            if (baseOwned && base != null) {
+                boolean retained = false;
+                if (applied) {
+                    for (Typeface face : faces) {
+                        if (face == base) {
+                            retained = true;
+                            break;
+                        }
+                    }
+                }
+                if (!retained) base.close();
+            }
+            if (applied) {
                 activeFamily = family;
                 onFacesChanged();
                 return;
@@ -432,6 +463,7 @@ public final class Fonts {
         KOREAN.invalidateBaseCoverage();
         THAI.invalidateBaseCoverage();
         JAPANESE.invalidateBaseCoverage();
+        GENERATION.incrementAndGet();
     }
 
     /** Resolve the four lyric weights within one family, so the weight setting keeps
@@ -448,11 +480,16 @@ public final class Fonts {
             int target = WEIGHT_VALUES[w.ordinal()];
             Typeface t = family != null
                     ? SkiaInterop.matchFamilyStyle(mgr, family, target) : null;
+            boolean tOwned = t != null;
             // A family only the host's file index knows about resolves to some
             // unrelated face here, so re-read it from the file for this weight.
             if (family != null && !fileIndexes.isEmpty() && !isFamily(t, family)) {
                 Typeface fromFile = indexFace(family, target);
-                if (fromFile != null) t = fromFile;
+                if (fromFile != null) {
+                    if (tOwned && t != null && t != fromFile) t.close();
+                    t = fromFile;
+                    tOwned = false;
+                }
             }
             // matchFamilyStyle never fails outright — it returns the CLOSEST face in
             // the family, so a family with only one weight hands back that same face
@@ -461,7 +498,11 @@ public final class Fonts {
             // as-is.
             if (t == null || SkiaInterop.weightOf(t) != target) {
                 Typeface variable = cloneAtWeight(t != null ? t : base, target);
-                if (variable != null) t = variable;
+                if (variable != null) {
+                    if (tOwned && t != null && variable != t) t.close();
+                    t = variable;
+                    tOwned = true;
+                }
             }
             if (t == null) t = base;
             if (t != null) any = true;
@@ -529,10 +570,16 @@ public final class Fonts {
         // (including the null-family shortcut) has to pass the same covers()
         // check real per-script fallback candidates do.
         Typeface nullFamily = SkiaInterop.matchFamilyStyle(mgr, null, NORMAL_WEIGHT);
-        if (nullFamily != null && covers(nullFamily, '中')) return nullFamily;
+        if (nullFamily != null) {
+            if (covers(nullFamily, '中')) return nullFamily;
+            nullFamily.close();
+        }
         for (String name : SYSTEM_DEFAULT_CANDIDATES) {
             Typeface t = SkiaInterop.matchFamilyStyle(mgr, name, NORMAL_WEIGHT);
-            if (t != null && covers(t, '中')) return t;
+            if (t != null) {
+                if (covers(t, '中')) return t;
+                t.close();
+            }
         }
         // Last resort, same as korean()/thai()/japanese() below: ask the font
         // manager for ANY installed font that covers this codepoint, instead of
@@ -544,7 +591,10 @@ public final class Fonts {
         try {
             Typeface t = SkiaInterop.matchFamilyStyleCharacter(
                 mgr, null, NORMAL_WEIGHT, new String[]{"zh", "zh-CN"}, '中');
-            if (t != null && covers(t, '中')) return t;
+            if (t != null) {
+                if (covers(t, '中')) return t;
+                t.close();
+            }
         } catch (Throwable ignored) {
             // fall through
         }
@@ -657,6 +707,7 @@ public final class Fonts {
             FontMgr mgr = FontMgr.Companion.getDefault();
             if (mgr != null) {
                 Typeface base;
+                boolean baseOwned = true;
                 if (SYSTEM.equals(family)) {
                     // systemDefaultFace only queries NORMAL; re-query by the name it
                     // resolved to so the weight setting reaches the system font too.
@@ -664,15 +715,22 @@ public final class Fonts {
                     String name = base != null ? familyNameOf(base, null) : null;
                     Typeface byWeight = name != null
                             ? SkiaInterop.matchFamilyStyle(mgr, name, target) : null;
-                    if (byWeight != null) base = byWeight;
+                    if (byWeight != null) {
+                        if (base != null && base != byWeight) base.close();
+                        base = byWeight;
+                    }
                 } else {
                     base = SkiaInterop.matchFamilyStyle(mgr, family, target);
                     if (!fileIndexes.isEmpty() && !isFamily(base, family)) {
                         Typeface fromFile = indexFace(family, target);
-                        if (fromFile != null) base = fromFile;
+                        if (fromFile != null) {
+                            if (base != null && base != fromFile) base.close();
+                            base = fromFile;
+                            baseOwned = false;
+                        }
                     }
                 }
-                if (base != null) resolved = atWeight(base, target);
+                if (base != null) resolved = baseOwned ? atWeightOwned(base, target) : atWeight(base, target);
             }
         }
         row[index] = resolved;
@@ -682,9 +740,43 @@ public final class Fonts {
     /** Decode the current lyric face and resolve script fallbacks off the render
      *  thread so the first lyric-page frame is not stalled on xz/OTF work. */
     public static void warmup(Weight weight, float mainSize) {
+        BundledFontLoader loaderToPreload = null;
         synchronized (LOCK) {
             if (bundledLoader == null && bundledFaces[weight.ordinal()] == null
                     && activeFamily == null) {
+                return;
+            }
+            if (activeFamily == null && bundledFaces[weight.ordinal()] == null
+                    && bundledLoader != null) {
+                loaderToPreload = bundledLoader;
+            }
+        }
+        Typeface preloaded = null;
+        if (loaderToPreload != null) {
+            FontMgr mgr = FontMgr.Companion.getDefault();
+            if (mgr != null) {
+                try {
+                    preloaded = make(mgr, loaderToPreload.load(weight));
+                } catch (Throwable ignored) {
+                    preloaded = null;
+                }
+            }
+        }
+        synchronized (LOCK) {
+            if (preloaded != null) {
+                int idx = weight.ordinal();
+                if (bundledLoader == loaderToPreload && bundledFaces[idx] == null) {
+                    bundledFaces[idx] = preloaded;
+                    if (activeFamily == null && faces[idx] == null) {
+                        faces[idx] = preloaded;
+                        faceWeights.put(preloaded.getUniqueId(), WEIGHT_VALUES[idx]);
+                    }
+                    preloaded = null;
+                }
+            }
+            if (bundledLoader == null && bundledFaces[weight.ordinal()] == null
+                    && activeFamily == null) {
+                if (preloaded != null) preloaded.close();
                 return;
             }
             LyricFontSizing.Sizes sizes = LyricFontSizing.fromMain(mainSize);
@@ -696,6 +788,7 @@ public final class Fonts {
             THAI.fontFor(base);
             JAPANESE.fontFor(base);
         }
+        if (preloaded != null) preloaded.close();
     }
 
     public static void warmupAsync(Weight weight, float mainSize) {
@@ -778,6 +871,18 @@ public final class Fonts {
         return variable != null ? variable : t;
     }
 
+    /** Same as {@link #atWeight}, closing {@code t} when a distinct cloned face replaces it. */
+    private static Typeface atWeightOwned(Typeface t, int weight) {
+        if (t == null) return null;
+        if (SkiaInterop.weightOf(t) == weight) return t;
+        Typeface variable = cloneAtWeight(t, weight);
+        if (variable != null && variable != t) {
+            t.close();
+            return variable;
+        }
+        return t;
+    }
+
     /** The weight a lyric face was resolved for — the value get() built it with, or
      *  the face's own OS/2 weight for anything not from the lyric face table. */
     private static int weightOf(Typeface t) {
@@ -793,8 +898,7 @@ public final class Fonts {
 
     private static boolean covers(Typeface t, char c) {
         try {
-            short[] g = t.getStringGlyphs(String.valueOf(c));
-            return g.length > 0 && g[0] != 0;
+            return t.getUTF32Glyph(c) != 0;
         } catch (Throwable e) {
             return false;
         }

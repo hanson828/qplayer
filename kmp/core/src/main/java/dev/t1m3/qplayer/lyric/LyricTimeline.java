@@ -48,13 +48,22 @@ public final class LyricTimeline {
         List<LyricLine> lines = Collections.unmodifiableList(filtered);
         List<Group> groups = buildGroups(lines);
         int[] lineToGroup = new int[lines.size()];
-        for (int groupIndex = 0; groupIndex < groups.size(); groupIndex++) {
+        int groupCount = groups.size();
+        String[] groupTexts = new String[groupCount];
+        String[] groupTranslations = new String[groupCount];
+        @SuppressWarnings("unchecked")
+        List<Syllable>[] groupSyllables = new List[groupCount];
+        for (int groupIndex = 0; groupIndex < groupCount; groupIndex++) {
             Group group = groups.get(groupIndex);
             for (int lineIndex = group.from; lineIndex < group.to; lineIndex++) {
                 lineToGroup[lineIndex] = groupIndex;
             }
+            groupTexts[groupIndex] = textOf(lines, group);
+            groupTranslations[groupIndex] = firstSidecar(lines, group, true);
+            groupSyllables[groupIndex] = displaySyllables(lines, group);
         }
         return new Prepared(lines, groups, lineToGroup,
+                groupTexts, groupTranslations, groupSyllables,
                 perSyllable || linearPlainLrc, perSyllable);
     }
 
@@ -75,6 +84,22 @@ public final class LyricTimeline {
         return result;
     }
 
+    /** Group index displayed in {@link #frameAt(Prepared, long)} ({@code 0} before first line, {@code -1} if empty). */
+    public static int displayGroupIndex(Prepared prepared, long positionMs) {
+        if (prepared == null || prepared.groups.isEmpty()) return -1;
+        int index = activeGroupIndex(prepared.groups, positionMs);
+        return index < 0 ? 0 : index;
+    }
+
+    /** Normalized [0, 1] line progress for {@code groupIndex} at {@code positionMs}, zero-allocation. */
+    public static float progressAt(Prepared prepared, int groupIndex, long positionMs) {
+        if (prepared == null || groupIndex < 0 || groupIndex >= prepared.groups.size()) return 0f;
+        Group group = prepared.groups.get(groupIndex);
+        if (positionMs < group.startMs) return 0f;
+        long span = Math.max(1L, group.endMs - group.startMs);
+        return Math.max(0f, Math.min(1f, (positionMs - group.startMs) / (float) span));
+    }
+
     /**
      * Compact representation at a playback position. Background-vocal lines are
      * included in the active text block; the next main group is supplied for
@@ -86,19 +111,18 @@ public final class LyricTimeline {
         if (index < 0) {
             // Before the first timestamp: keep the upcoming line as current so
             // compact hosts do not fall back to the song title on intro / loop.
-            Group first = prepared.groups.get(0);
-            return new Frame("", textOf(prepared, 0),
-                    firstSidecar(prepared.lines, first, true),
-                    prepared.groups.size() > 1 ? textOf(prepared, 1) : "",
-                    displaySyllables(prepared.lines, first),
+            return new Frame("", prepared.groupTexts[0],
+                    prepared.groupTranslations[0],
+                    prepared.groups.size() > 1 ? prepared.groupTexts[1] : "",
+                    prepared.groupSyllables[0],
                     prepared.animatablePerToken, 0f, 0);
         }
         Group group = prepared.groups.get(index);
-        String previous = index > 0 ? textOf(prepared, index - 1) : "";
-        String current = textOf(prepared, index);
-        String translation = firstSidecar(prepared.lines, group, true);
-        String next = index + 1 < prepared.groups.size() ? textOf(prepared, index + 1) : "";
-        List<Syllable> currentSyllables = displaySyllables(prepared.lines, group);
+        String previous = index > 0 ? prepared.groupTexts[index - 1] : "";
+        String current = prepared.groupTexts[index];
+        String translation = prepared.groupTranslations[index];
+        String next = index + 1 < prepared.groups.size() ? prepared.groupTexts[index + 1] : "";
+        List<Syllable> currentSyllables = prepared.groupSyllables[index];
         long span = Math.max(1L, group.endMs - group.startMs);
         float progress = Math.max(0f, Math.min(1f, (positionMs - group.startMs) / (float) span));
         return new Frame(previous, current, translation, next, currentSyllables,
@@ -121,11 +145,10 @@ public final class LyricTimeline {
         return syllable.startMs;
     }
 
-    private static String textOf(Prepared prepared, int groupIndex) {
-        Group group = prepared.groups.get(groupIndex);
+    private static String textOf(List<LyricLine> lines, Group group) {
         StringBuilder text = new StringBuilder();
         for (int i = group.from; i < group.to; i++) {
-            String value = prepared.lines.get(i).text().trim();
+            String value = lines.get(i).text().trim();
             if (value.isEmpty()) continue;
             if (text.length() > 0) text.append("  ·  ");
             text.append(value);
@@ -274,12 +297,20 @@ public final class LyricTimeline {
         public final int[] lineToGroup;
         public final boolean animatablePerToken;
         public final boolean perSyllableSource;
+        final String[] groupTexts;
+        final String[] groupTranslations;
+        final List<Syllable>[] groupSyllables;
 
         private Prepared(List<LyricLine> lines, List<Group> groups, int[] lineToGroup,
+                         String[] groupTexts, String[] groupTranslations,
+                         List<Syllable>[] groupSyllables,
                          boolean animatablePerToken, boolean perSyllableSource) {
             this.lines = lines;
             this.groups = groups;
             this.lineToGroup = lineToGroup;
+            this.groupTexts = groupTexts;
+            this.groupTranslations = groupTranslations;
+            this.groupSyllables = groupSyllables;
             this.animatablePerToken = animatablePerToken;
             this.perSyllableSource = perSyllableSource;
         }

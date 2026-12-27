@@ -22,6 +22,8 @@ import io.github.proify.lyricon.provider.RemotePlayer;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Pushes the current track, structured lyrics and play-head to Lyricon (词幕)
@@ -41,15 +43,24 @@ final class LyriconBridge {
 
     private volatile LyriconProvider provider;
     private volatile PlayerController bound;
+    private volatile Executor pushExecutor;
+    private volatile boolean connected;
+    private final AtomicBoolean pushQueued = new AtomicBoolean();
+    private final Runnable pushTask = this::runQueuedPush;
+    // Dedicated to the single-threaded checkpoint worker running pushPosition() at 10 Hz.
+    private final Snapshot positionSnapshot = new Snapshot();
 
     private String lastSongId;
     private Track lastTrack;
     private List<LyricLine> lastLyrics;
     private Boolean lastPlaying;
+    private Boolean lastShowTranslation;
+    private Boolean lastShowRomaji;
     private long lastPosition = Long.MIN_VALUE;
 
-    void start(Context context) {
+    void start(Context context, Executor executor) {
         if (provider != null) return;
+        pushExecutor = executor;
         Context app = context.getApplicationContext();
         String pkg = app.getPackageName();
         try {
@@ -62,16 +73,22 @@ final class LyriconBridge {
             provider.getService().addConnectionListener(new ConnectionListener() {
                 @Override public void onConnected(LyriconProvider p) {
                     Logger.info("lyricon: connected");
-                    push();
+                    connected = true;
+                    resetDisplayFlags();
+                    pushAsync();
                 }
                 @Override public void onReconnected(LyriconProvider p) {
                     Logger.info("lyricon: reconnected");
-                    push();
+                    connected = true;
+                    resetDisplayFlags();
+                    pushAsync();
                 }
                 @Override public void onDisconnected(LyriconProvider p) {
                     Logger.info("lyricon: disconnected");
+                    connected = false;
                 }
                 @Override public void onConnectTimeout(LyriconProvider p) {
+                    connected = false;
                     Logger.warn("lyricon: connect timeout (is 词幕 / LSPosed System UI scope active?)");
                 }
             });
@@ -80,6 +97,14 @@ final class LyriconBridge {
         } catch (Throwable e) {
             Logger.error("lyricon: start failed: {}", e.toString());
             provider = null;
+            connected = false;
+        }
+    }
+
+    private void resetDisplayFlags() {
+        synchronized (this) {
+            lastShowTranslation = null;
+            lastShowRomaji = null;
         }
     }
 
@@ -93,20 +118,29 @@ final class LyriconBridge {
             lastTrack = null;
             lastLyrics = null;
             lastPlaying = null;
+            lastShowTranslation = null;
+            lastShowRomaji = null;
             lastPosition = Long.MIN_VALUE;
         }
-        push();
+        pushAsync();
     }
 
     /** Controller state read before the bridge lock is taken. */
     private static final class Snapshot {
-        final Track track;
-        final List<LyricLine> lyrics;
-        final boolean playing;
-        final long position;
-        final long durationMs;
+        Track track;
+        List<LyricLine> lyrics;
+        boolean playing;
+        long position;
+        long durationMs;
+
+        Snapshot() {
+        }
 
         Snapshot(PlayerController c) {
+            capture(c);
+        }
+
+        void capture(PlayerController c) {
             synchronized (ControllerLock.MONITOR) {
                 track = c.currentTrack();
                 lyrics = c.lyrics.peek();
@@ -117,9 +151,30 @@ final class LyriconBridge {
         }
     }
 
+    void pushAsync() {
+        if (!connected || bound == null || provider == null) return;
+        Executor exec = pushExecutor;
+        if (exec == null) {
+            push();
+            return;
+        }
+        if (pushQueued.compareAndSet(false, true)) {
+            try {
+                exec.execute(pushTask);
+            } catch (Throwable ignored) {
+                pushQueued.set(false);
+            }
+        }
+    }
+
+    private void runQueuedPush() {
+        pushQueued.set(false);
+        push();
+    }
+
     void push() {
         PlayerController c = bound;
-        if (c == null) return;
+        if (!connected || c == null || provider == null) return;
         Snapshot s = new Snapshot(c);
         synchronized (this) {
             if (c == bound) pushLocked(s);
@@ -160,8 +215,16 @@ final class LyriconBridge {
                 lastPlaying = s.playing;
             }
 
-            player.setDisplayTranslation(Boolean.TRUE.equals(LyricConfig.instance.showTranslation.getValue()));
-            player.setDisplayRoma(Boolean.TRUE.equals(LyricConfig.instance.showRomaji.getValue()));
+            boolean showTrans = Boolean.TRUE.equals(LyricConfig.instance.showTranslation.getValue());
+            if (lastShowTranslation == null || lastShowTranslation != showTrans) {
+                player.setDisplayTranslation(showTrans);
+                lastShowTranslation = showTrans;
+            }
+            boolean showRoma = Boolean.TRUE.equals(LyricConfig.instance.showRomaji.getValue());
+            if (lastShowRomaji == null || lastShowRomaji != showRoma) {
+                player.setDisplayRoma(showRoma);
+                lastShowRomaji = showRoma;
+            }
 
             if (songChanged) player.seekTo(s.position);
             else if (s.position != lastPosition) player.setPosition(s.position);
@@ -173,9 +236,11 @@ final class LyriconBridge {
     }
 
     void pushPosition() {
+        if (!connected || provider == null) return;
         PlayerController c = bound;
         if (c == null) return;
-        Snapshot s = new Snapshot(c);
+        Snapshot s = positionSnapshot;
+        s.capture(c);
         synchronized (this) {
             LyriconProvider p = provider;
             if (p == null || c != bound) return;
@@ -186,8 +251,12 @@ final class LyriconBridge {
                 }
                 // Track and play state can change without a lyric Property update.
                 // The service ticker keeps those changes visible while backgrounded.
+                boolean showTrans = Boolean.TRUE.equals(LyricConfig.instance.showTranslation.getValue());
+                boolean showRoma = Boolean.TRUE.equals(LyricConfig.instance.showRomaji.getValue());
                 if (s.track != lastTrack || s.lyrics != lastLyrics
-                        || lastPlaying == null || lastPlaying != s.playing) {
+                        || lastPlaying == null || lastPlaying != s.playing
+                        || lastShowTranslation == null || lastShowTranslation != showTrans
+                        || lastShowRomaji == null || lastShowRomaji != showRoma) {
                     pushLocked(s);
                     return;
                 }
@@ -202,6 +271,9 @@ final class LyriconBridge {
 
     void destroy() {
         LyriconProvider p;
+        connected = false;
+        pushExecutor = null;
+        pushQueued.set(false);
         synchronized (this) {
             bound = null;
             p = provider;
@@ -210,6 +282,8 @@ final class LyriconBridge {
             lastTrack = null;
             lastLyrics = null;
             lastPlaying = null;
+            lastShowTranslation = null;
+            lastShowRomaji = null;
             lastPosition = Long.MIN_VALUE;
         }
         if (p == null) return;

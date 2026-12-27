@@ -84,7 +84,7 @@ internal fun PlaybackCoverImage(
     iconSize: Dp = 26.dp,
     fadeIn: Boolean = false,
     animationActive: Boolean = true,
-    baseScale: Float = 1f,
+    baseScale: () -> Float = { 1f },
     swipeEnabled: Boolean = false,
     onSwipeNext: (() -> Unit)? = null,
     onSwipePrev: (() -> Unit)? = null,
@@ -116,7 +116,7 @@ internal fun PlaybackCoverImage(
     }
 
     val latestBaseScale by rememberUpdatedState(baseScale)
-    val scale = remember(playbackScale) { { latestBaseScale * playbackScale.value } }
+    val scale = remember(playbackScale) { { latestBaseScale() * playbackScale.value } }
     var ready by remember(source) { mutableStateOf(source.isNullOrEmpty()) }
     val readyAlpha = animateFloatAsState(if (ready) 1f else 0f, tween(150, easing = Ui.easeEnter))
     val blend = remember(readyAlpha) { { readyAlpha.value } }
@@ -248,8 +248,6 @@ internal fun PlaybackCoverImage(
             .then(tapInput)
             .graphicsLayer {
                 translationX = if (swipeDragging.value) swipeDragPx.floatValue else swipeSettle.value
-            }
-            .graphicsLayer {
                 val s = scale()
                 scaleX = s
                 scaleY = s
@@ -264,7 +262,7 @@ internal fun PlaybackCoverImage(
             if (tx == 0f) 1f else 1f - 0.35f * (abs(tx) / maxShiftPx).coerceIn(0f, 1f)
         }
         if (!vinyl) {
-            val shape = RoundedCornerShape(radius)
+            val shape = remember(radius) { RoundedCornerShape(radius) }
             Box(Modifier.requiredSize(w + 96.dp)
                 .graphicsLayer { alpha = shadowAlpha() * swipeAlpha() }
                 .padding(48.dp)

@@ -560,8 +560,8 @@ public final class SettingsCore implements LyricSettings {
         // through whatever language is active at that moment.
         applyLanguage();
         recomputeDark();
-        applyLyricConfig();
         LyricFontHost.current().setSelection(fontSelection());
+        applyLyricConfig();
         if (controller != null) controller.setVolume(appVolume.peek() / 100f);
         for (SettingSpec s : specs) {
             if (!s.hasValue()) continue;
@@ -573,8 +573,14 @@ public final class SettingsCore implements LyricSettings {
     private void apply(SettingSpec spec, Object v) {
         if (SettingsCatalog.LANGUAGE_KEY.equals(spec.key)) {
             applyLanguage();
+            if (controller != null) controller.onAppLanguageChanged();
         } else if (affectsLyricConfig(spec.key)) {
             applyLyricConfig();
+            if (SettingsCatalog.LYRIC_SHOW_TRANSLATION_KEY.equals(spec.key)) {
+                applyControllerSetting(spec.key);
+            } else if (SettingsCatalog.LYRIC_TRANSLATION_FONT_SIZE_KEY.equals(spec.key) && controller != null) {
+                controller.notifyLyricConfigChanged();
+            }
         } else if ("darkMode".equals(spec.key)) {
             recomputeDark();
         } else {
@@ -584,7 +590,11 @@ public final class SettingsCore implements LyricSettings {
     }
 
     private static boolean affectsLyricConfig(String key) {
-        return key.startsWith("lyric") && !SettingsCatalog.BG_MODE_KEY.equals(key);
+        return key.startsWith("lyric")
+                && !SettingsCatalog.BG_MODE_KEY.equals(key)
+                && !SettingsCatalog.LYRIC_PREFER_WORD_TIMING_KEY.equals(key)
+                && !SettingsCatalog.LYRIC_AUTO_TRANSLATE_KEY.equals(key)
+                && !key.startsWith("lyricTranslate");
     }
 
     private void fireHooks(String key, Object v) {
@@ -606,6 +616,33 @@ public final class SettingsCore implements LyricSettings {
                 controller.setFadeDurationMs(fadeDurationMsForOption(intOf(key)));
                 break;
             case "highQuality": controller.setHighQualityEnabled(bool(key)); break;
+            case SettingsCatalog.ALLOW_MIX_AUDIO_KEY:
+                controller.setAllowMixWithOtherApps(bool(key));
+                break;
+            case SettingsCatalog.LYRIC_PREFER_WORD_TIMING_KEY:
+                controller.setPreferWordTimedLyrics(bool(key));
+                break;
+            case SettingsCatalog.LYRIC_SHOW_TRANSLATION_KEY:
+                controller.setLyricTranslationVisible(bool(key));
+                break;
+            case SettingsCatalog.LYRIC_AUTO_TRANSLATE_KEY:
+                controller.setLyricAutoTranslate(bool(key));
+                break;
+            case SettingsCatalog.LYRIC_TRANSLATE_TARGET_KEY:
+                controller.setLyricTranslateTarget(intOf(key));
+                break;
+            case SettingsCatalog.LYRIC_TRANSLATE_ENGINE_KEY:
+                controller.setLyricTranslateEngine(intOf(key));
+                break;
+            case SettingsCatalog.LYRIC_TRANSLATE_AI_BASE_URL_KEY:
+                controller.setLyricTranslateAiBaseUrl(str(key));
+                break;
+            case SettingsCatalog.LYRIC_TRANSLATE_AI_API_KEY:
+                controller.setLyricTranslateAiApiKey(str(key));
+                break;
+            case SettingsCatalog.LYRIC_TRANSLATE_AI_MODEL_KEY:
+                controller.setLyricTranslateAiModel(str(key));
+                break;
             case SettingsCatalog.PLAYBACK_SPEED_KEY:
                 controller.setPlaybackSpeed(playbackSpeedForOption(intOf(key)));
                 break;
@@ -675,6 +712,9 @@ public final class SettingsCore implements LyricSettings {
         c.dropShadow.setValue(bool("lyricShadow"));
         c.linearAnimForPlainLrc.setValue(bool("lyricLinearAnim"));
         c.edgeBlur.setValue(bool("lyricEdgeBlur"));
+        c.showTranslation.setValue(bool(SettingsCatalog.LYRIC_SHOW_TRANSLATION_KEY));
+        int transPx = intOf(SettingsCatalog.LYRIC_TRANSLATION_FONT_SIZE_KEY);
+        c.translationFontSize.setValue(transPx > 0 ? Math.max(10, Math.min(26, transPx)) : 14);
         LyricFontHost.current().warmupFromConfig();
     }
 

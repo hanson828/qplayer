@@ -42,17 +42,21 @@ final class FlacPcmSource implements PcmSource {
         // while still satisfying jflac's RandomFileInputStream-for-seek contract.
         this.src = src;
         this.rfis = new SeekableRandomFileInputStream(src);
-        this.decoder = new FLACDecoder(rfis);
-        decoder.readMetadata();
-        StreamInfo si = decoder.getStreamInfo();
-        if (si == null) throw new IOException("FLAC stream info missing");
-        this.sampleRate = si.getSampleRate();
-        this.channels = si.getChannels();
-        this.bits = si.getBitsPerSample();
-        this.totalSamples = si.getTotalSamples();
-        if (channels < 1 || channels > 2) {
+        try {
+            this.decoder = new FLACDecoder(rfis);
+            decoder.readMetadata();
+            StreamInfo si = decoder.getStreamInfo();
+            if (si == null) throw new IOException("FLAC stream info missing");
+            this.sampleRate = si.getSampleRate();
+            this.channels = si.getChannels();
+            this.bits = si.getBitsPerSample();
+            this.totalSamples = si.getTotalSamples();
+            if (channels < 1 || channels > 2) {
+                throw new IOException("unsupported FLAC channel count: " + channels);
+            }
+        } catch (IOException | RuntimeException e) {
             close();
-            throw new IOException("unsupported FLAC channel count: " + channels);
+            throw e;
         }
     }
 

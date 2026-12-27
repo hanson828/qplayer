@@ -355,13 +355,12 @@ fun PluginSettingsPage(host: PageHost, modifier: Modifier = Modifier) {
             }
         }
 
-        val scrollDp = with(density) { scroll.value.toDp() }
         val shownHeroHeight = if (known) heroHeight else 0.dp
         RouteHeader(
             title = displayName,
             onBack = { host.popPage() },
-            titleOpacity = ((scrollDp - heroY - 20.dp) / 40.dp).coerceIn(0f, 1f),
-            elevated = scrollDp > heroY + shownHeroHeight - Ui.headerHeight,
+            titleOpacityProvider = { ((with(density) { scroll.value.toDp() } - heroY - 20.dp) / 40.dp).coerceIn(0f, 1f) },
+            elevatedProvider = { with(density) { scroll.value.toDp() } > heroY + shownHeroHeight - Ui.headerHeight },
         )
     }
 }

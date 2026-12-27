@@ -1,6 +1,7 @@
 package dev.t1m3.qplayer.lyric;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -36,34 +37,45 @@ public final class EsLrcParser {
             if (line.isEmpty()) continue;
 
             Matcher m = TS.matcher(line);
-            List<long[]> stamps = new ArrayList<>(); // [posMs, sourceEnd]
+            long[] stamps = new long[16];
+            int stampCount = 0;
             List<String> texts = new ArrayList<>();
             int lastTagEnd = 0;
-            int idx = 0;
+            boolean malformed = false;
             while (m.find()) {
-                if (idx > 0) {
+                long time;
+                try {
+                    time = parseTime(m.group(1), m.group(2), m.group(3));
+                } catch (NumberFormatException ignored) {
+                    malformed = true;
+                    break;
+                }
+                if (stampCount > 0) {
                     // Text between the previous tag and this one is the
                     // previous syllable's text.
                     texts.add(line.substring(lastTagEnd, m.start()));
                 }
-                stamps.add(new long[]{parseTime(m.group(1), m.group(2), m.group(3))});
+                if (stampCount == stamps.length) {
+                    stamps = Arrays.copyOf(stamps, stamps.length * 2);
+                }
+                stamps[stampCount++] = time;
                 lastTagEnd = m.end();
-                idx++;
             }
+            if (malformed) continue;
             // Tail text after the last tag (if any). The canonical AMLL form
             // closes the line with a bare timestamp and no trailing text, but
             // be lenient.
             if (lastTagEnd < line.length()) {
                 texts.add(line.substring(lastTagEnd));
             }
-            if (stamps.isEmpty()) continue;
+            if (stampCount == 0) continue;
 
             LyricLine ll = new LyricLine();
             for (int i = 0; i < texts.size(); i++) {
                 String text = texts.get(i);
                 if (text.isEmpty()) continue;
-                long start = stamps.get(i)[0];
-                long nextStart = i + 1 < stamps.size() ? stamps.get(i + 1)[0] : start + 500L;
+                long start = stamps[i];
+                long nextStart = i + 1 < stampCount ? stamps[i + 1] : start + 500L;
                 long dur = Math.max(0L, nextStart - start);
                 ll.syllables.add(new Syllable(text, start, dur));
             }

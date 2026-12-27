@@ -50,6 +50,7 @@ fun VirtualPlaylistList(
     reorderable: Boolean = false,
     onDelete: (PlaylistItem) -> Unit = {},
     onUnsubscribe: (PlaylistItem) -> Unit = {},
+    onHide: ((PlaylistItem) -> Unit)? = null,
     onMove: (from: Int, to: Int) -> Unit = { _, _ -> },
     onReorderCommitted: () -> Unit = {},
 ) {
@@ -96,6 +97,7 @@ fun VirtualPlaylistList(
         if (p.trackCount > 0) bridge.text("common.songCount", p.trackCount) else bridge.text("common.songCountEmpty")
 
     BoxWithConstraints(modifier.clipToBounds()) {
+        val rowKnownWidth = maxWidth
         val viewport = constraints.maxHeight.toFloat()
         SideEffect { state.viewportHeight = viewport }
         val edge = minOf(with(density) { 64.dp.toPx() }, viewport / 4f)
@@ -123,26 +125,31 @@ fun VirtualPlaylistList(
             contentPadding = PaddingValues(bottom = bottomContentInset),
             userScrollEnabled = !reorder.active,
         ) {
-            items(playlists.size, contentType = { "playlist" }) { index ->
+            items(playlists.size, key = { playlists[it].id }, contentType = { "playlist" }) { index ->
                 val playlist = playlists[index]
-                val dragging = reorder.active
-                val target = when {
-                    !dragging || reorder.dropIndex < 0 -> 0f
-                    reorder.dragFrom < reorder.dropIndex && index > reorder.dragFrom && index <= reorder.dropIndex -> -rowPx
-                    reorder.dragFrom > reorder.dropIndex && index >= reorder.dropIndex && index < reorder.dragFrom -> rowPx
-                    else -> 0f
+                val dragging = reorderable && reorder.active
+                val shift = if (dragging) {
+                    val target = when {
+                        reorder.dropIndex < 0 -> 0f
+                        reorder.dragFrom < reorder.dropIndex && index > reorder.dragFrom && index <= reorder.dropIndex -> -rowPx
+                        reorder.dragFrom > reorder.dropIndex && index >= reorder.dropIndex && index < reorder.dragFrom -> rowPx
+                        else -> 0f
+                    }
+                    reorderShift(target, true)
+                } else {
+                    null
                 }
-                val shift = reorderShift(target, dragging)
                 PlaylistListRow(
                     bridge = bridge,
                     playlist = playlist,
                     subtitle = subtitleOf(playlist),
                     onClick = { onOpen(playlist) },
                     modifier = Modifier.graphicsLayer {
-                        translationY = if (reorder.active) shift.value else 0f
+                        translationY = shift?.value ?: 0f
                         alpha = if (reorder.dragFrom == index) 0f else 1f
                     },
                     contentInset = rowInset,
+                    knownWidth = rowKnownWidth,
                     reorderable = reorderable,
                     controlsRevealed = if (reorderable) revealedIndex == index else true,
                     onRevealToggle = { revealedIndex = if (revealedIndex == index) -1 else index },
@@ -157,6 +164,7 @@ fun VirtualPlaylistList(
                     },
                     onDelete = { onDelete(playlist) },
                     onUnsubscribe = { onUnsubscribe(playlist) },
+                    onHide = onHide?.let { handler -> { handler(playlist) } },
                 )
             }
         }

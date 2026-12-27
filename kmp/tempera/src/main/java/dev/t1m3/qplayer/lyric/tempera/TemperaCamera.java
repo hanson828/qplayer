@@ -42,7 +42,9 @@ public final class TemperaCamera {
 
     private static float easeInOut(float value) {
         float t = clamp01(value);
-        return t < 0.5f ? 4 * t * t * t : (float) (1 - Math.pow(-2 * t + 2, 3) / 2);
+        if (t < 0.5f) return 4f * t * t * t;
+        float u = -2f * t + 2f;
+        return 1f - (u * u * u) * 0.5f;
     }
 
     private static float lerp(float from, float to, float amount) {
@@ -53,23 +55,38 @@ public final class TemperaCamera {
      * 求某进度下的镜头路径。进度可以略微超过 1（行间空隙），这样画面会继续漂移而不是冻住。
      */
     public static Frame resolve(Key start, Key end, float progress) {
+        return resolve(start.x, start.y, start.zoom, start.rotation,
+                end.x, end.y, end.zoom, end.rotation, progress, new Frame());
+    }
+
+    public static Frame resolve(TemperaTypes.CameraKey start, TemperaTypes.CameraKey end,
+                                float progress, Frame out) {
+        return resolve(start.x, start.y, start.zoom, start.rotation,
+                end.x, end.y, end.zoom, end.rotation, progress, out);
+    }
+
+    private static Frame resolve(float sx, float sy, float sz, float sr,
+                                 float ex, float ey, float ez, float er,
+                                 float progress, Frame frame) {
         float clamped = clamp01(progress);
         // 把匀速混进缓动，镜头中段就不会停住。
         float eased = clamped * 0.5f + easeInOut(clamped) * 0.5f;
         float overshoot = Math.max(0f, progress - 1f) * 0.35f;
         float amount = eased + overshoot;
-        Frame frame = new Frame();
-        frame.x = lerp(start.x, end.x, amount);
-        frame.y = lerp(start.y, end.y, amount);
-        frame.scale = lerp(start.zoom, end.zoom, amount);
-        frame.rotation = lerp(start.rotation, end.rotation, amount);
+        frame.x = lerp(sx, ex, amount);
+        frame.y = lerp(sy, ey, amount);
+        frame.scale = lerp(sz, ez, amount);
+        frame.rotation = lerp(sr, er, amount);
         return frame;
     }
 
     /** 确定性的手持呼吸浮动：几条互不整齐的正弦叠加，绝对时间求值所以 seek 与播放一致。 */
     public static Frame breath(float time, float phase) {
+        return breath(time, phase, new Frame());
+    }
+
+    public static Frame breath(float time, float phase, Frame frame) {
         float tau = (float) (time * Math.PI * 2);
-        Frame frame = new Frame();
         frame.x = (float) ((Math.sin(tau * 0.13 + phase) * 0.65
                 + Math.sin(tau * 0.31 + phase * 1.7) * 0.35) * BREATH_MAX_OFFSET);
         frame.y = (float) ((Math.cos(tau * 0.11 + phase * 2.3) * 0.65

@@ -96,4 +96,8 @@ interface PlaybackBridge {
     fun removeFromQueue(position: Int)
     fun moveQueueItem(from: Int, to: Int)
     fun clearQueue()
+    fun deduplicateQueue() = Unit
+    fun saveQueueAsLocalPlaylist(name: String) = Unit
+    fun shuffleQueue() = Unit
+    fun reverseQueue() = Unit
 }

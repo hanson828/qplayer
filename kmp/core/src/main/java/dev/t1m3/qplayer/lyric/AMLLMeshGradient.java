@@ -30,6 +30,18 @@ public final class AMLLMeshGradient {
     private static final String PRESETS_RESOURCE =
             "/shaders/fluid/meshgradient_presets.txt";
     private static volatile List<Preset> presets;
+    private static final java.util.concurrent.ConcurrentHashMap<Long, GridTopology> TOPOLOGIES =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static final class GridTopology {
+        final float[] textureCoordinates;
+        final short[] indices;
+
+        GridTopology(float[] textureCoordinates, short[] indices) {
+            this.textureCoordinates = textureCoordinates;
+            this.indices = indices;
+        }
+    }
 
     private AMLLMeshGradient() {}
 
@@ -51,7 +63,10 @@ public final class AMLLMeshGradient {
         public float[] points(float w, float h) {
             if (screenPoints != null && screenW == w && screenH == h) return screenPoints;
             float aspect = w / h;
-            float[] out = new float[normalizedPoints.length];
+            float[] out = screenPoints;
+            if (out == null || out.length != normalizedPoints.length) {
+                out = new float[normalizedPoints.length];
+            }
             for (int i = 0; i < normalizedPoints.length; i += 2) {
                 float x = normalizedPoints[i];
                 // AMLL's mesh positions are WebGL clip coordinates (Y points up),
@@ -147,15 +162,10 @@ public final class AMLLMeshGradient {
         int vertexW = (preset.height - 1) * SUBDIVISIONS;
         int vertexH = (preset.width - 1) * SUBDIVISIONS;
         float[] positions = new float[vertexW * vertexH * 2];
-        float[] texCoords = new float[positions.length];
         double invSubDivM1 = 1.0 / (SUBDIVISIONS - 1);
-        double invTW = 1.0 / ((SUBDIVISIONS - 1) * (preset.height - 1));
-        double invTH = 1.0 / ((SUBDIVISIONS - 1) * (preset.width - 1));
 
         for (int x = 0; x < preset.width - 1; x++) {
             for (int y = 0; y < preset.height - 1; y++) {
-                double sx = x / (double) (preset.width - 1);
-                double sy = y / (double) (preset.height - 1);
                 int baseVX = y * SUBDIVISIONS;
                 int baseVY = x * SUBDIVISIONS;
                 for (int u = 0; u < SUBDIVISIONS; u++) {
@@ -168,30 +178,59 @@ public final class AMLLMeshGradient {
                         // AMLL's matrix layout evaluates u along the control-point Y
                         // axis and v along X, then stores the resulting transposed grid.
                         evalPatch(cp, x, y, fv, fu, positions, index);
-                        texCoords[index] = (float) (sx + v * invTH) * 32f;
-                        texCoords[index + 1] = (float) (1.0 - sy - u * invTW) * 32f;
                     }
                 }
             }
         }
 
-        short[] indices = new short[(vertexW - 1) * (vertexH - 1) * 6];
-        int offset = 0;
-        for (int y = 0; y < vertexH - 1; y++) {
-            for (int x = 0; x < vertexW - 1; x++) {
-                int a = y * vertexW + x;
-                int b = a + 1;
-                int c = a + vertexW;
-                int d = c + 1;
-                indices[offset++] = (short) a;
-                indices[offset++] = (short) b;
-                indices[offset++] = (short) c;
-                indices[offset++] = (short) b;
-                indices[offset++] = (short) d;
-                indices[offset++] = (short) c;
+        GridTopology topology = topologyFor(preset.width, preset.height);
+        return new Data(positions, topology.textureCoordinates, topology.indices);
+    }
+
+    private static GridTopology topologyFor(int presetWidth, int presetHeight) {
+        long key = (((long) presetWidth) << 32) | (presetHeight & 0xFFFFFFFFL);
+        return TOPOLOGIES.computeIfAbsent(key, ignored -> {
+            int vertexW = (presetHeight - 1) * SUBDIVISIONS;
+            int vertexH = (presetWidth - 1) * SUBDIVISIONS;
+            float[] texCoords = new float[vertexW * vertexH * 2];
+            double invTW = 1.0 / ((SUBDIVISIONS - 1) * (presetHeight - 1));
+            double invTH = 1.0 / ((SUBDIVISIONS - 1) * (presetWidth - 1));
+            for (int x = 0; x < presetWidth - 1; x++) {
+                double sx = x / (double) (presetWidth - 1);
+                int baseVY = x * SUBDIVISIONS;
+                for (int y = 0; y < presetHeight - 1; y++) {
+                    double sy = y / (double) (presetHeight - 1);
+                    int baseVX = y * SUBDIVISIONS;
+                    for (int u = 0; u < SUBDIVISIONS; u++) {
+                        int vx = baseVX + u;
+                        float tv = (float) (1.0 - sy - u * invTW) * 32f;
+                        for (int v = 0; v < SUBDIVISIONS; v++) {
+                            int vy = baseVY + v;
+                            int index = (vx + vy * vertexW) * 2;
+                            texCoords[index] = (float) (sx + v * invTH) * 32f;
+                            texCoords[index + 1] = tv;
+                        }
+                    }
+                }
             }
-        }
-        return new Data(positions, texCoords, indices);
+            short[] indices = new short[(vertexW - 1) * (vertexH - 1) * 6];
+            int offset = 0;
+            for (int y = 0; y < vertexH - 1; y++) {
+                for (int x = 0; x < vertexW - 1; x++) {
+                    int a = y * vertexW + x;
+                    int b = a + 1;
+                    int c = a + vertexW;
+                    int d = c + 1;
+                    indices[offset++] = (short) a;
+                    indices[offset++] = (short) b;
+                    indices[offset++] = (short) c;
+                    indices[offset++] = (short) b;
+                    indices[offset++] = (short) d;
+                    indices[offset++] = (short) c;
+                }
+            }
+            return new GridTopology(texCoords, indices);
+        });
     }
 
     private static void evalPatch(ControlPoint[][] cp, int x, int y, double u, double v,

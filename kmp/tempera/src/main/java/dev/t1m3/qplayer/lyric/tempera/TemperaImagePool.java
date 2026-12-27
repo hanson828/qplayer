@@ -32,9 +32,9 @@ public final class TemperaImagePool {
     private final ConcurrentLinkedQueue<Image> retired = new ConcurrentLinkedQueue<>();
     private volatile long revision;
     private volatile List<TemperaTypes.LayerImage> pool = java.util.Collections.emptyList();
-    private long nextScanNs;
-    private boolean scanning;
-    private boolean disposed;
+    private volatile long nextScanNs;
+    private volatile boolean scanning;
+    private volatile boolean disposed;
 
     private static final class Entry {
         final Path path;
@@ -96,16 +96,22 @@ public final class TemperaImagePool {
 
     public Path directory() { return dir; }
 
-    private synchronized void requestScan() {
+    private void requestScan() {
+        if (disposed || dir == null || scanning) return;
         long now = System.nanoTime();
-        if (disposed || dir == null || scanning || now < nextScanNs) return;
-        scanning = true;
-        nextScanNs = now + SCAN_INTERVAL_NS;
-        worker.execute(this::scan);
+        if (nextScanNs != 0L && nextScanNs - now > 0L) return;
+        synchronized (this) {
+            now = System.nanoTime();
+            if (disposed || dir == null || scanning || (nextScanNs != 0L && nextScanNs - now > 0L)) return;
+            scanning = true;
+            nextScanNs = now + SCAN_INTERVAL_NS;
+            worker.execute(this::scan);
+        }
     }
 
     private void scan() {
         Map<String, Entry> found = new HashMap<>();
+        boolean completed = false;
         try {
             if (Files.isDirectory(dir)) {
                 try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(dir)) {
@@ -114,16 +120,24 @@ public final class TemperaImagePool {
                         String lower = name.toLowerCase(Locale.ROOT);
                         if (!(lower.endsWith(".png") || lower.endsWith(".jpg")
                                 || lower.endsWith(".jpeg") || lower.endsWith(".webp"))) continue;
-                        BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class);
-                        if (attrs.isRegularFile()) found.put(name, new Entry(path.toAbsolutePath(), attrs));
+                        try {
+                            BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class);
+                            if (attrs.isRegularFile()) found.put(name, new Entry(path.toAbsolutePath(), attrs));
+                        } catch (java.io.IOException | SecurityException ignored) {
+                            // Skip broken symlinks or transiently unreadable files without aborting scan.
+                        }
                     }
                 }
             }
-        } catch (java.io.IOException | SecurityException e) {
+            completed = true;
+        } catch (java.io.IOException | SecurityException | java.nio.file.DirectoryIteratorException e) {
             // A transient directory failure does not invalidate already published images.
-            synchronized (this) { scanning = false; }
-            return;
+        } finally {
+            if (!completed) {
+                synchronized (this) { scanning = false; }
+            }
         }
+        if (!completed) return;
         synchronized (this) {
             scanning = false;
             if (disposed) return;

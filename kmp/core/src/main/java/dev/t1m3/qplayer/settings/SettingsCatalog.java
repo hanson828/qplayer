@@ -74,6 +74,7 @@ public final class SettingsCatalog {
     /** Android overlay lyrics: TYPE_APPLICATION_OVERLAY, no root. */
     public static final String OVERLAY_LYRIC_KEY = "overlayLyricEnabled";
     public static final String OVERLAY_LYRIC_LOCKED_KEY = "overlayLyricLocked";
+    public static final String OVERLAY_LYRIC_HIDE_ON_PAUSE_KEY = "overlayLyricHideOnPause";
     public static final String OVERLAY_LYRIC_FONT_SIZE_KEY = "overlayLyricFontSize";
     public static final String OVERLAY_LYRIC_WIDTH_KEY = "overlayLyricWidth";
     public static final String OVERLAY_LYRIC_BG_OPACITY_KEY = "overlayLyricBgOpacity";
@@ -153,9 +154,36 @@ public final class SettingsCatalog {
     /** Grid of cover cards (false, default) vs. a compact row list. */
     public static final String LIBRARY_LIST_VIEW_KEY = "libraryListView";
 
+    /** Compact sizing for the liquid-glass mini player bar (smaller height/cover, wider title). */
+    public static final String COMPACT_MINI_PLAYER_KEY = "compactMiniPlayer";
+    /** Prefer word-by-word timed lyrics (YRC/QRC/TTML/LYS) over plain LRC across sources. */
+    public static final String LYRIC_PREFER_WORD_TIMING_KEY = "lyricPreferWordTiming";
+    /** Show lyric translations across the lyric page and floating/desktop lyrics. */
+    public static final String LYRIC_SHOW_TRANSLATION_KEY = "lyricShowTranslation";
+    /** Font size (in px) for translated lyric lines rendered below each main lyric line. */
+    public static final String LYRIC_TRANSLATION_FONT_SIZE_KEY = "lyricTranslationFontSize";
+    /** Automatically translate foreign-language lyrics that lack a provider translation. */
+    public static final String LYRIC_AUTO_TRANSLATE_KEY = "lyricAutoTranslate";
+    /** Target language index for lyric translation (0 = follow app language). */
+    public static final String LYRIC_TRANSLATE_TARGET_KEY = "lyricTranslateTarget";
+    /** Translation backend: 0 = built-in online translator, 1 = OpenAI-compatible AI. */
+    public static final String LYRIC_TRANSLATE_ENGINE_KEY = "lyricTranslateEngine";
+    public static final int LYRIC_TRANSLATE_ENGINE_ONLINE = 0;
+    public static final int LYRIC_TRANSLATE_ENGINE_AI = 1;
+    /** OpenAI-compatible AI endpoint base URL, API key, and model for lyric translation. */
+    public static final String LYRIC_TRANSLATE_AI_BASE_URL_KEY = "lyricTranslateAiBaseUrl";
+    public static final String LYRIC_TRANSLATE_AI_API_KEY = "lyricTranslateAiApiKey";
+    public static final String LYRIC_TRANSLATE_AI_MODEL_KEY = "lyricTranslateAiModel";
+    /** Newline/comma-separated online playlist IDs hidden by the user in 我的. */
+    public static final String HIDDEN_PLAYLIST_IDS_KEY = "hiddenPlaylistIds";
+    /** Android: allow mixing playback with other apps instead of pausing on audio focus loss. */
+    public static final String ALLOW_MIX_AUDIO_KEY = "allowMixWithOtherApps";
     /** Android: hold the screen awake while the lyric (now-playing) page is
      *  open, the one surface people leave up for a whole song. */
     public static final String KEEP_SCREEN_ON_KEY = "keepScreenOnPlayerPage";
+
+    /** Android: trim idle image/lyric/UI caches 15s after entering background. */
+    public static final String BACKGROUND_MEMORY_TRIM_KEY = "backgroundMemoryTrim";
 
     /** Crossfade ramp duration preset index (150ms / 300ms / 600ms / 1000ms). */
     public static final String FADE_DURATION_MS_KEY = "fadeDurationMs";
@@ -228,6 +256,12 @@ public final class SettingsCatalog {
                 .desc("settings.liquidGlassEffects.desc")
                 .group("interface")
                 .build());
+        out.add(SettingSpec.toggle(COMPACT_MINI_PLAYER_KEY, APPEARANCE,
+                        "settings.compactMiniPlayer.title", false)
+                .desc("settings.compactMiniPlayer.desc")
+                .dependsOn("liquidGlassNavigation")
+                .group("interface")
+                .build());
         out.add(SettingSpec.action("pickFont", APPEARANCE, "settings.font.title",
                         "settings.font.button")
                 .provider("fontName")
@@ -272,6 +306,7 @@ public final class SettingsCatalog {
                 .unit("dp")
                 .group("library")
                 .build());
+        out.add(SettingSpec.hidden(HIDDEN_PLAYLIST_IDS_KEY, SettingSpec.TEXT, "").build());
 
         // ---- 播放 -----------------------------------------------------------
         out.add(SettingSpec.toggle("fade", PLAYBACK, "settings.fade.title", false)
@@ -297,6 +332,12 @@ public final class SettingsCatalog {
                 .build());
         out.add(SettingSpec.toggle("highQuality", PLAYBACK, "settings.highQuality.title", true)
                 .desc("settings.highQuality.desc")
+                .group("audio")
+                .build());
+        out.add(SettingSpec.toggle(ALLOW_MIX_AUDIO_KEY, PLAYBACK,
+                        "settings.allowMixAudio.title", false)
+                .desc("settings.allowMixAudio.desc")
+                .onlyOn(ANDROID)
                 .group("audio")
                 .build());
         out.add(SettingSpec.dropdown(EQ_PRESET_KEY, PLAYBACK,
@@ -335,6 +376,12 @@ public final class SettingsCatalog {
                 .onlyOn(ANDROID)
                 .group("screen")
                 .build());
+        out.add(SettingSpec.toggle(BACKGROUND_MEMORY_TRIM_KEY, PLAYBACK,
+                        "settings.backgroundMemoryTrim.title", true)
+                .desc("settings.backgroundMemoryTrim.desc")
+                .onlyOn(ANDROID)
+                .group("screen")
+                .build());
 
         // ---- 歌词 -----------------------------------------------------------
         // Display/background first: those are what people open this tab to
@@ -352,6 +399,76 @@ public final class SettingsCatalog {
                         "settings.lyricProgressStyle.wave",
                         "settings.lyricProgressStyle.line")
                 .group("lyricDisplay")
+                .build());
+        out.add(SettingSpec.toggle(LYRIC_PREFER_WORD_TIMING_KEY, LYRIC,
+                        "settings.lyricPreferWordTiming.title", false)
+                .desc("settings.lyricPreferWordTiming.desc")
+                .group("lyricDisplay")
+                .build());
+        out.add(SettingSpec.toggle(LYRIC_SHOW_TRANSLATION_KEY, LYRIC,
+                        "settings.lyricShowTranslation.title", true)
+                .desc("settings.lyricShowTranslation.desc")
+                .group("lyricTranslation")
+                .build());
+        out.add(SettingSpec.slider(LYRIC_TRANSLATION_FONT_SIZE_KEY, LYRIC,
+                        "settings.lyricTranslationFontSize.title", 14, 10, 26, 1)
+                .desc("settings.lyricTranslationFontSize.desc")
+                .unit(" px").dots()
+                .group("lyricTranslation")
+                .build());
+        out.add(SettingSpec.toggle(LYRIC_AUTO_TRANSLATE_KEY, LYRIC,
+                        "settings.lyricAutoTranslate.title", false)
+                .desc("settings.lyricAutoTranslate.desc")
+                .group("lyricTranslation")
+                .build());
+        out.add(SettingSpec.dropdown(LYRIC_TRANSLATE_TARGET_KEY, LYRIC,
+                        "settings.lyricTranslateTarget.title", 0,
+                        "settings.lyricTranslateTarget.auto",
+                        "settings.lyricTranslateTarget.zhCn",
+                        "settings.lyricTranslateTarget.zhTw",
+                        "settings.lyricTranslateTarget.en",
+                        "settings.lyricTranslateTarget.ja",
+                        "settings.lyricTranslateTarget.ko",
+                        "settings.lyricTranslateTarget.es")
+                .desc("settings.lyricTranslateTarget.desc")
+                .group("lyricTranslation")
+                .build());
+        out.add(SettingSpec.segmented(LYRIC_TRANSLATE_ENGINE_KEY, LYRIC,
+                        "settings.lyricTranslateEngine.title",
+                        LYRIC_TRANSLATE_ENGINE_ONLINE,
+                        "settings.lyricTranslateEngine.online",
+                        "settings.lyricTranslateEngine.ai")
+                .desc("settings.lyricTranslateEngine.desc")
+                .group("lyricTranslation")
+                .build());
+        out.add(SettingSpec.text(LYRIC_TRANSLATE_AI_BASE_URL_KEY, LYRIC,
+                        "settings.lyricTranslateAiBaseUrl.title", "https://api.openai.com/v1")
+                .desc("settings.lyricTranslateAiBaseUrl.desc")
+                .hint("https://api.openai.com/v1")
+                .dependsOn("lyricTranslateEngine=1")
+                .group("lyricTranslation")
+                .build());
+        out.add(SettingSpec.text(LYRIC_TRANSLATE_AI_API_KEY, LYRIC,
+                        "settings.lyricTranslateAiApiKey.title", "")
+                .desc("settings.lyricTranslateAiApiKey.desc")
+                .hint("sk-...")
+                .accessory("secret")
+                .dependsOn("lyricTranslateEngine=1")
+                .group("lyricTranslation")
+                .build());
+        out.add(SettingSpec.text(LYRIC_TRANSLATE_AI_MODEL_KEY, LYRIC,
+                        "settings.lyricTranslateAiModel.title", "gpt-4o-mini")
+                .desc("settings.lyricTranslateAiModel.desc")
+                .hint("gpt-4o-mini")
+                .dependsOn("lyricTranslateEngine=1")
+                .group("lyricTranslation")
+                .build());
+        out.add(SettingSpec.action("clearLyricTranslations", LYRIC,
+                        "settings.lyricTranslateClearCache.title",
+                        "settings.lyricTranslateClearCache.button")
+                .provider("lyricTranslateCacheUsage")
+                .inlineProvider()
+                .group("lyricTranslation")
                 .build());
         out.add(SettingSpec.radio(BG_MODE_KEY, LYRIC, "settings.lyricBgMode.title", 0,
                         "settings.lyricBgMode.dynamic", "settings.lyricBgMode.static")
@@ -454,6 +571,13 @@ public final class SettingsCatalog {
                 .dependsOn(OVERLAY_LYRIC_KEY)
                 .group("overlayLyricGeneral")
                 .build());
+        out.add(SettingSpec.toggle(OVERLAY_LYRIC_HIDE_ON_PAUSE_KEY, OVERLAY_LYRIC,
+                        "settings.overlayLyricHideOnPause.title", false)
+                .desc("settings.overlayLyricHideOnPause.desc")
+                .onlyOn(ANDROID)
+                .dependsOn(OVERLAY_LYRIC_KEY)
+                .group("overlayLyricGeneral")
+                .build());
         out.add(SettingSpec.slider(OVERLAY_LYRIC_FONT_SIZE_KEY, OVERLAY_LYRIC,
                         "settings.overlayLyricFontSize.title", 16, 12, 28, 1)
                 .unit(" px").dots()
@@ -464,6 +588,13 @@ public final class SettingsCatalog {
         out.add(SettingSpec.slider(OVERLAY_LYRIC_WIDTH_KEY, OVERLAY_LYRIC,
                         "settings.overlayLyricWidth.title", 90, 50, 100, 5)
                 .unit("%").dots()
+                .onlyOn(ANDROID)
+                .dependsOn(OVERLAY_LYRIC_KEY)
+                .group("overlayLyricLook")
+                .build());
+        out.add(SettingSpec.action("centerOverlayLyric", OVERLAY_LYRIC,
+                        "settings.overlayLyricCenter.title", "settings.overlayLyricCenter.button")
+                .desc("settings.overlayLyricCenter.desc")
                 .onlyOn(ANDROID)
                 .dependsOn(OVERLAY_LYRIC_KEY)
                 .group("overlayLyricLook")

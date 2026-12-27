@@ -8,13 +8,11 @@ import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
-import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.zip.GZIPInputStream;
@@ -137,15 +135,16 @@ final class PluginCryptoServices {
 
     private static String gunzip(Map<String, Object> args) throws Exception {
         byte[] compressed = data(args, "data");
-        try (GZIPInputStream input = new GZIPInputStream(new ByteArrayInputStream(compressed));
-             ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+        int initial = Math.min(MAX_INPUT, Math.max(4096, compressed.length * 2));
+        try (GZIPInputStream input = new GZIPInputStream(new ByteArrayInputStream(compressed))) {
+            ExposedByteArrayOutputStream output = new ExposedByteArrayOutputStream(initial);
             byte[] buffer = new byte[8192];
             int count;
             while ((count = input.read(buffer)) >= 0) {
-                if (output.size() + count > MAX_INPUT) throw new IllegalArgumentException("output too large");
+                if (output.length() + count > MAX_INPUT) throw new IllegalArgumentException("output too large");
                 output.write(buffer, 0, count);
             }
-            return encode(output.toByteArray(), output(args));
+            return encode(output.rawBuffer(), output.length(), output(args));
         }
     }
 
@@ -205,24 +204,35 @@ final class PluginCryptoServices {
         switch (encoding.toLowerCase(Locale.ROOT)) {
             case "utf8": return value.getBytes(StandardCharsets.UTF_8);
             case "base64": return Base64.getDecoder().decode(value);
-            case "hex":
-                if ((value.length() & 1) != 0 || !value.matches("[0-9A-Fa-f]*")) {
+            case "hex": {
+                int len = value.length();
+                if ((len & 1) != 0) {
                     throw new IllegalArgumentException("invalid hex input");
                 }
-                byte[] bytes = new byte[value.length() / 2];
-                for (int i = 0; i < value.length(); i += 2) {
-                    bytes[i / 2] = (byte) Integer.parseInt(value.substring(i, i + 2), 16);
+                byte[] bytes = new byte[len >>> 1];
+                for (int i = 0; i < len; i += 2) {
+                    int hi = hexNibble(value.charAt(i));
+                    int lo = hexNibble(value.charAt(i + 1));
+                    if (hi < 0 || lo < 0) {
+                        throw new IllegalArgumentException("invalid hex input");
+                    }
+                    bytes[i >>> 1] = (byte) ((hi << 4) | lo);
                 }
                 return bytes;
+            }
             default: throw new IllegalArgumentException("unknown encoding " + encoding);
         }
     }
 
     private static String encode(byte[] value, String encoding) {
+        return encode(value, value.length, encoding);
+    }
+
+    private static String encode(byte[] value, int length, String encoding) {
         switch (encoding.toLowerCase(Locale.ROOT)) {
-            case "utf8": return new String(value, StandardCharsets.UTF_8);
-            case "base64": return Base64.getEncoder().encodeToString(value);
-            case "hex": return hex(value);
+            case "utf8": return length == 0 ? "" : new String(value, 0, length, StandardCharsets.UTF_8);
+            case "base64": return ExposedByteArrayOutputStream.encodeBase64(value, length);
+            case "hex": return hex(value, length);
             default: throw new IllegalArgumentException("unknown output encoding " + encoding);
         }
     }
@@ -247,6 +257,13 @@ final class PluginCryptoServices {
     }
 
     
+
+    private static int hexNibble(char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    }
 
     private static BigInteger littleEndian(byte[] bytes) {
         byte[] reversed = new byte[bytes.length];

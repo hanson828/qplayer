@@ -8,6 +8,7 @@ import org.mozilla.javascript.ContextFactory;
 import org.mozilla.javascript.Function;
 import org.mozilla.javascript.NativeArray;
 import org.mozilla.javascript.NativeObject;
+import org.mozilla.javascript.RhinoException;
 import org.mozilla.javascript.Script;
 import org.mozilla.javascript.ScriptRuntime;
 import org.mozilla.javascript.Scriptable;
@@ -20,17 +21,18 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -50,8 +52,15 @@ public final class PluginRuntime implements AutoCloseable {
     /** Large playlists need several song-detail batches after playlist/detail.
       * Rhino computation is still interrupted by the same deadline. */
     private static final long DEFAULT_CALL_TIMEOUT_MS = 90_000L;
-    private static final ScheduledExecutorService TIMEOUTS = Executors.newSingleThreadScheduledExecutor(
-            daemonFactory("qplayer-plugin-timeouts"));
+    private static final ScheduledExecutorService TIMEOUTS = createTimeoutScheduler();
+
+    private static ScheduledExecutorService createTimeoutScheduler() {
+        java.util.concurrent.ScheduledThreadPoolExecutor exec =
+                new java.util.concurrent.ScheduledThreadPoolExecutor(
+                        1, daemonFactory("qplayer-plugin-timeouts"));
+        exec.setRemoveOnCancelPolicy(true);
+        return exec;
+    }
 
     private final Path root;
     private final PluginManifest manifest;
@@ -60,17 +69,29 @@ public final class PluginRuntime implements AutoCloseable {
     private final ExecutorService actor;
     private final SandboxContextFactory contexts = new SandboxContextFactory();
     private final Map<String, Scriptable> modules = new LinkedHashMap<>();
+    private final Set<CompletableFuture<?>> pendingCalls = ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
-    private Scriptable scope;
-    private Scriptable handlers;
-    private Scriptable registered;
+    private volatile boolean hasBackgroundTick;
+    private volatile Scriptable scope;
+    private volatile Scriptable handlers;
+    private volatile Scriptable registered;
 
     private PluginRuntime(Path root, PluginManifest manifest, PluginHostApi hostApi) {
         this.root = root.toAbsolutePath().normalize();
         this.manifest = manifest;
         this.hostApi = hostApi;
         this.permissions = manifest.permissionSet();
-        this.actor = Executors.newSingleThreadExecutor(daemonFactory("qplayer-plugin-" + manifest.id));
+        this.actor = new ThreadPoolExecutor(
+                1, 1, 0L, TimeUnit.MILLISECONDS,
+                new LinkedBlockingQueue<>(),
+                daemonFactory("qplayer-plugin-" + manifest.id)) {
+            @Override protected void terminated() {
+                modules.clear();
+                scope = null;
+                handlers = null;
+                registered = null;
+            }
+        };
     }
 
     public static PluginRuntime start(Path root, PluginManifest manifest, PluginHostApi hostApi)
@@ -93,6 +114,8 @@ public final class PluginRuntime implements AutoCloseable {
 
     public PluginManifest manifest() { return manifest; }
 
+    boolean hasBackgroundTick() { return hasBackgroundTick; }
+
     public CompletableFuture<Boolean> hasHandler(String name) {
         return submit(() -> handler(name) != null);
     }
@@ -110,14 +133,21 @@ public final class PluginRuntime implements AutoCloseable {
             return failed(new IllegalArgumentException("handler name is empty"));
         }
         CompletableFuture<Object> result = new CompletableFuture<>();
+        pendingCalls.add(result);
+        if (closed) {
+            pendingCalls.remove(result);
+            result.completeExceptionally(new IllegalStateException("plugin runtime is closed"));
+            return result;
+        }
         submit(() -> {
+            if (closed || result.isDone()) return null;
             Function function = handler(name);
             if (function == null) throw new PluginExecutionException(
                     "plugin " + manifest.id + " does not implement " + name);
             Context cx = contexts.enterContext();
             contexts.beginDeadline(DEFAULT_CALL_TIMEOUT_MS);
             try {
-                Object argument = toJs(arguments != null ? arguments : Collections.emptyMap(), scope);
+                Object argument = toJs(cx, arguments != null ? arguments : Collections.emptyMap(), scope);
                 Object returned = function.call(cx, scope, handlers, new Object[]{argument});
                 settle(cx, returned, result, discardResult);
                 cx.processMicrotasks();
@@ -133,7 +163,10 @@ public final class PluginRuntime implements AutoCloseable {
                 () -> result.completeExceptionally(new TimeoutException(
                         "plugin call timed out: " + manifest.id + "." + name)),
                 DEFAULT_CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-        result.whenComplete((value, error) -> timeout.cancel(false));
+        result.whenComplete((value, error) -> {
+            pendingCalls.remove(result);
+            timeout.cancel(false);
+        });
         return result;
     }
 
@@ -168,6 +201,7 @@ public final class PluginRuntime implements AutoCloseable {
                     throw new PluginExecutionException("plugin UI does not implement " + name);
                 }
             }
+            hasBackgroundTick = handler("backgroundTick") != null;
             cx.processMicrotasks();
             return null;
         } finally {
@@ -206,7 +240,7 @@ public final class PluginRuntime implements AutoCloseable {
         Object finalExports = ScriptableObject.getProperty(module, "exports");
         Scriptable result = finalExports instanceof Scriptable
                 ? (Scriptable) finalExports
-                : toJsObject(Collections.singletonMap("default", fromJs(returned)), scope);
+                : toJsObject(cx, Collections.singletonMap("default", fromJs(returned)), scope);
         modules.put(relativePath, result);
         return result;
     }
@@ -215,12 +249,12 @@ public final class PluginRuntime implements AutoCloseable {
         return new BaseFunction() {
             @Override public Object call(Context cx, Scriptable callScope, Scriptable thisObj, Object[] args) {
                 if (args.length != 1 || !(args[0] instanceof String)) {
-                    throw new PluginExecutionException("require expects one relative path");
+                    throw Context.reportRuntimeError("require expects one relative path");
                 }
                 try {
                     return loadModule(cx, normalizeModule((String) args[0], parent));
                 } catch (IOException e) {
-                    throw new PluginExecutionException("cannot load plugin module", e);
+                    throw Context.reportRuntimeError("cannot load plugin module: " + e.getMessage());
                 }
             }
         };
@@ -230,9 +264,9 @@ public final class PluginRuntime implements AutoCloseable {
         return new BaseFunction() {
             @Override public Object call(Context cx, Scriptable callScope, Scriptable thisObj, Object[] args) {
                 if (args.length != 1 || !(args[0] instanceof Scriptable)) {
-                    throw new PluginExecutionException("qplayer.register expects one plugin object");
+                    throw Context.reportRuntimeError("qplayer.register expects one plugin object");
                 }
-                if (registered != null) throw new PluginExecutionException("plugin registered twice");
+                if (registered != null) throw Context.reportRuntimeError("plugin registered twice");
                 registered = (Scriptable) args[0];
                 return Undefined.instance;
             }
@@ -246,7 +280,7 @@ public final class PluginRuntime implements AutoCloseable {
                 PluginPermission required = PluginHostMethods.requiredPermission(method);
                 if ((required == null && !isUnprivilegedMethod(method))
                         || (required != null && !permissions.contains(required))) {
-                    throw new PluginExecutionException("permission denied for host method " + method);
+                    throw Context.reportRuntimeError("permission denied for host method " + method);
                 }
                 Map<String, Object> arguments = args.length > 1
                         ? asMap(fromJs(args[1])) : Collections.emptyMap();
@@ -260,12 +294,51 @@ public final class PluginRuntime implements AutoCloseable {
                     }
                 };
                 Object promise = cx.newObject(scope, "Promise", new Object[]{executor});
+                if (future.isDone()) {
+                    // Synchronous host calls (storage/credentials/crypto) settle immediately on
+                    // the active Context, avoiding an extra actor queue hop and Context creation.
+                    Object value = null;
+                    Throwable failure = null;
+                    try {
+                        value = future.join();
+                    } catch (Throwable error) {
+                        failure = error;
+                    }
+                    if (failure == null) {
+                        Object jsValue;
+                        try {
+                            jsValue = toJs(cx, value, scope);
+                        } catch (Throwable conversionError) {
+                            resolution[1].call(cx, scope, scope,
+                                    new Object[]{String.valueOf(unwrap(conversionError).getMessage())});
+                            return promise;
+                        }
+                        resolution[0].call(cx, scope, scope, new Object[]{jsValue});
+                    } else {
+                        resolution[1].call(cx, scope, scope,
+                                new Object[]{String.valueOf(unwrap(failure).getMessage())});
+                    }
+                    return promise;
+                }
                 future.whenComplete((value, error) -> submit(() -> {
+                    if (closed || scope == null) return null;
                     Context callback = contexts.enterContext();
                     contexts.beginDeadline(DEFAULT_CALL_TIMEOUT_MS);
                     try {
                         if (error == null) {
-                            resolution[0].call(callback, scope, scope, new Object[]{toJs(value, scope)});
+                            Object jsValue;
+                            boolean converted = true;
+                            try {
+                                jsValue = toJs(callback, value, scope);
+                            } catch (Throwable conversionError) {
+                                converted = false;
+                                jsValue = String.valueOf(unwrap(conversionError).getMessage());
+                            }
+                            if (converted) {
+                                resolution[0].call(callback, scope, scope, new Object[]{jsValue});
+                            } else {
+                                resolution[1].call(callback, scope, scope, new Object[]{jsValue});
+                            }
                         } else {
                             resolution[1].call(callback, scope, scope,
                                     new Object[]{String.valueOf(unwrap(error).getMessage())});
@@ -295,15 +368,23 @@ public final class PluginRuntime implements AutoCloseable {
         }
         BaseFunction resolve = new BaseFunction() {
             @Override public Object call(Context ignored, Scriptable s, Scriptable t, Object[] args) {
-                target.complete(discardResult ? null
-                        : fromJs(args.length > 0 ? args[0] : null));
+                try {
+                    target.complete(discardResult ? null
+                            : fromJs(args.length > 0 ? args[0] : null));
+                } catch (Throwable error) {
+                    target.completeExceptionally(error);
+                }
                 return Undefined.instance;
             }
         };
         BaseFunction reject = new BaseFunction() {
             @Override public Object call(Context ignored, Scriptable s, Scriptable t, Object[] args) {
-                target.completeExceptionally(new PluginExecutionException(
-                        rejectionMessage(args.length > 0 ? args[0] : null)));
+                try {
+                    target.completeExceptionally(new PluginExecutionException(
+                            rejectionMessage(args.length > 0 ? args[0] : null)));
+                } catch (Throwable error) {
+                    target.completeExceptionally(error);
+                }
                 return Undefined.instance;
             }
         };
@@ -366,64 +447,119 @@ public final class PluginRuntime implements AutoCloseable {
     }
 
     private <T> CompletableFuture<T> submit(CheckedSupplier<T> supplier) {
-        CompletableFuture<T> future = new CompletableFuture<>();
         if (closed) {
-            future.completeExceptionally(new IllegalStateException("plugin runtime is closed"));
-            return future;
+            return failed(new IllegalStateException("plugin runtime is closed"));
         }
+        ActorTask<T> task = new ActorTask<>(supplier);
         try {
-            actor.execute(() -> {
-                try {
-                    future.complete(supplier.get());
-                } catch (Throwable error) {
-                    future.completeExceptionally(error);
-                }
-            });
+            actor.execute(task);
         } catch (java.util.concurrent.RejectedExecutionException error) {
-            future.completeExceptionally(new IllegalStateException(
+            task.future.completeExceptionally(new IllegalStateException(
                     "plugin runtime is closed", error));
         }
-        return future;
+        return task.future;
     }
 
     @Override public void close() {
         closed = true;
-        actor.shutdownNow();
-        modules.clear();
-        scope = null;
-        handlers = null;
-        registered = null;
+        List<Runnable> dropped = actor.shutdownNow();
+        IllegalStateException closedError = new IllegalStateException("plugin runtime is closed");
+        for (Runnable task : dropped) {
+            if (task instanceof ActorTask) {
+                ((ActorTask<?>) task).failClosed(closedError);
+            }
+        }
+        for (CompletableFuture<?> pending : pendingCalls) {
+            pending.completeExceptionally(closedError);
+        }
+        pendingCalls.clear();
     }
 
-    private static Scriptable toJsObject(Map<String, Object> value, Scriptable scope) {
-        Scriptable object = Context.getCurrentContext().newObject(scope);
+    private final class ActorTask<T> implements Runnable {
+        final CheckedSupplier<T> supplier;
+        final CompletableFuture<T> future = new CompletableFuture<>();
+
+        ActorTask(CheckedSupplier<T> supplier) {
+            this.supplier = supplier;
+        }
+
+        @Override public void run() {
+            if (closed) {
+                future.completeExceptionally(new IllegalStateException("plugin runtime is closed"));
+                return;
+            }
+            try {
+                future.complete(supplier.get());
+            } catch (Throwable error) {
+                future.completeExceptionally(error);
+            }
+        }
+
+        void failClosed(IllegalStateException error) {
+            future.completeExceptionally(error);
+        }
+    }
+
+    private static Scriptable toJsObject(Context cx, Map<String, Object> value, Scriptable scope) {
+        Scriptable object = cx.newObject(scope);
         for (Map.Entry<String, Object> entry : value.entrySet()) {
-            object.put(entry.getKey(), object, toJs(entry.getValue(), scope));
+            putJsProperty(object, entry.getKey(), toJs(cx, entry.getValue(), scope));
         }
         return object;
     }
 
-    private static Object toJs(Object value, Scriptable parent) {
+    private static Object toJs(Context cx, Object value, Scriptable parent) {
         if (value == null) return null;
         if (value instanceof String || value instanceof Number || value instanceof Boolean
                 || value instanceof Scriptable) return value;
         if (value instanceof Map) {
-            Scriptable object = Context.getCurrentContext().newObject(parent);
+            Scriptable object = cx.newObject(parent);
             for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
                 String key = String.valueOf(entry.getKey());
-                object.put(key, object, toJs(entry.getValue(), parent));
+                putJsProperty(object, key, toJs(cx, entry.getValue(), parent));
             }
             return object;
         }
+        if (value instanceof java.util.Collection) {
+            java.util.Collection<?> collection = (java.util.Collection<?>) value;
+            Object[] items = new Object[collection.size()];
+            int i = 0;
+            for (Object item : collection) items[i++] = toJs(cx, item, parent);
+            return cx.newArray(parent, items);
+        }
         if (value instanceof Iterable) {
             List<Object> values = new ArrayList<>();
-            for (Object item : (Iterable<?>) value) values.add(toJs(item, parent));
-            return Context.getCurrentContext().newArray(parent, values.toArray());
+            for (Object item : (Iterable<?>) value) values.add(toJs(cx, item, parent));
+            return cx.newArray(parent, values.toArray());
         }
         return String.valueOf(value);
     }
 
     private static Object fromJs(Object value) {
+        if (value == null || value == Undefined.instance || value == Scriptable.NOT_FOUND) {
+            return null;
+        }
+        if (value instanceof String) {
+            if (((String) value).length() > MAX_RESULT_STRING_CHARS) {
+                throw new PluginExecutionException("plugin value contains too much text");
+            }
+            return value;
+        }
+        if (value instanceof Boolean || value instanceof Integer || value instanceof Long) {
+            return value;
+        }
+        if (value instanceof Double) {
+            if (!Double.isFinite((Double) value)) {
+                throw new PluginExecutionException("plugin value contains a non-finite number");
+            }
+            return value;
+        }
+        if (value instanceof Float) {
+            if (!Float.isFinite((Float) value)) {
+                throw new PluginExecutionException("plugin value contains a non-finite number");
+            }
+            return value;
+        }
         return fromJs(value, new ConversionBudget(), 0);
     }
 
@@ -434,7 +570,7 @@ public final class PluginRuntime implements AutoCloseable {
         if (++budget.nodes > MAX_RESULT_NODES) {
             throw new PluginExecutionException("plugin value contains too many items");
         }
-        if (value == null || value == Undefined.instance) return null;
+        if (value == null || value == Undefined.instance || value == Scriptable.NOT_FOUND) return null;
         // Rhino represents concatenated/template strings as ConsString. Never leak
         // engine-specific CharSequence implementations into the host ABI.
         if (value instanceof CharSequence) {
@@ -465,7 +601,7 @@ public final class PluginRuntime implements AutoCloseable {
                 }
                 return out;
             } finally {
-                budget.active.remove(array);
+                leaveObject(budget);
             }
         }
         if (value instanceof Scriptable) {
@@ -476,7 +612,8 @@ public final class PluginRuntime implements AutoCloseable {
                 if (ids.length > MAX_RESULT_NODES) {
                     throw new PluginExecutionException("plugin object has too many properties");
                 }
-                Map<String, Object> out = new LinkedHashMap<>();
+                int capacity = Math.max(4, (int) ((ids.length * 4L) / 3L) + 1);
+                Map<String, Object> out = new LinkedHashMap<>(capacity);
                 for (Object id : ids) {
                     String key = String.valueOf(id);
                     Object member = id instanceof Number
@@ -485,28 +622,41 @@ public final class PluginRuntime implements AutoCloseable {
                     // Optional JS object fields follow JSON object semantics.
                     // Preserve explicit null, but do not turn undefined into a
                     // supplied argument (for example a GET request's body).
-                    if (member != Undefined.instance && !(member instanceof Function)) {
+                    if (member != Undefined.instance
+                            && member != Scriptable.NOT_FOUND
+                            && !(member instanceof Function)) {
                         out.put(key, fromJs(member, budget, depth + 1));
                     }
                 }
                 return out;
             } finally {
-                budget.active.remove(object);
+                leaveObject(budget);
             }
         }
         return value;
     }
 
     private static void enterObject(Scriptable object, ConversionBudget budget) {
-        if (budget.active.put(object, Boolean.TRUE) != null) {
-            throw new PluginExecutionException("plugin value contains a cycle");
+        for (int i = 0; i < budget.activeDepth; i++) {
+            if (budget.active[i] == object) {
+                throw new PluginExecutionException("plugin value contains a cycle");
+            }
         }
+        if (budget.activeDepth >= budget.active.length) {
+            throw new PluginExecutionException("plugin value nesting is too deep");
+        }
+        budget.active[budget.activeDepth++] = object;
+    }
+
+    private static void leaveObject(ConversionBudget budget) {
+        budget.active[--budget.activeDepth] = null;
     }
 
     private static final class ConversionBudget {
         int nodes;
         long stringChars;
-        final IdentityHashMap<Scriptable, Boolean> active = new IdentityHashMap<>();
+        int activeDepth;
+        final Scriptable[] active = new Scriptable[MAX_RESULT_DEPTH + 1];
     }
 
     @SuppressWarnings("unchecked")
@@ -514,10 +664,39 @@ public final class PluginRuntime implements AutoCloseable {
         return value instanceof Map ? (Map<String, Object>) value : Collections.emptyMap();
     }
 
+    private static void putJsProperty(Scriptable object, String key, Object val) {
+        int index = parseJsArrayIndex(key);
+        if (index >= 0) {
+            object.put(index, object, val);
+        } else {
+            object.put(key, object, val);
+        }
+    }
+
+    private static int parseJsArrayIndex(String key) {
+        if (key == null || key.isEmpty()) return -1;
+        int len = key.length();
+        if (len == 1) {
+            char c = key.charAt(0);
+            return (c >= '0' && c <= '9') ? (c - '0') : -1;
+        }
+        if (len > 10 || key.charAt(0) < '1' || key.charAt(0) > '9') return -1;
+        long value = 0L;
+        for (int i = 0; i < len; i++) {
+            char c = key.charAt(i);
+            if (c < '0' || c > '9') return -1;
+            value = value * 10L + (c - '0');
+        }
+        return value <= Integer.MAX_VALUE ? (int) value : -1;
+    }
+
     private static Throwable unwrap(Throwable error) {
         Throwable value = error;
         while ((value instanceof CompletionException || value instanceof java.util.concurrent.ExecutionException)
                 && value.getCause() != null) value = value.getCause();
+        if (value instanceof RhinoException) {
+            return new PluginExecutionException(((RhinoException) value).details(), value);
+        }
         return value;
     }
 
@@ -537,7 +716,7 @@ public final class PluginRuntime implements AutoCloseable {
 
     private interface CheckedSupplier<T> { T get() throws Exception; }
 
-    private static final class SandboxContextFactory extends ContextFactory {
+    private final class SandboxContextFactory extends ContextFactory {
         private final ThreadLocal<Long> deadline = new ThreadLocal<>();
 
         @Override protected Context makeContext() {
@@ -546,7 +725,6 @@ public final class PluginRuntime implements AutoCloseable {
             context.setLanguageVersion(Context.VERSION_ES6);
             context.setInstructionObserverThreshold(10_000);
             context.setClassShutter(className -> false);
-            context.setTrackUnhandledPromiseRejections(true);
             return context;
         }
 
@@ -557,6 +735,9 @@ public final class PluginRuntime implements AutoCloseable {
         void clearDeadline() { deadline.remove(); }
 
         @Override protected void observeInstructionCount(Context context, int instructionCount) {
+            if (closed || Thread.currentThread().isInterrupted()) {
+                throw new PluginExecutionException("plugin runtime is closed");
+            }
             Long limit = deadline.get();
             if (limit != null && System.nanoTime() > limit) {
                 throw new PluginExecutionException("plugin JavaScript timed out");

@@ -5,7 +5,38 @@ package dev.t1m3.qplayer.lyric.tempera;
  * 独立出来是为了让入场样式与逐字求解器共用而不互相依赖。
  */
 public final class TemperaMotionEasing {
+    private static final int LUT_SIZE = 1024;
+    private static final float[] EASE_ENTER_LUT = buildLut(0.22, 1.0, 0.36, 1.0);
+    private static final float[] EASE_IN_OUT_LUT = buildLut(0.62, 0.0, 0.32, 1.0);
+
     private TemperaMotionEasing() {
+    }
+
+    private static float[] buildLut(double x1, double y1, double x2, double y2) {
+        float[] table = new float[LUT_SIZE + 1];
+        table[0] = 0f;
+        table[LUT_SIZE] = 1f;
+        for (int i = 1; i < LUT_SIZE; i++) {
+            double target = i / (double) LUT_SIZE;
+            double low = 0.0;
+            double high = 1.0;
+            for (int iter = 0; iter < 28; iter++) {
+                double mid = (low + high) * 0.5;
+                if (cubicCoordinate(x1, x2, mid) < target) low = mid;
+                else high = mid;
+            }
+            table[i] = (float) cubicCoordinate(y1, y2, (low + high) * 0.5);
+        }
+        return table;
+    }
+
+    private static float sampleLut(float[] table, double value) {
+        if (value <= 0.0) return 0f;
+        if (value >= 1.0) return 1f;
+        double scaled = value * LUT_SIZE;
+        int index = (int) scaled;
+        float frac = (float) (scaled - index);
+        return table[index] + (table[index + 1] - table[index]) * frac;
     }
 
     public static float clamp01(double value) {
@@ -37,18 +68,19 @@ public final class TemperaMotionEasing {
 
     /** 长而软的前重减速：开头果断，然后一段很长的爬行尾巴。 */
     public static float easeEnter(double value) {
-        return resolveCubicBezier(0.22, 1, 0.36, 1, value);
+        return sampleLut(EASE_ENTER_LUT, value);
     }
 
     public static float easeInOut(double value) {
-        return resolveCubicBezier(0.62, 0, 0.32, 1, value);
+        return sampleLut(EASE_IN_OUT_LUT, value);
     }
 
     /** 出画时轻微的过冲；用于缩放，让字落位时有一点回弹。 */
     public static float easeSoftBack(double value) {
         double t = Math.min(1.0, Math.max(0.0, value));
-        double c = 1.42;
-        return (float) (1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2));
+        double u = t - 1.0;
+        double u2 = u * u;
+        return (float) (1.0 + 2.42 * (u2 * u) + 1.42 * u2);
     }
 
     /**

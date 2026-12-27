@@ -23,8 +23,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -46,18 +46,18 @@ fun ArtistRow(artist: ArtistRef, onClick: () -> Unit, modifier: Modifier = Modif
     val source = remember { MutableInteractionSource() }
     val hovered by source.collectIsHoveredAsState()
     val pressed by source.collectIsPressedAsState()
-    val washAlpha by animateFloatAsState(
+    val washAlphaState = animateFloatAsState(
         if (hovered || pressed) 1f else 0f,
         tween(Ui.motionFast, easing = Ui.easeEnter),
         label = "artistRowWash",
     )
-    val shape = RoundedCornerShape(Ui.radiusSm)
+    val shape = remember { RoundedCornerShape(Ui.radiusSm) }
     Box(modifier.fillMaxWidth().height(Ui.rowHeight)) {
         Box(
             Modifier
                 .fillMaxSize()
                 .padding(Ui.space1)
-                .alpha(washAlpha)
+                .graphicsLayer { alpha = washAlphaState.value }
                 .background(if (pressed) colors.surfacePressed else colors.surfaceHover, shape),
         )
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
@@ -67,10 +67,11 @@ fun ArtistRow(artist: ArtistRef, onClick: () -> Unit, modifier: Modifier = Modif
                 contentAlignment = Alignment.Center,
             ) {
                 val model = remember(artist.cover) { coverModel(artist.cover) }
-                if (model == null) {
+                val request = rememberCoverRequest(model, 44.dp)
+                if (request == null) {
                     Glyph("person", color = colors.textSecondary)
                 } else {
-                    AsyncImage(model, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                    AsyncImage(request, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                 }
             }
             Spacer(Modifier.width(Ui.space3))

@@ -38,6 +38,7 @@ import dev.t1m3.qplayer.app.bridge.LyricVocalChannel
 import dev.t1m3.qplayer.app.lyrics.closeFluidShader
 import dev.t1m3.qplayer.lyric.LyricHaloBlur
 import dev.t1m3.qplayer.lyric.LyricMotion
+import dev.t1m3.qplayer.lyric.LyricTranslator
 import dev.t1m3.qplayer.lyric.LyricTextLayout
 import dev.t1m3.qplayer.lyric.UnicodeBreaks
 import java.util.LinkedHashMap
@@ -179,6 +180,8 @@ internal class LyricInk(private val textMeasurer: TextMeasurer) : AutoCloseable 
         lineSpacing: Float = 2f,
         scaleEmphasis: Boolean = true,
         centered: Boolean = false,
+        translationPrefix: String = "",
+        translationFontPx: Float = fontPx * 0.5f,
     ): Line {
         val background = row.channel.background
         val align = when (row.channel) {
@@ -263,26 +266,32 @@ internal class LyricInk(private val textMeasurer: TextMeasurer) : AutoCloseable 
                 top, em, false, pieces[i].toTypedArray(), words[i].values.toTypedArray()))
         }
         val romaji = showRomaji && row.romaji.isNotBlank()
-        val translation = showTranslation && row.translation.isNotBlank()
+        val formattedTranslation = if (showTranslation && row.translation.isNotBlank()) {
+            LyricTranslator.formatTranslationLine(row.translation, translationPrefix)
+        } else {
+            ""
+        }
+        val translation = formattedTranslation.isNotEmpty()
         val sidecarGap = 4f * density.density
         var height = mainHeight
         if (romaji || translation) {
             height += if (text.lineCount > 1) 2f * sidecarGap else sidecarGap
         }
-        val subEm = em * 0.5f
-        fun append(sidecar: String) {
-            val side = wrap(sidecar, subEm, wrapWidth, fontFamily, fontWeight, density).text
+        val romajiEm = em * 0.48f
+        val transEm = (translationFontPx * if (background) 0.70f else 1f).coerceAtLeast(1f)
+        fun append(sidecar: String, sideEm: Float) {
+            val side = wrap(sidecar, sideEm, wrapWidth, fontFamily, fontWeight, density).text
             val blockLeft = (width - blockWidth) * align
             for (i in 0 until side.lineCount) {
                 val bounds = inkBounds(side, i, trimLeading = false)
                 val drawnWidth = bounds.width
                 val x = blockLeft + (blockWidth - drawnWidth) * align
-                rows.add(glyphRow(side, i, bounds, x, height, subEm, true, emptyArray(), emptyArray()))
-                height += maxOf(bounds.height, subEm * 1.1f)
+                rows.add(glyphRow(side, i, bounds, x, height, sideEm, true, emptyArray(), emptyArray()))
+                height += maxOf(bounds.height, sideEm * 1.15f)
             }
         }
-        if (romaji) append(row.romaji)
-        if (translation) append(row.translation)
+        if (romaji) append(row.romaji, romajiEm)
+        if (translation) append(formattedTranslation, transEm)
         return Line(height, mainHeight, rows.toTypedArray())
     }
 
@@ -683,8 +692,9 @@ internal class LyricInk(private val textMeasurer: TextMeasurer) : AutoCloseable 
                 }
             }
         }
-        val pixels = IntArray(mask.width * mask.height)
-        mask.readPixels(pixels)
+        val count = mask.width * mask.height
+        val pixels = borrowGlowPixels(count)
+        mask.readPixels(pixels, startX = 0, startY = 0, width = mask.width, height = mask.height)
         LyricHaloBlur.blur(pixels, mask.width, mask.height, row.em * .12f * GlowSamples)
         writeLyricHaloPixels(mask, pixels)
         return mask
@@ -802,15 +812,28 @@ internal class LyricInk(private val textMeasurer: TextMeasurer) : AutoCloseable 
     private companion object {
         const val CacheBytes = 12L * 1024 * 1024
         const val TextureSamples = 2
+        const val MaxPooledGlowPixels = 256 * 1024
         val DepthSteps = floatArrayOf(0f, 2f, 4f, 6f, 9f, 13f, 19f, 27f)
         val BlurWeights = floatArrayOf(14f / 255f, 62f / 255f, 103f / 255f, 62f / 255f, 14f / 255f)
+        val GlowPixelPool = ThreadLocal<IntArray?>()
+
+        fun borrowGlowPixels(count: Int): IntArray {
+            val cached = GlowPixelPool.get()
+            if (cached != null && cached.size >= count) return cached
+            val allocated = IntArray(count)
+            if (count <= MaxPooledGlowPixels) GlowPixelPool.set(allocated)
+            return allocated
+        }
     }
 }
 
-/** Signalled by mobile hosts on background memory pressure to evict hidden [LyricInk] rasters. */
+/** Signalled by mobile hosts on background memory pressure to evict [LyricInk] rasters. */
 object LyricInkTrim {
-    internal val generation = MutableStateFlow(0L)
-    fun requestTrim() {
-        generation.value += 1L
+    internal data class TrimSignal(val generation: Long, val force: Boolean)
+
+    internal val signal = MutableStateFlow(TrimSignal(0L, false))
+
+    fun requestTrim(force: Boolean = false) {
+        signal.value = TrimSignal(signal.value.generation + 1L, force)
     }
 }

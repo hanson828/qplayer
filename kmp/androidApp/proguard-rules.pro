@@ -1,6 +1,6 @@
 -keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*,SourceFile,LineNumberTable
 
-# Core Java DTOs, settings, storage, bridge, and Rhino plugin host APIs (Gson & JS reflection)
+# Core Java DTOs, settings, storage, bridge, cache, and Rhino plugin host APIs (Gson & JS reflection)
 -keep class dev.t1m3.qplayer.model.** { *; }
 -keep class dev.t1m3.qplayer.media.** { *; }
 -keep class dev.t1m3.qplayer.netease.** { *; }
@@ -9,14 +9,14 @@
 -keep class dev.t1m3.qplayer.settings.** { *; }
 -keep class dev.t1m3.qplayer.store.** { *; }
 -keep class dev.t1m3.qplayer.bridge.** { *; }
--keep class dev.t1m3.qplayer.lyric.** { *; }
+-keep class dev.t1m3.qplayer.cache.** { <fields>; <init>(...); }
 -keep class dev.t1m3.qplayer.library.** { *; }
 
-# Rhino JS engine & ICU4J & Lyricon & Gson
+# Rhino JS engine & Lyricon & Gson (ICU4J is excluded on Android in favor of android.icu.*)
 -keep class org.mozilla.javascript.** { *; }
 -dontwarn org.mozilla.javascript.**
--keep class com.ibm.icu.** { *; }
 -dontwarn com.ibm.icu.**
+-dontwarn dev.t1m3.qplayer.lyric.Icu4jUnicodeBreaksBackend
 -keep class io.github.proify.lyricon.** { *; }
 -dontwarn io.github.proify.lyricon.**
 -keep class com.google.gson.** { *; }

@@ -18,8 +18,12 @@ final class PluginHashes {
     }
 
     static String hex(byte[] bytes) {
-        char[] result = new char[bytes.length * 2];
-        for (int i = 0; i < bytes.length; i++) {
+        return hex(bytes, bytes.length);
+    }
+
+    static String hex(byte[] bytes, int length) {
+        char[] result = new char[length * 2];
+        for (int i = 0; i < length; i++) {
             int value = bytes[i] & 0xff;
             result[i * 2] = HEX[value >>> 4];
             result[i * 2 + 1] = HEX[value & 15];

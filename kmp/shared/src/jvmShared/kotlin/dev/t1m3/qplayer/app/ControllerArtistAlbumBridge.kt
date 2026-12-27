@@ -84,7 +84,7 @@ internal class ControllerLocalLibraryBridge(private val core: ControllerBridge) 
     private val mutable = MutableStateFlow(LocalLibraryState())
     override val state: StateFlow<LocalLibraryState> = mutable.asStateFlow()
     private val tracks = ListMapper(Track::toSongItem)
-    private val cached = ListMapper(Track::toSongItem)
+    private val cached = ListMapper<Track, SongItem> { it.toSongItem().copy(cachedOffline = true) }
     private val history = ListMapper(Track::toSongItem)
     private var lastCoreStats: ListeningStatsStore.Summary? = null
     private var mappedStats: ListeningStatsSummary = ListeningStatsSummary()

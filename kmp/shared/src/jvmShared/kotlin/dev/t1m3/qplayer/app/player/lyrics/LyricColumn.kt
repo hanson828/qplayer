@@ -45,6 +45,7 @@ import dev.t1m3.qplayer.app.LocalLyricFontFamily
 import dev.t1m3.qplayer.app.lyricFontWeight
 import dev.t1m3.qplayer.app.bridge.SettingsState
 import dev.t1m3.qplayer.app.player.LyricMotion
+import dev.t1m3.qplayer.i18n.I18n
 import dev.t1m3.qplayer.lyric.LyricConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -80,11 +81,11 @@ internal fun LyricColumn(
     LaunchedEffect(ink) { ink.prepareShader() }
     val latestVisible by rememberUpdatedState(visible)
     LaunchedEffect(ink) {
-        var seen = LyricInkTrim.generation.value
-        LyricInkTrim.generation.collect { gen ->
-            if (gen != seen) {
-                seen = gen
-                if (!latestVisible) ink.clearRasters()
+        var seen = LyricInkTrim.signal.value.generation
+        LyricInkTrim.signal.collect { sig ->
+            if (sig.generation != seen) {
+                seen = sig.generation
+                if (sig.force || !latestVisible) ink.clearRasters()
             }
         }
     }
@@ -92,13 +93,16 @@ internal fun LyricColumn(
     val weight = lyricFontWeight(settings.int("lyricFontWeight", 2))
     val zoom = !settings.has("lyricScale") || settings.bool("lyricScale")
     val pointSize = settings.int("lyricFontSize", 28)
+    val translationPointSize = settings.int("lyricTranslationFontSize", 14)
     val spacing = settings.int("lyricLineSpacing", 200) / 100f
-    val showTranslation = LyricConfig.instance.showTranslation.value == true
+    val showTranslation = !settings.has("lyricShowTranslation") || settings.bool("lyricShowTranslation")
     val showRomaji = LyricConfig.instance.showRomaji.value == true
+    val language = settings.int("language")
+    val translationPrefix = remember(language) { I18n.tr("lyric.translate.prefix") }
     val padding = with(density) { 28.dp.toPx() }
     val textWidth = with(density) { (width - 56.dp).roundToPx() }
     val prepared by produceState<PreparedColumn?>(null, timeline, textWidth, density, family, weight,
-        zoom, pointSize, spacing, showTranslation, showRomaji, centered) {
+        zoom, pointSize, translationPointSize, spacing, showTranslation, showRomaji, centered, translationPrefix) {
         if (timeline == null || textWidth <= 0) {
             value = null
         } else {
@@ -106,7 +110,8 @@ internal fun LyricColumn(
                 val layouts = timeline.rows.map { row ->
                     ensureActive()
                     ink.layout(row, textWidth, pointSize * density.density, family, weight, density,
-                        showTranslation, showRomaji, timeline.prepared.animatablePerToken, spacing, zoom, centered)
+                        showTranslation, showRomaji, timeline.prepared.animatablePerToken, spacing, zoom, centered,
+                        translationPrefix, translationPointSize * density.density)
                 }
                 PreparedColumn(timeline, textWidth, LyricColumnPlayback(timeline, layouts, density.density, centered))
             }
@@ -360,6 +365,10 @@ private class EdgeBands {
     private var top = Float.NaN
     private var bottom = Float.NaN
     private var height = 0f
+    private var sharpMinY = 0f
+    private var sharpMaxY = 0f
+    private var cachedWidth = 0f
+    private var sharpBounds = androidx.compose.ui.geometry.Rect.Zero
     private lateinit var sharpMask: Brush
     private lateinit var blurMask: Brush
     private val paint = androidx.compose.ui.graphics.Paint()
@@ -373,6 +382,9 @@ private class EdgeBands {
         val b = bottom.coerceIn(t + .0001f, .9999f)
         val a = (t - .24f).coerceAtLeast(0f)
         val d = (b + .24f).coerceAtMost(1f)
+        sharpMinY = (a * height).coerceIn(0f, height)
+        sharpMaxY = (d * height).coerceIn(sharpMinY, height)
+        cachedWidth = -1f
         sharpMask = Brush.verticalGradient(a to Color.Transparent, t to Color.White,
             b to Color.White, d to Color.Transparent, endY = height)
         blurMask = Brush.verticalGradient(a to Color.White, t to Color.Transparent,
@@ -381,9 +393,9 @@ private class EdgeBands {
 
     fun draw(scope: DrawScope, sharp: androidx.compose.ui.graphics.layer.GraphicsLayer,
              blur: androidx.compose.ui.graphics.layer.GraphicsLayer) = with(scope) {
-        val bounds = androidx.compose.ui.geometry.Rect(androidx.compose.ui.geometry.Offset.Zero, size)
         val canvas = drawContext.canvas
-        canvas.saveLayer(bounds, paint)
+        // Outer Canvas already uses CompositingStrategy.Offscreen with nothing painted
+        // before EdgeBands, so drawing blur + DstIn directly avoids one full-res saveLayer.
         if (blur.size.width > 0 && blur.size.height > 0 &&
             (blur.size.width != size.width.toInt() || blur.size.height != size.height.toInt())
         ) {
@@ -394,10 +406,15 @@ private class EdgeBands {
             drawLayer(blur)
         }
         drawRect(blurMask, blendMode = BlendMode.DstIn)
-        canvas.restore()
-        canvas.saveLayer(bounds, paint)
-        drawLayer(sharp)
-        drawRect(sharpMask, blendMode = BlendMode.DstIn)
-        canvas.restore()
+        if (sharpMaxY > sharpMinY) {
+            if (cachedWidth != size.width) {
+                cachedWidth = size.width
+                sharpBounds = androidx.compose.ui.geometry.Rect(0f, sharpMinY, size.width, sharpMaxY)
+            }
+            canvas.saveLayer(sharpBounds, paint)
+            drawLayer(sharp)
+            drawRect(sharpMask, blendMode = BlendMode.DstIn)
+            canvas.restore()
+        }
     }
 }

@@ -81,10 +81,24 @@ public class Track {
      *  and nulls it out, never persisted on the Track itself. */
     public String embeddedLyricText;
 
+    private static final char[] HEX = "0123456789abcdef".toCharArray();
+
     /** File size / last-modified (LOCAL source) — the library cache's invalidation
      *  key, so an unchanged file skips the expensive tag/cover/lyric re-read. */
     public long fileSize;
     public long fileMtime;
+
+    private static final class CanonicalCache {
+        final String source;
+        final String canonical;
+
+        CanonicalCache(String source, String canonical) {
+            this.source = source;
+            this.canonical = canonical;
+        }
+    }
+
+    private transient volatile CanonicalCache canonicalCache;
 
     /** The source string the audio backend should open: content URI, file path, or stream url. */
     public String playable() {
@@ -93,12 +107,20 @@ public class Track {
 
     /** Fill the v2 identity lazily when reading an old queue/cache record. */
     public String canonicalId() {
-        if (mediaId != null && !mediaId.isEmpty()) {
+        String current = mediaId;
+        if (current != null && !current.isEmpty()) {
+            CanonicalCache cache = canonicalCache;
+            if (cache != null && (current == cache.source || current.equals(cache.source))) {
+                return cache.canonical;
+            }
             try {
-                return dev.t1m3.qplayer.media.MediaId.parse(mediaId).requireKind(
+                String canonical = dev.t1m3.qplayer.media.MediaId.parse(current).requireKind(
                         dev.t1m3.qplayer.media.MediaKind.SONG).toString();
+                canonicalCache = new CanonicalCache(current, canonical);
+                return canonical;
             } catch (IllegalArgumentException ignored) {
                 mediaId = null;
+                canonicalCache = null;
             }
         }
         if (source == Source.NETEASE && neteaseId != 0) {
@@ -114,14 +136,20 @@ public class Track {
                         dev.t1m3.qplayer.media.MediaKind.SONG, sha256(locator)).toString();
             }
         }
-        return mediaId != null ? mediaId : "";
+        if (mediaId != null) {
+            canonicalCache = new CanonicalCache(mediaId, mediaId);
+            return mediaId;
+        }
+        return "";
     }
 
     /** Populate the compatibility fields needed by the old controller. */
     public void applyCanonicalId(String id) {
         dev.t1m3.qplayer.media.MediaId parsed = dev.t1m3.qplayer.media.MediaId.parse(id)
                 .requireKind(dev.t1m3.qplayer.media.MediaKind.SONG);
-        mediaId = parsed.toString();
+        String canonical = parsed.toString();
+        mediaId = canonical;
+        canonicalCache = new CanonicalCache(canonical, canonical);
         if ("local".equals(parsed.provider())) {
             source = Source.LOCAL;
         } else if ("netease".equals(parsed.provider())) {
@@ -140,9 +168,13 @@ public class Track {
         try {
             byte[] bytes = java.security.MessageDigest.getInstance("SHA-256")
                     .digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            StringBuilder out = new StringBuilder(bytes.length * 2);
-            for (byte b : bytes) out.append(String.format(java.util.Locale.ROOT, "%02x", b & 0xff));
-            return out.toString();
+            char[] out = new char[bytes.length * 2];
+            for (int i = 0; i < bytes.length; i++) {
+                int v = bytes[i] & 0xff;
+                out[i * 2] = HEX[v >>> 4];
+                out[i * 2 + 1] = HEX[v & 0x0f];
+            }
+            return new String(out);
         } catch (java.security.GeneralSecurityException e) {
             throw new AssertionError(e);
         }

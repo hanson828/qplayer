@@ -31,9 +31,11 @@ public final class PlaybackHistoryStore {
     private final Map<String, Track> persistedTracks = new HashMap<>();
     private volatile Runnable onChanged;
     private final List<Track> tracks = new ArrayList<>();
+    private final Map<String, Track> byId = new HashMap<>();
     private CompletableFuture<Void> loading;
     private CompletableFuture<Void> pending = CompletableFuture.completedFuture(null);
     private boolean loaded;
+    private boolean saveQueued;
 
     public PlaybackHistoryStore(Path file, Executor ioExecutor) {
         this.ioExecutor = java.util.Objects.requireNonNull(ioExecutor, "ioExecutor");
@@ -53,12 +55,13 @@ public final class PlaybackHistoryStore {
                 for (Track track : restored) persistedTracks.put(track.canonicalId(), track);
                 synchronized (this) {
                     boolean changedWhileLoading = !tracks.isEmpty();
-                    Set<String> seen = new HashSet<>();
-                    for (Track track : tracks) seen.add(track.canonicalId());
                     for (Track track : restored) {
                         if (tracks.size() >= MAX_TRACKS) break;
                         String id = track.canonicalId();
-                        if (!id.isEmpty() && seen.add(id)) tracks.add(track);
+                        if (!id.isEmpty() && !byId.containsKey(id)) {
+                            tracks.add(track);
+                            byId.put(id, track);
+                        }
                     }
                     loaded = true;
                     if (changedWhileLoading) save();
@@ -80,26 +83,24 @@ public final class PlaybackHistoryStore {
     /** Repoint a restored local queue descriptor without touching its playable locator. */
     synchronized boolean restoreResources(Track target) {
         if (target.source != Track.Source.LOCAL) return false;
-        for (Track row : tracks) {
-            if (!row.canonicalId().equals(target.canonicalId())) continue;
-            String cover = ownedOrCurrent(row.coverLocalPath, target.coverLocalPath);
-            String thumb = ownedOrCurrent(row.coverThumbPath, target.coverThumbPath);
-            String lyric = ownedOrCurrent(row.lyricFilePath, target.lyricFilePath);
-            String translation = ownedOrCurrent(row.translationFilePath, target.translationFilePath);
-            String romaji = ownedOrCurrent(row.romajiFilePath, target.romajiFilePath);
-            boolean changed = !java.util.Objects.equals(cover, target.coverLocalPath)
-                    || !java.util.Objects.equals(thumb, target.coverThumbPath)
-                    || !java.util.Objects.equals(lyric, target.lyricFilePath)
-                    || !java.util.Objects.equals(translation, target.translationFilePath)
-                    || !java.util.Objects.equals(romaji, target.romajiFilePath);
-            target.coverLocalPath = cover;
-            target.coverThumbPath = thumb;
-            target.lyricFilePath = lyric;
-            target.translationFilePath = translation;
-            target.romajiFilePath = romaji;
-            return changed;
-        }
-        return false;
+        Track row = byId.get(target.canonicalId());
+        if (row == null) return false;
+        String cover = ownedOrCurrent(row.coverLocalPath, target.coverLocalPath);
+        String thumb = ownedOrCurrent(row.coverThumbPath, target.coverThumbPath);
+        String lyric = ownedOrCurrent(row.lyricFilePath, target.lyricFilePath);
+        String translation = ownedOrCurrent(row.translationFilePath, target.translationFilePath);
+        String romaji = ownedOrCurrent(row.romajiFilePath, target.romajiFilePath);
+        boolean changed = !java.util.Objects.equals(cover, target.coverLocalPath)
+                || !java.util.Objects.equals(thumb, target.coverThumbPath)
+                || !java.util.Objects.equals(lyric, target.lyricFilePath)
+                || !java.util.Objects.equals(translation, target.translationFilePath)
+                || !java.util.Objects.equals(romaji, target.romajiFilePath);
+        target.coverLocalPath = cover;
+        target.coverThumbPath = thumb;
+        target.lyricFilePath = lyric;
+        target.translationFilePath = translation;
+        target.romajiFilePath = romaji;
+        return changed;
     }
 
     private String ownedOrCurrent(String retained, String current) {
@@ -120,9 +121,13 @@ public final class PlaybackHistoryStore {
         String id = copy.canonicalId();
         if (id.isEmpty()) return;
         copy.mediaId = id;
-        tracks.removeIf(previous -> id.equals(previous.canonicalId()));
+        Track existing = byId.put(id, copy);
+        if (existing != null) tracks.remove(existing);
         tracks.add(0, copy);
-        if (tracks.size() > MAX_TRACKS) tracks.remove(tracks.size() - 1);
+        if (tracks.size() > MAX_TRACKS) {
+            Track dropped = tracks.remove(tracks.size() - 1);
+            byId.remove(dropped.canonicalId());
+        }
         if (loaded) save();
         else load();
     }
@@ -144,10 +149,15 @@ public final class PlaybackHistoryStore {
     }
 
     private void save() {
+        if (saveQueued) return;
+        saveQueued = true;
         // Keep asset copies, document commits and pruning in the same ordered chain.
         // Capture at execution time so queued writes cannot resurrect obsolete rows/assets.
         pending = pending.handle((unused, error) -> null)
-                .thenApplyAsync(unused -> preserveResources(), ioExecutor)
+                .thenApplyAsync(unused -> {
+                    synchronized (this) { saveQueued = false; }
+                    return preserveResources();
+                }, ioExecutor)
                 .thenCompose(rows -> persistence.save(
                         new QueuePersistence.Snapshot(rows, -1, 0L, 0))
                         .thenRunAsync(() -> pruneResources(rows), ioExecutor));
@@ -164,66 +174,91 @@ public final class PlaybackHistoryStore {
             rows = tracks();
         }
         Path localCache = AppDirs.localCacheDir().toAbsolutePath().normalize();
+        boolean anyChanged = false;
         for (Track row : rows) {
             if (row.source != Track.Source.LOCAL) continue;
             Track previous = persistedTracks.get(row.canonicalId());
-            row.coverLocalPath = preserveResource(row.coverLocalPath,
+            String nextCover = preserveResource(row.coverLocalPath,
                     previous != null ? previous.coverLocalPath : null, localCache);
-            row.coverThumbPath = preserveResource(row.coverThumbPath,
+            String nextThumb = preserveResource(row.coverThumbPath,
                     previous != null ? previous.coverThumbPath : null, localCache);
-            row.lyricFilePath = preserveResource(row.lyricFilePath,
+            String nextLyric = preserveResource(row.lyricFilePath,
                     previous != null ? previous.lyricFilePath : null, localCache);
-            row.translationFilePath = preserveResource(row.translationFilePath,
+            String nextTrans = preserveResource(row.translationFilePath,
                     previous != null ? previous.translationFilePath : null, localCache);
-            row.romajiFilePath = preserveResource(row.romajiFilePath,
+            String nextRomaji = preserveResource(row.romajiFilePath,
                     previous != null ? previous.romajiFilePath : null, localCache);
-        }
-        synchronized (this) {
-            for (int i = 0; i < originals.size(); i++) {
-                // A start during IO owns its own descriptor; never overwrite it.
-                int retained = tracks.indexOf(originals.get(i));
-                if (retained >= 0) tracks.set(retained, rows.get(i));
+            if (!java.util.Objects.equals(nextCover, row.coverLocalPath)
+                    || !java.util.Objects.equals(nextThumb, row.coverThumbPath)
+                    || !java.util.Objects.equals(nextLyric, row.lyricFilePath)
+                    || !java.util.Objects.equals(nextTrans, row.translationFilePath)
+                    || !java.util.Objects.equals(nextRomaji, row.romajiFilePath)) {
+                anyChanged = true;
             }
+            row.coverLocalPath = nextCover;
+            row.coverThumbPath = nextThumb;
+            row.lyricFilePath = nextLyric;
+            row.translationFilePath = nextTrans;
+            row.romajiFilePath = nextRomaji;
         }
-        Runnable listener = onChanged;
-        if (listener != null) listener.run();
+        if (anyChanged) {
+            synchronized (this) {
+                for (int i = 0; i < originals.size(); i++) {
+                    // A start during IO owns its own descriptor; never overwrite it.
+                    int retained = tracks.indexOf(originals.get(i));
+                    if (retained >= 0) {
+                        Track updated = rows.get(i);
+                        tracks.set(retained, updated);
+                        byId.put(updated.canonicalId(), updated);
+                    }
+                }
+            }
+            Runnable listener = onChanged;
+            if (listener != null) listener.run();
+        }
         return rows;
     }
 
     private String preserveResource(String value, String previous, Path localCache) {
-        String fallback = previous != null && Paths.get(previous).toAbsolutePath().normalize()
-                .startsWith(resourcesDir) && Files.isRegularFile(Paths.get(previous)) ? previous : value;
-        if (value == null || value.isEmpty()) return fallback;
-        try {
-            Path source = Paths.get(value).toAbsolutePath().normalize();
-            if (source.startsWith(resourcesDir) || !source.startsWith(localCache)) return value;
-            if (!Files.isRegularFile(source)) {
-                return fallback;
-            }
-            String version = source + "\n" + Files.size(source) + "\n"
-                    + Files.getLastModifiedTime(source).toMillis();
-            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
-                    .digest(version.getBytes(StandardCharsets.UTF_8));
-            char[] hash = new char[digest.length * 2];
-            for (int i = 0; i < digest.length; i++) {
-                hash[i * 2] = "0123456789abcdef".charAt((digest[i] & 0xff) >>> 4);
-                hash[i * 2 + 1] = "0123456789abcdef".charAt(digest[i] & 0xf);
-            }
-            Path target = resourcesDir.resolve(new String(hash) + "-" + source.getFileName());
-            if (!Files.isRegularFile(target)) {
-                Files.createDirectories(resourcesDir);
-                Path staging = StorageFiles.pendingPath(target);
-                try {
-                    Files.copy(source, staging, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                    StorageFiles.replace(staging, target);
-                } finally {
-                    Files.deleteIfExists(staging);
+        if (value != null && !value.isEmpty()) {
+            try {
+                Path source = Paths.get(value).toAbsolutePath().normalize();
+                if (source.startsWith(resourcesDir) || !source.startsWith(localCache)) return value;
+                if (Files.isRegularFile(source)) {
+                    String version = source + "\n" + Files.size(source) + "\n"
+                            + Files.getLastModifiedTime(source).toMillis();
+                    byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                            .digest(version.getBytes(StandardCharsets.UTF_8));
+                    char[] hash = new char[digest.length * 2];
+                    for (int i = 0; i < digest.length; i++) {
+                        hash[i * 2] = "0123456789abcdef".charAt((digest[i] & 0xff) >>> 4);
+                        hash[i * 2 + 1] = "0123456789abcdef".charAt(digest[i] & 0xf);
+                    }
+                    Path target = resourcesDir.resolve(new String(hash) + "-" + source.getFileName());
+                    if (!Files.isRegularFile(target)) {
+                        Files.createDirectories(resourcesDir);
+                        Path staging = StorageFiles.pendingPath(target);
+                        try {
+                            Files.copy(source, staging, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                            StorageFiles.replace(staging, target);
+                        } finally {
+                            Files.deleteIfExists(staging);
+                        }
+                    }
+                    return target.toString();
                 }
+            } catch (IOException | java.security.NoSuchAlgorithmException | RuntimeException error) {
+                throw new java.util.concurrent.CompletionException(error);
             }
-            return target.toString();
-        } catch (IOException | java.security.NoSuchAlgorithmException | RuntimeException error) {
-            throw new java.util.concurrent.CompletionException(error);
         }
+        if (previous != null && !previous.isEmpty()) {
+            try {
+                Path prevPath = Paths.get(previous).toAbsolutePath().normalize();
+                if (prevPath.startsWith(resourcesDir) && Files.isRegularFile(prevPath)) return previous;
+            } catch (RuntimeException ignored) {
+            }
+        }
+        return value;
     }
 
     private void pruneResources(List<Track> committed) {

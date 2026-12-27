@@ -72,6 +72,7 @@ import dev.t1m3.qplayer.app.player.lyricEase
 import dev.t1m3.qplayer.app.player.miniPlayerHeight
 import dev.t1m3.qplayer.app.settings.PluginSettingsPage
 import dev.t1m3.qplayer.app.settings.SettingsPage
+import dev.t1m3.qplayer.app.shell.AppDialog
 import dev.t1m3.qplayer.app.shell.AppNavigationRail
 import dev.t1m3.qplayer.app.shell.BottomNav
 import dev.t1m3.qplayer.app.shell.DebugLogOverlay
@@ -150,6 +151,7 @@ fun QPlayerApp(
     LaunchedEffect(preset) { nav.updatePreset(preset) }
     // Liquid glass needs runtime shaders (Android API 33+); without them the ordinary chrome draws.
     val liquidGlass = settings.bool("liquidGlassNavigation") && isRuntimeShaderSupported()
+    val compactMiniPlayer = liquidGlass && settings.bool("compactMiniPlayer")
 
     // ---- UI -> core pushes ---------------------------------------------------------------
     LaunchedEffect(nav.queueSheetOpen) { bridge.system.setQueueOpen(nav.queueSheetOpen) }
@@ -163,10 +165,7 @@ fun QPlayerApp(
     OnEvent(navigation.pageNavigationRevision) {
         val state = bridge.navigation.state.value
         if (state.pageNavigationRevision <= 0) return@OnEvent
-        when (state.pageNavigationTarget) {
-            "artist" -> nav.pushPage(RouteType.Artist, state.pageNavigationEntityId)
-            "album" -> nav.pushPage(RouteType.Album, state.pageNavigationEntityId)
-        }
+        nav.onCorePageNavigation(state.pageNavigationTarget, state.pageNavigationEntityId)
     }
     OnEvent(navigation.pluginSettingsRevision) {
         val state = bridge.navigation.state.value
@@ -226,10 +225,10 @@ fun QPlayerApp(
 
                 // MiniPlayer geometry, anchored to the bottom bar's top.
                 val bottomNavHeight = if (wide) insets.bottom else bottomNavBarHeight(insets.bottom, liquidGlass)
-                val miniSide = if (liquidGlass) 24.dp else 12.dp
+                val miniSide = if (liquidGlass) (if (compactMiniPlayer) 14.dp else 24.dp) else 12.dp
                 val miniX = railRight + miniSide
                 val miniWidth = max(0.dp, width - miniX - insets.right - miniSide)
-                val miniHeight = miniPlayerHeight(miniWidth, liquidGlass)
+                val miniHeight = miniPlayerHeight(miniWidth, liquidGlass, compactMiniPlayer)
                 val miniGap = if (wide) miniSide else 8.dp
                 val miniY = height - bottomNavHeight - miniGap - miniHeight
                 // Every page extends behind the player and pads its scroll by this.
@@ -259,7 +258,7 @@ fun QPlayerApp(
                     Modifier.fillMaxSize()
                         .drawWithContent {
                             val slide = lyricMotion.slide
-                            if (slide >= 0.999f) return@drawWithContent
+                            if (slide >= 0.999f || lyricMotion.temperaOpacity >= 0.999f) return@drawWithContent
                             if (slide > 0.001f && backdrop != null) {
                                 val layer = backdrop.graphicsLayer
                                 if (
@@ -380,7 +379,8 @@ fun QPlayerApp(
                     modifier = miniBounds.height(miniHeight),
                     fadeAlpha = {
                         val p = lyricEase(lyricMotion.slide)
-                        if (lyricMotion.slide >= 0.999f || p >= 0.16f) 0f else 1f - (p / 0.16f).coerceIn(0f, 1f)
+                        if (lyricMotion.slide >= 0.999f || lyricMotion.temperaOpacity >= 0.999f || p >= 0.16f) 0f
+                        else 1f - (p / 0.16f).coerceIn(0f, 1f)
                     },
                 )
 
@@ -411,6 +411,7 @@ fun QPlayerApp(
                     onLyricsRequested = { nav.pushPage(RouteType.Lyrics) },
                     onQueueRequested = nav::openQueue,
                     modifier = miniBounds.hideWhenLyricFull(lyricMotion),
+                    compactGlass = compactMiniPlayer,
                 )
 
                 // Now playing grows from the placed MiniPlayer, independently of the page preset.
@@ -423,6 +424,7 @@ fun QPlayerApp(
                     modifier = Modifier.fillMaxSize(),
                     panelBackdrop = lyricPanelBackdrop,
                     onPanelBackdropNeededChanged = { lyricPanelBackdropNeeded = it },
+                    onSleepTimerRequested = { nav.openDialog(AppDialog.SleepTimer) },
                 )
 
                 temperaScene?.invoke(temperaOpen, lyricMotion)
@@ -495,9 +497,9 @@ private fun Modifier.rootMotion(nav: ShellNavigator): Modifier = graphicsLayer {
     translationY = motion.contentY * density
 }
 
-/** Draw-phase hide while the lyric page covers the shell, avoiding Frame-1 re-measure/layout storms. */
+/** Draw-phase hide while the lyric or opaque Tempera page covers the shell, avoiding Frame-1 re-measure/layout storms. */
 private fun Modifier.hideWhenLyricFull(motion: LyricMotion): Modifier = graphicsLayer {
-    alpha = if (motion.slide >= 0.999f) 0f else 1f
+    alpha = if (motion.slide >= 0.999f || motion.temperaOpacity >= 0.999f) 0f else 1f
 }
 
 /** GPU-only depth sink when liquid glass backdrop is disabled. */

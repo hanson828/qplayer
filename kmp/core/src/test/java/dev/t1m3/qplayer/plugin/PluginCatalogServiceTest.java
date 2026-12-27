@@ -103,6 +103,52 @@ public class PluginCatalogServiceTest {
         }
     }
 
+    @Test
+    public void rejectsPathTraversalAndLeavesNoFileOnVerifyFailure() throws Exception {
+        String oldCache = dev.t1m3.qplayer.store.AppDirs.cacheBase();
+        java.nio.file.Path root = java.nio.file.Files.createTempDirectory("catalog-sec-");
+        try {
+            dev.t1m3.qplayer.store.AppDirs.setCacheBase(root.toString());
+            // 1. Unsafe release tag_name is rejected in parseRelease
+            for (String badTag : Arrays.asList("v1/../../../evil", "v../evil", "v1:2", "v.hidden")) {
+                String json = "{\"tag_name\":\"" + badTag + "\",\"assets\":[{\"name\":\"netease.qplug\","
+                        + "\"browser_download_url\":\"https://github.com/o/r/releases/download/v1/n.qplug\"}]}";
+                PluginCatalogService badTagService = new PluginCatalogService(
+                        new PluginPackageVerifier(),
+                        Collections.singletonList(source()),
+                        (url, limit) -> json.getBytes("UTF-8"));
+                org.junit.Assert.assertThrows(IOException.class, () -> badTagService.loadLatest(false));
+            }
+            // 2. Crafted entry.version is rejected in downloadAndVerify before touching disk
+            PluginCatalogEntry traversal = new PluginCatalogEntry();
+            traversal.id = "netease";
+            traversal.name = "Netease";
+            traversal.version = "../../outside";
+            traversal.homepage = "https://github.com/owner/repo";
+            traversal.downloadUrl = "https://github.com/owner/repo/releases/download/v1/n.qplug";
+            traversal.publisherKey = PUBLISHER_KEY;
+            PluginCatalogService direct = new PluginCatalogService(
+                    new PluginPackageVerifier(), Collections.singletonList(source()),
+                    (url, limit) -> new byte[]{1, 2, 3, 4});
+            org.junit.Assert.assertThrows(IOException.class, () -> direct.downloadAndVerify(traversal));
+            assertFalse(java.nio.file.Files.exists(root.resolve("outside.qplug")));
+
+            // 3. Invalid signature must not promote pending file to final target path
+            PluginCatalogEntry unsigned = new PluginCatalogEntry();
+            unsigned.id = "netease";
+            unsigned.name = "Netease";
+            unsigned.version = "1.0.0";
+            unsigned.homepage = "https://github.com/owner/repo";
+            unsigned.downloadUrl = "https://github.com/owner/repo/releases/download/v1/n.qplug";
+            unsigned.publisherKey = PUBLISHER_KEY;
+            org.junit.Assert.assertThrows(Exception.class, () -> direct.downloadAndVerify(unsigned));
+            assertFalse(java.nio.file.Files.exists(dev.t1m3.qplayer.store.AppDirs.cacheDir()
+                    .resolve("plugin-downloads").resolve("netease-1.0.0.qplug")));
+        } finally {
+            dev.t1m3.qplayer.store.AppDirs.setCacheBase(oldCache);
+        }
+    }
+
     private static PluginCatalogService.Source source() {
         return new PluginCatalogService.Source("netease", "网易云音乐", "description",
                 "owner/repo", PUBLISHER_KEY);

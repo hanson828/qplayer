@@ -1,7 +1,6 @@
 package dev.t1m3.qplayer.app.shell
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -125,14 +124,15 @@ private fun NoticeCard(slot: NoticeSlot) {
             }
             val dismissBase = slot.dismissRequests.value
             coroutineScope {
-                launch { slot.opacity.animateTo(1f, tween(Ui.motionFast, easing = Ui.easeEnter)) }
-                launch { slot.offsetY.animateTo(0f, tween(Ui.motionSlow, easing = Ui.easeEnter)) }
-                launch { slot.scale.animateTo(1f, tween(Ui.motionSlow, easing = Ui.easePop)) }
+                launch { slot.opacity.animateTo(1f, Ui.springSnappy(visibilityThreshold = 0.001f)) }
+                launch { slot.offsetY.animateTo(0f, Ui.springSpatial(visibilityThreshold = 0.5f)) }
+                launch { slot.scale.animateTo(1f, Ui.springBouncy(visibilityThreshold = 0.001f)) }
                 withTimeoutOrNull(remainingMs) { slot.dismissRequests.first { it != dismissBase } }
             }
             coroutineScope {
-                launch { slot.opacity.animateTo(0f, tween(Ui.motionFast, easing = Ui.easeLeave)) }
-                launch { slot.offsetY.animateTo(6f, tween(Ui.motionFast, easing = Ui.easeLeave)) }
+                launch { slot.opacity.animateTo(0f, Ui.springSnappy(visibilityThreshold = 0.001f)) }
+                launch { slot.offsetY.animateTo(6f, Ui.springSnappy(visibilityThreshold = 0.5f)) }
+                launch { slot.scale.animateTo(0.95f, Ui.springSnappy(visibilityThreshold = 0.001f)) }
             }
         } finally {
             // Done, expired, or the stack left the screen mid-notice: free the slot,
@@ -150,7 +150,7 @@ private fun NoticeCard(slot: NoticeSlot) {
         Box(
             Modifier.align(Alignment.TopCenter)
                 .graphicsLayer {
-                    alpha = if (slot.visible) slot.opacity.value else 0f
+                    alpha = if (slot.visible) slot.opacity.value.coerceIn(0f, 1f) else 0f
                     translationY = slot.offsetY.value * density
                     scaleX = slot.scale.value
                     scaleY = slot.scale.value

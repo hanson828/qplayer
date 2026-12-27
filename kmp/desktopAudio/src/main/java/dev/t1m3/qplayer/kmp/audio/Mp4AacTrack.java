@@ -114,7 +114,7 @@ final class Mp4AacTrack {
         if (!ensureSample(sampleIndex)) return null;
         Sample sample = samples.get(sampleIndex++);
         byte[] bytes = new byte[sample.size];
-        source.seek(sample.offset);
+        if (source.position() != sample.offset) source.seek(sample.offset);
         readFully(bytes, 0, bytes.length);
         return new Frame(bytes, toMillis(sample.time));
     }
@@ -363,12 +363,13 @@ final class Mp4AacTrack {
         int index = 0;
         int entry = 0;
         long time = 0;
+        long totalSize = source.size();
         for (int chunk = 0; chunk < chunkCount; chunk++) {
             while (entry + 1 < entryCount && firstChunk[entry + 1] <= chunk + 1L) entry++;
             long offset = chunkOffsets[chunk];
             if (perChunk[entry] > sampleCount - index) throw invalid("inconsistent chunk sample count");
             for (int s = 0; s < perChunk[entry]; s++) {
-                addSample(offset, sizes[index], time, durations[index]);
+                addSample(offset, sizes[index], time, durations[index], totalSize);
                 offset = add(offset, sizes[index]);
                 time = add(time, durations[index]);
                 index++;
@@ -423,6 +424,7 @@ final class Mp4AacTrack {
                 long offset = (runFlags & 1) != 0 ? signedAdd(base, i32(trun)) : dataEnd;
                 if ((runFlags & 4) != 0) skip(trun, 4);
                 if (count * fields > trun.remaining()) throw invalid("truncated fragment run");
+                long totalSize = source.size();
                 for (int i = 0; i < count; i++) {
                     long sampleDuration = (runFlags & 0x100) != 0 ? u32(trun) : defaultDuration;
                     long sampleSize = (runFlags & 0x200) != 0 ? u32(trun) : defaultSize;
@@ -434,7 +436,7 @@ final class Mp4AacTrack {
                     if (sampleSize == 0) throw invalid("fragment sample size is missing");
                     if (selected) {
                         if (sampleDuration == 0) throw invalid("fragment sample duration is missing");
-                        addSample(offset, frameSize(sampleSize), time, sampleDuration);
+                        addSample(offset, frameSize(sampleSize), time, sampleDuration, totalSize);
                         time = add(time, sampleDuration);
                     }
                     offset = add(offset, sampleSize);
@@ -449,10 +451,9 @@ final class Mp4AacTrack {
         }
     }
 
-    private void addSample(long offset, int size, long time, long sampleDuration) throws IOException {
+    private void addSample(long offset, int size, long time, long sampleDuration, long total) throws IOException {
         if (samples.size() >= MAX_SAMPLES) throw invalid("too many AAC samples");
         long end = add(offset, size);
-        long total = source.size();
         if (total >= 0 && end > total) throw invalid("AAC sample extends past the file");
         samples.add(new Sample(offset, size, time, sampleDuration));
     }

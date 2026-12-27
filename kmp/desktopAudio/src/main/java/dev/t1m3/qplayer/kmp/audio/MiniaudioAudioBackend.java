@@ -38,6 +38,8 @@ public final class MiniaudioAudioBackend implements AudioBackend {
     /** Distinguishes rapid replacements even when the same path/URL is replayed. */
     private final AtomicLong sourceRevision = new AtomicLong();
     private final AtomicBoolean simulatedLoss = new AtomicBoolean();
+    private final Object wakeLock = new Object();
+    private boolean wakePending;
     private final boolean nullOutput;
 
     private volatile String source;
@@ -69,6 +71,7 @@ public final class MiniaudioAudioBackend implements AudioBackend {
     /** One reopen-failure warning per outage; cleared by the next successful reopen. */
     private boolean reopenFailureLogged;
     private int seenReroutes;
+    private float lastAppliedVolume = -1f;
     private final byte[] stagingChunk = new byte[CHUNK_BYTES];
     private long seekBaseMs = 0L;
     private volatile String cachePendingPath;
@@ -113,6 +116,7 @@ public final class MiniaudioAudioBackend implements AudioBackend {
         positionMs = target;
         playing.set(true);
         ensureAudioThread();
+        signalWake();
     }
 
     @Override
@@ -125,11 +129,15 @@ public final class MiniaudioAudioBackend implements AudioBackend {
             seekTargetMs.set(positionMs);
             cancelReads();
         }
+        signalWake();
     }
 
     @Override
     public synchronized void resume() {
-        if (source != null) playing.set(true);
+        if (source != null) {
+            playing.set(true);
+            signalWake();
+        }
     }
 
     @Override
@@ -142,6 +150,7 @@ public final class MiniaudioAudioBackend implements AudioBackend {
         long target = Math.max(0L, ms);
         seekTargetMs.set(target);
         positionMs = target;
+        signalWake();
     }
 
     @Override
@@ -157,6 +166,7 @@ public final class MiniaudioAudioBackend implements AudioBackend {
     @Override
     public void setVolume(float v) {
         volume = Math.max(0f, Math.min(1f, v));
+        signalWake();
     }
 
     @Override
@@ -186,6 +196,7 @@ public final class MiniaudioAudioBackend implements AudioBackend {
         playing.set(false);
         sourceRevision.incrementAndGet();
         cancelReads();
+        signalWake();
         Thread t = audioThread;
         if (t != null) t.interrupt();
     }
@@ -193,6 +204,25 @@ public final class MiniaudioAudioBackend implements AudioBackend {
     /** Behave as if the output device disappeared; the loop reopens it. */
     void simulateOutputLoss() {
         simulatedLoss.set(true);
+        signalWake();
+    }
+
+    private void signalWake() {
+        synchronized (wakeLock) {
+            wakePending = true;
+            wakeLock.notifyAll();
+        }
+    }
+
+    private void waitQuietly(long millis) throws InterruptedException {
+        synchronized (wakeLock) {
+            if (wakePending) {
+                wakePending = false;
+                return;
+            }
+            wakeLock.wait(millis);
+            wakePending = false;
+        }
     }
 
     private void cancelReads() {
@@ -232,7 +262,7 @@ public final class MiniaudioAudioBackend implements AudioBackend {
                 // retry (play() publishes a seek target) or for normal playback state.
                 if (!followOutput() || !playing.get()) {
                     try {
-                        Thread.sleep(60L);
+                        waitQuietly(outputLost ? 60L : 250L);
                     } catch (InterruptedException e) {
                         break;
                     }
@@ -342,7 +372,7 @@ public final class MiniaudioAudioBackend implements AudioBackend {
                 // A different track requested → bail so the loop reopens it.
                 if (openRevision != sourceRevision.get()) return false;
                 if (!followOutput()) {
-                    Thread.sleep(60L);
+                    waitQuietly(60L);
                     continue;
                 }
 
@@ -355,12 +385,16 @@ public final class MiniaudioAudioBackend implements AudioBackend {
                     startPending = true;
                 }
 
-                output.setVolume(volume);
+                float desiredVolume = volume;
+                if (desiredVolume != lastAppliedVolume) {
+                    output.setVolume(desiredVolume);
+                    lastAppliedVolume = desiredVolume;
+                }
 
                 if (!playing.get()) {
                     if (output.running()) output.stop();
                     publishPosition(openRevision);
-                    Thread.sleep(20L);
+                    waitQuietly(200L);
                     continue;
                 }
                 if ((startPending || !output.running()) && output.queuedFrames() > 0) {
@@ -375,20 +409,37 @@ public final class MiniaudioAudioBackend implements AudioBackend {
                     }
                 }
 
-                if (!draining) draining = !fillRing(pcm);
-
-                PcmSource switched = maybeSwitchFeed(pcm, output.queuedFrames() / framesPerChunk());
-                if (switched != pcm) {
-                    pcm = switched;
-                    draining = false;
+                if (!draining) {
+                    try {
+                        draining = !fillRing(pcm);
+                    } catch (IOException cacheReadError) {
+                        if (feedMode == 1 && feedLive != null && !shuttingDown.get()) {
+                            Logger.warn("audio: cache read failed ({}), falling back to live stream",
+                                    cacheReadError.getMessage());
+                            pcm = fallbackToLive(pcm, System.currentTimeMillis());
+                            draining = false;
+                        } else {
+                            throw cacheReadError;
+                        }
+                    }
                 }
-                if (draining && output.queuedFrames() == 0) {
+
+                int queuedFrames = output.queuedFrames();
+                if (!draining) {
+                    PcmSource switched = maybeSwitchFeed(pcm, queuedFrames / framesPerChunk());
+                    if (switched != pcm) {
+                        pcm = switched;
+                        draining = false;
+                    }
+                }
+                if (draining && queuedFrames == 0) {
                     publishPosition(openRevision);
                     return true; // natural end of track
                 }
 
                 publishPosition(openRevision);
-                Thread.sleep(8L);
+                long sleepMs = (!draining && queuedFrames > sampleRate / 4) ? 20L : 8L;
+                waitQuietly(sleepMs);
             }
             return false;
         } finally {
@@ -441,6 +492,9 @@ public final class MiniaudioAudioBackend implements AudioBackend {
         long liveDl = feedLive.downloadedBytes();
         boolean starving = queuedChunks <= 3;
 
+        if (!completeReady && pcm instanceof FlacPcmSource) {
+            return pcm;
+        }
         if (completeReady && feedMode != 1 && starving && !pcm.hasBuffered(CHUNK_BYTES / 4)) {
             return switchToCache(pcm, completePath, true, now, "complete cache");
         }
@@ -448,7 +502,8 @@ public final class MiniaudioAudioBackend implements AudioBackend {
             feedCache.markComplete();
             return pcm;
         }
-        if (feedMode == 0 && starving && cacheLen > liveDl + CACHE_AHEAD_BYTES) {
+        if (feedMode == 0 && starving && !pcm.hasBuffered(CHUNK_BYTES / 4)
+                && cacheLen > liveDl + CACHE_AHEAD_BYTES) {
             String path = completeReady ? completePath : pendingPath;
             if (path != null && new java.io.File(path).isFile()) {
                 return switchToCache(pcm, path, completeReady, now,
@@ -457,33 +512,74 @@ public final class MiniaudioAudioBackend implements AudioBackend {
         }
         if (feedMode == 1 && !completeReady && liveDl > cacheLen + CACHE_AHEAD_BYTES) {
             Logger.info("audio: live recovered, switching back from cache");
-            pcm.close();
-            if (feedCache != null) {
-                feedCache.close();
-                feedCache = null;
-            }
-            activateBytes(feedLive, feedRevision);
-            PcmSource next = PcmSource.decode(new UnclosedByteSource(feedLive));
-            retune(pcm, next, positionMs);
-            feedMode = 0;
-            feedLastSwitchMs = now;
-            return next;
+            return fallbackToLive(pcm, now);
         }
         return pcm;
+    }
+
+    private PcmSource fallbackToLive(PcmSource pcm, long now) throws Exception {
+        try {
+            pcm.close();
+        } catch (Throwable ignored) {
+        }
+        if (feedCache != null) {
+            try {
+                feedCache.close();
+            } catch (Throwable ignored) {
+            }
+            feedCache = null;
+        }
+        activateBytes(feedLive, feedRevision);
+        PcmSource next = PcmSource.decode(new UnclosedByteSource(feedLive));
+        try {
+            retune(pcm, next, positionMs);
+        } catch (Throwable error) {
+            next.close();
+            throw error;
+        }
+        feedMode = 0;
+        feedLastSwitchMs = now;
+        return next;
     }
 
     private PcmSource switchToCache(PcmSource pcm, String path, boolean complete,
                                     long now, String reason) throws Exception {
         Logger.info("audio: switching to {} ({})", path, reason);
-        pcm.close();
+        GrowingFileByteSource nextCache = null;
+        PcmSource next;
+        try {
+            nextCache = new GrowingFileByteSource(path, complete, cacheCompletePath);
+            next = PcmSource.decode(nextCache);
+        } catch (Throwable openError) {
+            if (nextCache != null) {
+                try {
+                    nextCache.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            Logger.warn("audio: cache switch skipped, keeping live stream ({})", openError.getMessage());
+            feedLastSwitchMs = now;
+            return pcm;
+        }
+        try {
+            pcm.close();
+        } catch (Throwable ignored) {
+        }
         if (feedCache != null) {
-            feedCache.close();
+            try {
+                feedCache.close();
+            } catch (Throwable ignored) {
+            }
             feedCache = null;
         }
-        feedCache = new GrowingFileByteSource(path, complete, cacheCompletePath);
+        feedCache = nextCache;
         activateBytes(feedCache, feedRevision);
-        PcmSource next = PcmSource.decode(feedCache);
-        retune(pcm, next, positionMs);
+        try {
+            retune(pcm, next, positionMs);
+        } catch (Throwable error) {
+            next.close();
+            throw error;
+        }
         feedMode = 1;
         feedLastSwitchMs = now;
         return next;
@@ -514,6 +610,7 @@ public final class MiniaudioAudioBackend implements AudioBackend {
     private void ensureOutput() {
         if (outputLost || output.matches(sampleRate, channels)) return;
         if (output.open(sampleRate, channels, RING_CHUNKS * framesPerChunk())) {
+            lastAppliedVolume = -1f;
             seenReroutes = output.reroutes();
             Logger.info("audio: opened output {} ({} Hz, {} ch)", output.describe(), sampleRate, channels);
         } else {
@@ -548,6 +645,7 @@ public final class MiniaudioAudioBackend implements AudioBackend {
         }
         outputLost = false;
         reopenFailureLogged = false;
+        lastAppliedVolume = -1f;
         seenReroutes = output.reroutes();
         Logger.info("audio: reopened output {} (position {} ms)", output.describe(), positionMs);
         return true;

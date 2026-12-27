@@ -1,7 +1,6 @@
 package dev.t1m3.qplayer.app.player
 
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -82,9 +81,14 @@ fun SeekBar(
     val scrubbing = pressed && interactive
     val focusState = animateFloatAsState(
         if ((hovered || scrubbing) && interactive && !sweeping) 1f else 0f,
-        tween(Ui.motionFast, easing = Ui.easeEnter),
+        Ui.springSnappy(),
+        label = "seekBarFocus",
     )
-    val gripState = animateFloatAsState(if (scrubbing) 1f else 0f, tween(Ui.motionFast, easing = Ui.easeEnter))
+    val gripState = animateFloatAsState(
+        if (scrubbing) 1f else 0f,
+        Ui.springSnappy(),
+        label = "seekBarGrip",
+    )
     val trackColor = if (Ui.colors.dark) Color(0x26FFFFFF) else Color(0x17000000)
     val accent = Ui.colors.accent
     val latestSeek by rememberUpdatedState(onSeek)
@@ -121,9 +125,9 @@ fun SeekBar(
 
     Canvas(modifier.height(16.dp).then(input)) {
         val shown = if (scrubbing) preview else value()
-        val focus = focusState.value
-        val grip = gripState.value
-        val h = trackHeight.toPx() + 2 * focus * 1.dp.toPx()
+        val focus = focusState.value.coerceAtLeast(0f)
+        val grip = gripState.value.coerceAtLeast(0f)
+        val h = (trackHeight.toPx() + 1.5.dp.toPx() * focus + 3.dp.toPx() * grip).coerceAtMost(size.height)
         val top = (size.height - h) / 2
         val r = CornerRadius(h / 2)
         drawRoundRect(trackColor, Offset(0f, top), Size(size.width, h), r)

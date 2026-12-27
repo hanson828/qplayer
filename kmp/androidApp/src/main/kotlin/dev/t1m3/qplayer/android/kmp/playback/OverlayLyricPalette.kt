@@ -20,19 +20,28 @@ object OverlayLyricPalette {
     /** Seed while no cover has been analysed (Material baseline purple), as the app theme uses. */
     private const val DEFAULT_SEED = 0xFF6750A4.toInt()
 
+    private class CachedRoles(val seed: Int, val dark: Boolean, val roles: IntArray)
+    @Volatile private var lastLight: CachedRoles? = null
+    @Volatile private var lastDark: CachedRoles? = null
+
     /**
      * Roles indexed by [SURFACE] .. [SHADOW] (surfaceContainerHigh, outlineVariant, primary,
      * onSurfaceVariant, secondary, shadow) for the core's `#rrggbb` [seedHex] (empty: default).
      */
     @JvmStatic
     fun roles(seedHex: String?, dark: Boolean): IntArray {
+        val seed = parseSeed(seedHex)
+        val cached = if (dark) lastDark else lastLight
+        if (cached != null && cached.seed == seed && cached.dark == dark) {
+            return cached.roles.copyOf()
+        }
         val scheme = SchemeTonalSpot(
-            Hct.fromInt(parseSeed(seedHex)),
+            Hct.fromInt(seed),
             dark,
             contrastLevel = 0.0,
             specVersion = ColorSpec.SpecVersion.SPEC_2021,
         )
-        return intArrayOf(
+        val computed = intArrayOf(
             scheme.surfaceContainerHigh,
             scheme.outlineVariant,
             scheme.primary,
@@ -40,6 +49,9 @@ object OverlayLyricPalette {
             scheme.secondary,
             scheme.shadow,
         )
+        val entry = CachedRoles(seed, dark, computed)
+        if (dark) lastDark = entry else lastLight = entry
+        return computed.copyOf()
     }
 
     private fun parseSeed(hex: String?): Int {

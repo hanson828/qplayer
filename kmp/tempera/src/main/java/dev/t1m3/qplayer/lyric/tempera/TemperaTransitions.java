@@ -35,6 +35,16 @@ public final class TemperaTransitions {
             this.wipe = wipe;
             this.wipeAngle = wipeAngle;
         }
+        public void resetToIdle() {
+            this.x = 0f;
+            this.y = 0f;
+            this.scale = 1f;
+            this.rotation = 0f;
+            this.alpha = 1f;
+            this.blur = 0f;
+            this.wipe = 0f;
+            this.wipeAngle = 0f;
+        }
     }
 
     /** 静止（无过渡）帧：构图原样停在画面里。 */
@@ -52,6 +62,12 @@ public final class TemperaTransitions {
      */
     public static TemperaTransitionFrame resolveTemperaTransitionEffectFrame(
             String kind, String phase, double progress, float flowAngle) {
+        return resolveTemperaTransitionEffectFrameInto(kind, phase, progress, flowAngle, idleCopy());
+    }
+
+    public static TemperaTransitionFrame resolveTemperaTransitionEffectFrameInto(
+            String kind, String phase, double progress, float flowAngle, TemperaTransitionFrame out) {
+        out.resetToIdle();
         float linear = TemperaMotionEasing.clamp01(progress);
         float eased = TemperaMotionEasing.easeInOut(linear);
         float flowX = (float) Math.cos(flowAngle);
@@ -59,49 +75,45 @@ public final class TemperaTransitions {
         boolean exit = "exit".equals(phase);
 
         if ("block-wipe".equals(kind)) {
-            // 场景保持完全不透明且原位不动；一块满屏的块沿流向向量滑过，交换在完全覆盖下发生。
-            // 扫过是 0..2 的一次连续行程：0..1 把块带进来，1..2 把它带出远端，因此块在边界
-            // 中途从不反向。
-            TemperaTransitionFrame f = idleCopy();
-            f.wipe = exit ? eased : 1f + eased;
-            f.wipeAngle = flowAngle;
-            return f;
+            out.wipe = exit ? eased : 1f + eased;
+            out.wipeAngle = flowAngle;
+            return out;
         }
 
         if ("camera-pan".equals(kind)) {
             float travel = 0.5f;
-            // alpha 一直保持到构图几乎离帧，因此滑动中途永远不会跌到空屏。
             float offset = exit ? eased * travel : -(1f - eased) * travel;
             float alpha = exit
                     ? 1f - TemperaMotionEasing.clamp01((linear - 0.72f) / 0.28f)
                     : TemperaMotionEasing.clamp01(linear / 0.3f);
-            TemperaTransitionFrame f = idleCopy();
-            f.x = flowX * offset;
-            f.y = flowY * offset;
-            f.scale = 1f + (exit ? eased : 1f - eased) * 0.03f;
-            f.alpha = alpha;
-            f.wipeAngle = flowAngle;
-            return f;
+            out.x = flowX * offset;
+            out.y = flowY * offset;
+            out.scale = 1f + (exit ? eased : 1f - eased) * 0.03f;
+            out.alpha = alpha;
+            out.wipeAngle = flowAngle;
+            return out;
         }
 
-        // shape-carry：构图在流向向量上持续漂移，同时膨胀并柔化，仿佛下一幅图形正把它拉出焦外。
-        // 没有硬切，没有故障。
         float drift = (exit ? eased : eased - 1f) * 0.09f;
         float away = exit ? eased : 1f - eased;
-        TemperaTransitionFrame f = idleCopy();
-        f.x = flowX * drift;
-        f.y = flowY * drift;
-        f.scale = 1f + away * 0.07f;
-        f.alpha = exit
+        out.x = flowX * drift;
+        out.y = flowY * drift;
+        out.scale = 1f + away * 0.07f;
+        out.alpha = exit
                 ? 1f - TemperaMotionEasing.clamp01((linear - 0.55f) / 0.45f)
                 : TemperaMotionEasing.clamp01(linear / 0.45f);
-        f.blur = away * 6f;
-        f.wipeAngle = flowAngle;
-        return f;
+        out.blur = away * 6f;
+        out.wipeAngle = flowAngle;
+        return out;
     }
 
     public static TemperaTransitionFrame resolveTemperaExitTransitionFrame(
             TemperaTypes.Paragraph paragraph, double time, boolean enabled) {
+        return resolveTemperaExitTransitionFrameInto(paragraph, time, enabled, null);
+    }
+
+    public static TemperaTransitionFrame resolveTemperaExitTransitionFrameInto(
+            TemperaTypes.Paragraph paragraph, double time, boolean enabled, TemperaTransitionFrame out) {
         TemperaTypes.Transition transition = paragraph.transitionOut;
         if (!enabled || transition == null || time < transition.startTime) {
             return IDLE_TEMPERA_TRANSITION_FRAME;
@@ -111,19 +123,26 @@ public final class TemperaTransitions {
         List<TemperaTypes.Shot> shots = paragraph.shots;
         float flowAngle = 0f;
         if (shots != null && !shots.isEmpty()) {
-            // 取最后一个镜头的流向角；不存在时回退为 0（与 folia 的 ?.flowAngle ?? 0 一致）。
             flowAngle = shots.get(shots.size() - 1).flowAngle;
         }
-        return resolveTemperaTransitionEffectFrame(transition.kind, "exit", progress, flowAngle);
+        return resolveTemperaTransitionEffectFrameInto(
+                transition.kind, "exit", progress, flowAngle, out != null ? out : idleCopy());
     }
 
     public static TemperaTransitionFrame resolveTemperaEnterTransitionFrame(
             String kind, double timeSinceStart, double duration, boolean enabled, float flowAngle) {
+        return resolveTemperaEnterTransitionFrameInto(kind, timeSinceStart, duration, enabled, flowAngle, null);
+    }
+
+    public static TemperaTransitionFrame resolveTemperaEnterTransitionFrameInto(
+            String kind, double timeSinceStart, double duration, boolean enabled, float flowAngle,
+            TemperaTransitionFrame out) {
         if (!enabled || kind == null || timeSinceStart < 0 || timeSinceStart > duration) {
             return IDLE_TEMPERA_TRANSITION_FRAME;
         }
-        return resolveTemperaTransitionEffectFrame(
-                kind, "enter", timeSinceStart / Math.max(duration, 0.001), flowAngle);
+        return resolveTemperaTransitionEffectFrameInto(
+                kind, "enter", timeSinceStart / Math.max(duration, 0.001), flowAngle,
+                out != null ? out : idleCopy());
     }
 
     private TemperaTransitions() {}

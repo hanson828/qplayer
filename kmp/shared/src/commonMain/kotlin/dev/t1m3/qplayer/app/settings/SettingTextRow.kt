@@ -21,11 +21,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.bridge.SettingSpec
 import dev.t1m3.qplayer.app.bridge.SettingsState
 import dev.t1m3.qplayer.app.components.ButtonType
+import dev.t1m3.qplayer.app.components.GlyphIconButton
 import dev.t1m3.qplayer.app.components.MiuixButton
 import dev.t1m3.qplayer.app.design.Ui
 import top.yukonga.miuix.kmp.basic.TextField
@@ -45,6 +49,8 @@ fun SettingTextRow(
 ) {
     val stored = settings.string(spec.key)
     var text by remember(stored) { mutableStateOf(stored) }
+    val secret = spec.accessory == "secret"
+    var secretVisible by remember(spec.key) { mutableStateOf(false) }
     val source = remember { MutableInteractionSource() }
     val focused by source.collectIsFocusedAsState()
     val commit = { bridge.settings.setValue(spec.key, text) }
@@ -70,8 +76,25 @@ fun SettingTextRow(
                     ),
                 label = bridge.tr(spec.hint),
                 singleLine = true,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = if (secret) KeyboardType.Password else KeyboardType.Text,
+                    imeAction = ImeAction.Done,
+                ),
                 keyboardActions = KeyboardActions(onDone = { commit() }),
+                trailingIcon = if (!secret) null else {
+                    {
+                        GlyphIconButton(
+                            icon = if (secretVisible) "visibility_off" else "visibility",
+                            onClick = { secretVisible = !secretVisible },
+                            modifier = Modifier.padding(end = 4.dp),
+                        )
+                    }
+                },
+                visualTransformation = if (secret && !secretVisible) {
+                    PasswordVisualTransformation()
+                } else {
+                    VisualTransformation.None
+                },
                 interactionSource = source,
             )
             Spacer(Modifier.width(Ui.space2))

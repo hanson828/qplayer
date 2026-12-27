@@ -8,6 +8,8 @@ import java.io.IOException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -39,49 +41,96 @@ public final class LyricParser {
      */
     public static List<LyricLine> fromNeteaseStrings(String yrc, String lrc,
                                                        String tlyric, String romalrc) {
-        List<LyricLine> base;
+        List<LyricLine> base = Collections.emptyList();
         if (yrc != null && !yrc.isEmpty()) {
             base = YrcParser.parse(yrc);
-        } else if (lrc != null && !lrc.isEmpty()) {
-            base = LrcParser.parse(lrc);
-        } else {
-            return Collections.emptyList();
         }
-        if (base.isEmpty()) return base;
+        if (base.isEmpty() && lrc != null && !lrc.isEmpty()) {
+            base = LrcParser.parse(lrc);
+        }
+        if (base.isEmpty()) return Collections.emptyList();
         if (tlyric != null && !tlyric.isEmpty()) attachSidecarContent(base, tlyric, true);
         if (romalrc != null && !romalrc.isEmpty()) attachSidecarContent(base, romalrc, false);
         return base;
+    }
+
+    /** True when at least one line carries word/syllable-level timing (YRC/QRC/TTML/LYS/etc.). */
+    public static boolean hasWordTiming(List<LyricLine> lines) {
+        if (lines == null || lines.isEmpty()) return false;
+        for (LyricLine line : lines) {
+            if (line != null && line.syllables.size() > 1) return true;
+        }
+        return false;
     }
 
     /** Parse the source-neutral lyric assets returned by a plugin. The plugin only
      * supplies text and format metadata; parsing, timing objects and rendering stay
      * entirely host-owned. */
     public static List<LyricLine> fromPluginAssets(LyricsPayload payload) {
+        return fromPluginAssets(payload, false);
+    }
+
+    /**
+     * Variant that ranks multiple {@code original} assets so word-timed formats
+     * (TTML/LYS/QRC/YRC/ESLRC/word-time-lrc) win over plain LRC when {@code preferWordTiming}
+     * is enabled.
+     */
+    public static List<LyricLine> fromPluginAssets(LyricsPayload payload, boolean preferWordTiming) {
         if (payload == null || payload.assets == null || payload.assets.isEmpty()) {
             return Collections.emptyList();
         }
-        LyricsPayload.Asset original = null;
+        List<LyricsPayload.Asset> originals = new java.util.ArrayList<>();
         LyricsPayload.Asset translation = null;
         LyricsPayload.Asset romanization = null;
         for (LyricsPayload.Asset asset : payload.assets) {
             if (asset == null || asset.text == null || asset.text.isEmpty()) continue;
             String role = asset.role != null ? asset.role.toLowerCase(Locale.ROOT) : "original";
-            if (("translation".equals(role) || "translated".equals(role)) && translation == null) {
-                translation = asset;
-            } else if (("romanization".equals(role) || "romaji".equals(role)) && romanization == null) {
-                romanization = asset;
-            } else if (original == null) {
-                original = asset;
+            if ("translation".equals(role) || "translated".equals(role)) {
+                if (translation == null) translation = asset;
+            } else if ("romanization".equals(role) || "romaji".equals(role)) {
+                if (romanization == null) romanization = asset;
+            } else {
+                originals.add(asset);
             }
         }
-        if (original == null) return Collections.emptyList();
-        List<LyricLine> lines = parseContent(original.format, original.text);
+        if (originals.isEmpty()) return Collections.emptyList();
+        List<LyricLine> lines = Collections.emptyList();
+        if (!preferWordTiming || originals.size() == 1) {
+            lines = parseContent(originals.get(0).format, originals.get(0).text);
+        } else {
+            originals.sort((a, b) -> Integer.compare(formatWordTimingRank(b.format), formatWordTimingRank(a.format)));
+            List<LyricLine> fallback = Collections.emptyList();
+            for (LyricsPayload.Asset candidate : originals) {
+                List<LyricLine> parsed = parseContent(candidate.format, candidate.text);
+                if (parsed.isEmpty()) continue;
+                if (hasWordTiming(parsed)) {
+                    lines = parsed;
+                    break;
+                }
+                if (fallback.isEmpty()) fallback = parsed;
+            }
+            if (lines.isEmpty()) lines = fallback;
+        }
         if (lines.isEmpty()) return lines;
         if (translation != null) attachParsedSidecar(lines,
                 parseContent(translation.format, translation.text), true);
         if (romanization != null) attachParsedSidecar(lines,
                 parseContent(romanization.format, romanization.text), false);
         return lines;
+    }
+
+    private static int formatWordTimingRank(String format) {
+        if (format == null) return 0;
+        switch (format.toLowerCase(Locale.ROOT)) {
+            case "ttml": return 5;
+            case "lys":
+            case "qrc":
+            case "yrc": return 4;
+            case "eslrc":
+            case "word-time-lrc":
+            case "wordtimelrc": return 3;
+            default: return 1;
+        }
     }
 
     static List<LyricLine> parseContent(String format, String content) {
@@ -100,21 +149,182 @@ public final class LyricParser {
         return LrcParser.parse(content);
     }
 
+    private static final long CROSS_SOURCE_SIDECAR_TOLERANCE_MS = 2500L;
+
+    static boolean isBlankSidecarText(String text) {
+        if (text == null) return true;
+        String trimmed = text.trim();
+        return trimmed.isEmpty() || "//".equals(trimmed);
+    }
+
+    /**
+     * Fill missing {@code translation} / {@code romaji} fields on {@code primary}
+     * from {@code fallback} matched by nearest line timestamp within 2500 ms.
+     * Returns {@code primary} directly when no missing sidecar can be filled.
+     */
+    public static List<LyricLine> mergeMissingSidecars(List<LyricLine> primary, List<LyricLine> fallback) {
+        if (primary == null || primary.isEmpty() || fallback == null || fallback.isEmpty()) {
+            return primary;
+        }
+        boolean needTranslation = !LyricTranslator.hasTranslations(primary) && hasUsableSidecar(fallback, true);
+        boolean needRomaji = !hasUsableSidecar(primary, false) && hasUsableSidecar(fallback, false);
+        if (!needTranslation && !needRomaji) return primary;
+
+        List<LyricLine> copied = copyLines(primary);
+        if (copied.isEmpty()) return primary;
+        int n = copied.size();
+        boolean monotonic = true;
+        for (int i = 1; i < n; i++) {
+            if (copied.get(i).startMs() < copied.get(i - 1).startMs()) {
+                monotonic = false;
+                break;
+            }
+        }
+        Integer[] order = null;
+        if (!monotonic) {
+            order = new Integer[n];
+            for (int i = 0; i < n; i++) order[i] = i;
+            Arrays.sort(order, (a, b) -> {
+                int cmp = Long.compare(copied.get(a).startMs(), copied.get(b).startMs());
+                return cmp != 0 ? cmp : Integer.compare(a, b);
+            });
+        }
+        boolean mergedAny = false;
+        for (LyricLine src : fallback) {
+            if (src == null) continue;
+            boolean hasTrans = needTranslation && !isBlankSidecarText(src.translation);
+            boolean hasRomaji = needRomaji && !isBlankSidecarText(src.romaji);
+            if (!hasTrans && !hasRomaji) continue;
+            int best = monotonic
+                    ? nearestMonotonicIndex(copied, src.startMs())
+                    : nearestIndexedOrder(copied, order, src.startMs());
+            LyricLine dst = copied.get(best);
+            if (Math.abs(dst.startMs() - src.startMs()) > CROSS_SOURCE_SIDECAR_TOLERANCE_MS) continue;
+            if (hasTrans && isBlankSidecarText(dst.translation)) {
+                dst.translation = src.translation.trim();
+                mergedAny = true;
+            }
+            if (hasRomaji && isBlankSidecarText(dst.romaji)) {
+                dst.romaji = src.romaji.trim();
+                mergedAny = true;
+            }
+        }
+        return mergedAny ? Collections.unmodifiableList(copied) : primary;
+    }
+
+    private static boolean hasUsableSidecar(List<LyricLine> lines, boolean isTranslation) {
+        if (lines == null || lines.isEmpty()) return false;
+        for (LyricLine line : lines) {
+            if (line == null) continue;
+            String value = isTranslation ? line.translation : line.romaji;
+            if (!isBlankSidecarText(value)) return true;
+        }
+        return false;
+    }
+
+    private static List<LyricLine> copyLines(List<LyricLine> lines) {
+        List<LyricLine> out = new ArrayList<>(lines.size());
+        for (LyricLine src : lines) {
+            if (src == null) continue;
+            LyricLine dst = new LyricLine();
+            dst.vocalChannel = src.vocalChannel;
+            dst.translation = isBlankSidecarText(src.translation) ? null : src.translation;
+            dst.romaji = isBlankSidecarText(src.romaji) ? null : src.romaji;
+            for (Syllable s : src.syllables) {
+                dst.syllables.add(new Syllable(s.text, s.startMs, s.durationMs));
+            }
+            out.add(dst);
+        }
+        return out;
+    }
+
     private static void attachParsedSidecar(List<LyricLine> mainLines,
                                              List<LyricLine> sidecar,
                                              boolean isTranslation) {
         if (mainLines.isEmpty() || sidecar == null || sidecar.isEmpty()) return;
-        int j = 0;
-        for (LyricLine line : sidecar) {
-            long start = line.startMs();
-            while (j + 1 < mainLines.size()
-                    && Math.abs(mainLines.get(j + 1).startMs() - start)
-                    < Math.abs(mainLines.get(j).startMs() - start)) {
-                j++;
+        int n = mainLines.size();
+        boolean monotonic = true;
+        for (int i = 1; i < n; i++) {
+            if (mainLines.get(i).startMs() < mainLines.get(i - 1).startMs()) {
+                monotonic = false;
+                break;
             }
-            if (isTranslation) mainLines.get(j).translation = line.text();
-            else mainLines.get(j).romaji = line.text();
         }
+        if (monotonic) {
+            for (LyricLine line : sidecar) {
+                String text = line.text();
+                if (isBlankSidecarText(text)) continue;
+                int best = nearestMonotonicIndex(mainLines, line.startMs());
+                if (isTranslation) mainLines.get(best).translation = text;
+                else mainLines.get(best).romaji = text;
+            }
+            return;
+        }
+        Integer[] order = new Integer[n];
+        for (int i = 0; i < n; i++) order[i] = i;
+        Arrays.sort(order, (a, b) -> {
+            int cmp = Long.compare(mainLines.get(a).startMs(), mainLines.get(b).startMs());
+            return cmp != 0 ? cmp : Integer.compare(a, b);
+        });
+        for (LyricLine line : sidecar) {
+            String text = line.text();
+            if (isBlankSidecarText(text)) continue;
+            int best = nearestIndexedOrder(mainLines, order, line.startMs());
+            if (isTranslation) mainLines.get(best).translation = text;
+            else mainLines.get(best).romaji = text;
+        }
+    }
+
+    private static int nearestMonotonicIndex(List<LyricLine> mainLines, long start) {
+        int n = mainLines.size();
+        int lo = 0;
+        int hi = n;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (mainLines.get(mid).startMs() < start) lo = mid + 1;
+            else hi = mid;
+        }
+        int best;
+        if (lo == 0) {
+            best = 0;
+        } else if (lo >= n) {
+            best = n - 1;
+        } else {
+            long distBefore = Math.abs(mainLines.get(lo - 1).startMs() - start);
+            long distAfter = Math.abs(mainLines.get(lo).startMs() - start);
+            best = distBefore <= distAfter ? lo - 1 : lo;
+        }
+        long targetStart = mainLines.get(best).startMs();
+        while (best > 0 && mainLines.get(best - 1).startMs() == targetStart) {
+            best--;
+        }
+        return best;
+    }
+
+    private static int nearestIndexedOrder(List<LyricLine> mainLines, Integer[] order, long start) {
+        int n = order.length;
+        int lo = 0;
+        int hi = n;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (mainLines.get(order[mid]).startMs() < start) lo = mid + 1;
+            else hi = mid;
+        }
+        int bestPos;
+        if (lo == 0) {
+            bestPos = 0;
+        } else if (lo >= n) {
+            bestPos = n - 1;
+        } else {
+            long distBefore = Math.abs(mainLines.get(order[lo - 1]).startMs() - start);
+            long distAfter = Math.abs(mainLines.get(order[lo]).startMs() - start);
+            bestPos = distBefore <= distAfter ? lo - 1 : lo;
+        }
+        long targetStart = mainLines.get(order[bestPos]).startMs();
+        while (bestPos > 0 && mainLines.get(order[bestPos - 1]).startMs() == targetStart) {
+            bestPos--;
+        }
+        return order[bestPos];
     }
 
     /** Same logic as {@link #attachSidecar} but from a raw content string. */

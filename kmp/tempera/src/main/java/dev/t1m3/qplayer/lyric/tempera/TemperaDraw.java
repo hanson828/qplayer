@@ -38,20 +38,24 @@ public final class TemperaDraw {
 
     private abstract static class PathShape implements Shape {
         final int color;
+        final float shapeAlpha;
         final float stroke;
         private Geometry path;
         TemperaGraphics.Gradient gradient;
 
-        PathShape(String tone, float stroke) {
+        PathShape(String tone, float alpha, float stroke) {
             this.color = TemperaColor.withAlpha(tone, 1f);
+            this.shapeAlpha = Math.max(0f, Math.min(1f, alpha));
             this.stroke = stroke;
         }
 
         abstract Geometry build(TemperaGraphics canvas);
 
         @Override public final void paint(TemperaGraphics canvas, float alpha) {
+            float effective = alpha * shapeAlpha;
+            if (effective <= 0.002f) return;
             if (path == null) path = build(canvas);
-            canvas.drawPath(path, color, alpha, stroke, gradient);
+            canvas.drawPath(path, color, effective, stroke, gradient);
         }
 
         @Override public final void close() {
@@ -76,7 +80,7 @@ public final class TemperaDraw {
 
         public Fill(float[] polygon, List<float[]> holes, String tone, float alpha,
                     Gradient gradientSpec) {
-            super(tone, 0f);
+            super(tone, alpha, 0f);
             this.polygon = polygon;
             this.holes = holes;
             this.gradientSpec = gradientSpec;
@@ -105,7 +109,7 @@ public final class TemperaDraw {
         private float[] polygon;
 
         public Stroke(float[] polygon, String color, float alpha, float width) {
-            super(color, Math.max(0.05f, width));
+            super(color, alpha, Math.max(0.05f, width));
             this.polygon = polygon;
         }
 
@@ -122,6 +126,7 @@ public final class TemperaDraw {
     public static final class Segments implements Shape {
         private final float[] coords;
         private final int color;
+        private final float shapeAlpha;
         private final float stroke;
 
         public Segments(List<TemperaHatch.Line> lines, String color, float alpha, float width) {
@@ -134,57 +139,47 @@ public final class TemperaDraw {
                 coords[cursor++] = line.y2;
             }
             this.color = TemperaColor.withAlpha(color, 1f);
+            this.shapeAlpha = Math.max(0f, Math.min(1f, alpha));
             stroke = Math.max(0.05f, width);
         }
 
         @Override public void close() { }
 
         @Override public void paint(TemperaGraphics canvas, float alpha) {
-            if (coords.length >= 4) canvas.drawLines(coords, color, alpha, stroke);
+            float effective = alpha * shapeAlpha;
+            if (effective <= 0.002f || coords.length < 4) return;
+            canvas.drawLines(coords, color, effective, stroke);
         }
     }
 
     /** 涂鸦、波边、缎带轮廓。 */
-    public static final class Polylines implements Shape {
+    public static final class Polylines extends PathShape {
         private List<float[]> polylines;
-        private final List<Geometry> paths = new ArrayList<>();
-        private final int color;
-        private final float stroke;
 
         public Polylines(List<float[]> polylines, String color, float alpha, float width) {
+            super(color, alpha, Math.max(0.05f, width));
             this.polylines = polylines;
-            this.color = TemperaColor.withAlpha(color, 1f);
-            stroke = Math.max(0.05f, width);
         }
 
-        @Override public void close() {
-            paths.forEach(Geometry::close);
-            paths.clear();
-        }
-
-        @Override public void paint(TemperaGraphics canvas, float alpha) {
+        @Override Geometry build(TemperaGraphics canvas) {
+            Geometry path = canvas.path(false);
             if (polylines != null) {
                 for (float[] points : polylines) {
-                    if (points.length < 4) continue;
-                    Geometry path = canvas.path(false);
-                    addPolygon(path, points, false);
-                    path.finish();
-                    paths.add(path);
+                    if (points.length >= 4) addPolygon(path, points, false);
                 }
                 polylines = null;
             }
-            for (int i = 0; i < paths.size(); i++) {
-                canvas.drawPath(paths.get(i), color, alpha, stroke, null);
-            }
+            path.finish();
+            return path;
         }
     }
 
-    /** 一组填充矩形（方形装饰标记）。 */
-    public static final class Boxes implements Shape {
-        private final float[] rects;
-        private final int color;
+    /** 一组填充矩形（方形装饰标记）；编译为单条复合 Path，避免每帧数千次 drawRect。 */
+    public static final class Boxes extends PathShape {
+        private float[] rects;
 
         public Boxes(List<float[]> rects, String color, float alpha) {
+            super(color, alpha, 0f);
             this.rects = new float[rects.size() * 4];
             int cursor = 0;
             for (float[] rect : rects) {
@@ -193,15 +188,26 @@ public final class TemperaDraw {
                 this.rects[cursor++] = rect[0] + rect[2];
                 this.rects[cursor++] = rect[1] + rect[3];
             }
-            this.color = TemperaColor.withAlpha(color, 1f);
         }
 
-        @Override public void close() { }
-
-        @Override public void paint(TemperaGraphics canvas, float alpha) {
-            for (int i = 0; i + 3 < rects.length; i += 4) {
-                canvas.drawRect(rects[i], rects[i + 1], rects[i + 2], rects[i + 3], color, alpha);
+        @Override Geometry build(TemperaGraphics canvas) {
+            Geometry path = canvas.path(false);
+            if (rects != null) {
+                for (int i = 0; i + 3 < rects.length; i += 4) {
+                    float l = rects[i];
+                    float t = rects[i + 1];
+                    float r = rects[i + 2];
+                    float b = rects[i + 3];
+                    path.moveTo(l, t);
+                    path.lineTo(r, t);
+                    path.lineTo(r, b);
+                    path.lineTo(l, b);
+                    path.closeContour();
+                }
+                rects = null;
             }
+            path.finish();
+            return path;
         }
     }
 
@@ -213,7 +219,7 @@ public final class TemperaDraw {
 
         public Discs(List<TemperaCurves.Disc> discs, String color, float alpha,
                      float strokeWidth, boolean stroked, Gradient gradientSpec) {
-            super(color, stroked ? Math.max(0.05f, strokeWidth) : 0f);
+            super(color, alpha, stroked ? Math.max(0.05f, strokeWidth) : 0f);
             this.discs = discs;
             this.gradientSpec = stroked ? null : gradientSpec;
             this.tone = color;
@@ -406,19 +412,43 @@ public final class TemperaDraw {
         /**
          * 把自身（含父链）连同整棵子树画到画布上；不改画布状态。
          *
-         * <p>每个节点都从当前画布状态独立重走一遍自己的父链，所以递归进子树时父节点不能
-         * 替子节点预先施加变换——否则每层都会被叠两次。
+         * <p>根节点（常见路径）沿子树单遍下推变换与不透明度；若对非根节点直接调用，则先施加
+         * 其父链一次，再单遍绘制整棵子树，避免每个子节点重复回溯父链。
          */
         public void paint(TemperaGraphics canvas) {
             if (!visible) return;
-            float alpha = chainAlpha();
-            if (alpha > 0.002f && !shapes.isEmpty()) {
-                int save = canvas.save();
-                applyChain(canvas);
-                for (int i = 0; i < shapes.size(); i++) shapes.get(i).paint(canvas, alpha);
-                canvas.restoreToCount(save);
+            if (parent == null) {
+                paintSubtree(canvas, 1f);
+                return;
             }
-            for (int i = 0; i < children.size(); i++) children.get(i).paint(canvas);
+            float inheritedAlpha = parent.chainAlpha();
+            if (inheritedAlpha <= 0f) return;
+            int save = canvas.save();
+            parent.applyChain(canvas);
+            paintSubtree(canvas, inheritedAlpha);
+            canvas.restoreToCount(save);
+        }
+
+        private void paintSubtree(TemperaGraphics canvas, float inheritedAlpha) {
+            if (!visible) return;
+            float effectiveAlpha = inheritedAlpha * alpha;
+            if (effectiveAlpha <= 0f) return;
+            boolean hasTransform = x != 0f || y != 0f || rotation != 0f
+                    || scaleX != 1f || scaleY != 1f || pivotX != 0f || pivotY != 0f;
+            int save = hasTransform ? canvas.save() : -1;
+            if (hasTransform) {
+                if (x != 0f || y != 0f) canvas.translate(x, y);
+                if (rotation != 0f) canvas.rotate((float) Math.toDegrees(rotation));
+                if (scaleX != 1f || scaleY != 1f) canvas.scale(scaleX, scaleY);
+                if (pivotX != 0f || pivotY != 0f) canvas.translate(-pivotX, -pivotY);
+            }
+            if (effectiveAlpha > 0.002f && !shapes.isEmpty()) {
+                for (int i = 0; i < shapes.size(); i++) shapes.get(i).paint(canvas, effectiveAlpha);
+            }
+            for (int i = 0; i < children.size(); i++) {
+                children.get(i).paintSubtree(canvas, effectiveAlpha);
+            }
+            if (save >= 0) canvas.restoreToCount(save);
         }
     }
 }

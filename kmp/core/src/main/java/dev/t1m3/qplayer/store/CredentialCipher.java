@@ -74,7 +74,7 @@ public final class CredentialCipher {
         return lastKeyAccess;
     }
 
-    public byte[] encrypt(byte[] plaintext) throws IOException, GeneralSecurityException {
+    public synchronized byte[] encrypt(byte[] plaintext) throws IOException, GeneralSecurityException {
         if (plaintext == null) throw new IllegalArgumentException("plaintext");
         byte[] nonce = new byte[NONCE_BYTES];
         RANDOM.nextBytes(nonce);
@@ -112,7 +112,7 @@ public final class CredentialCipher {
         return decrypt(envelope, true);
     }
 
-    private byte[] decrypt(byte[] envelope, boolean interactive)
+    private synchronized byte[] decrypt(byte[] envelope, boolean interactive)
             throws IOException, GeneralSecurityException {
         if (envelope == null || envelope.length < MAGIC.length + 2 + NONCE_BYTES + 16) {
             throw new IOException("credential envelope is truncated");

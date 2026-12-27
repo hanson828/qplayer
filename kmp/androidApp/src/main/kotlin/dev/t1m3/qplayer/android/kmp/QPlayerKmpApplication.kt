@@ -1,17 +1,22 @@
 package dev.t1m3.qplayer.android.kmp
 
 import android.Manifest
+import android.app.Activity
 import android.app.Application
 import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import androidx.core.content.ContextCompat
 import dev.t1m3.qplayer.android.kmp.fonts.AndroidLyricFontHost
 import dev.t1m3.qplayer.android.kmp.graphics.AndroidColorExtractor
 import dev.t1m3.qplayer.android.kmp.library.AndroidLibraryScanner
+import dev.t1m3.qplayer.android.kmp.lyrics.AndroidUnicodeBreaksBackend
 import dev.t1m3.qplayer.android.kmp.playback.OverlayLyricWindow
 import dev.t1m3.qplayer.android.kmp.playback.PlaybackService
 import dev.t1m3.qplayer.android.kmp.settings.PrefsSettingsStore
@@ -24,6 +29,7 @@ import dev.t1m3.qplayer.bridge.PlayerController
 import dev.t1m3.qplayer.bridge.UpdateTarget
 import dev.t1m3.qplayer.library.CoverScaler
 import dev.t1m3.qplayer.lyric.LyricFontHost
+import dev.t1m3.qplayer.lyric.UnicodeBreaks
 import dev.t1m3.qplayer.plugin.PluginCompatibility
 import dev.t1m3.qplayer.settings.SettingsCatalog
 import dev.t1m3.qplayer.settings.SettingsCore
@@ -56,6 +62,11 @@ class QPlayerKmpApplication : Application() {
     private val scanGeneration = AtomicInteger()
     private val postFirstFrameStarted = AtomicBoolean(false)
     private val libraryWorker = Executors.newSingleThreadExecutor { task -> Thread(task, "qplayer-scan") }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var bridgeCreated = false
+    @Volatile private var uiForeground = false
+    private var startedActivities = 0
+    private val pendingBackgroundTrim = Runnable { performBackgroundMemoryTrim("background-15s") }
 
     fun scanLocalMusic() {
         if (ContextCompat.checkSelfPermission(this, audioPermission) != PackageManager.PERMISSION_GRANTED) return
@@ -102,6 +113,8 @@ class QPlayerKmpApplication : Application() {
         )
         ownerTasks.attach(bridge)
         attachPlaybackService(controller)
+        bridgeCreated = true
+        if (uiForeground) bridge.setUiActive(true)
         bridge
     }
 
@@ -127,6 +140,10 @@ class QPlayerKmpApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Trigger Android's async SharedPreferences disk preloads before MainActivity.onCreate
+        // reads qplayer.startup / qplayer.settings on the main thread.
+        getSharedPreferences("qplayer.startup", MODE_PRIVATE)
+        getSharedPreferences("qplayer.settings", MODE_PRIVATE)
         configureCoilImageLoader(this)
         // Credential protection must exist before anything reads stored credentials,
         // including a playback service the system restarts without an activity.
@@ -135,10 +152,32 @@ class QPlayerKmpApplication : Application() {
         // Plugins are version-checked while the controller starts them.
         PluginCompatibility.setHostVersion(BuildConfig.VERSION_NAME)
         CoverScaler.install(BitmapCoverScaler)
+        // Use Android's built-in ICU (API 24+) instead of packaging ~13 MB icu4j into the APK.
+        UnicodeBreaks.install(AndroidUnicodeBreaksBackend())
         // Before settings load applies the font selection.
         AndroidLyricFontHost.init(this)
         LyricFontHost.install(AndroidLyricFontHost)
         installCrashCleanup()
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityStarted(activity: Activity) {
+                if (++startedActivities == 1) {
+                    onAppForegrounded()
+                    if (bridgeCreated) bridge.setUiActive(true)
+                }
+            }
+            override fun onActivityResumed(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) {
+                startedActivities = (startedActivities - 1).coerceAtLeast(0)
+                if (startedActivities == 0) {
+                    if (bridgeCreated) bridge.setUiActive(false)
+                    onAppBackgrounded()
+                }
+            }
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        })
     }
 
     /** Background maintenance deferred until the first UI frame is drawn. */
@@ -156,13 +195,53 @@ class QPlayerKmpApplication : Application() {
         OverlayLyricWindow.onConfigurationChanged()
     }
 
+    /** Called when an Activity moves to the foreground; cancels any queued idle background trim. */
+    fun onAppForegrounded() {
+        uiForeground = true
+        mainHandler.removeCallbacks(pendingBackgroundTrim)
+    }
+
+    /** Called when the UI moves to the background; schedules low-memory trimming if enabled. */
+    fun onAppBackgrounded() {
+        uiForeground = false
+        scheduleBackgroundMemoryTrim()
+    }
+
+    private fun scheduleBackgroundMemoryTrim() {
+        mainHandler.removeCallbacks(pendingBackgroundTrim)
+        if (!settingsCore.bool(SettingsCatalog.BACKGROUND_MEMORY_TRIM_KEY)) return
+        mainHandler.postDelayed(pendingBackgroundTrim, BACKGROUND_TRIM_DELAY_MS)
+    }
+
+    private fun performBackgroundMemoryTrim(reason: String, forceImmediate: Boolean = false) {
+        if (!forceImmediate && (uiForeground || !settingsCore.bool(SettingsCatalog.BACKGROUND_MEMORY_TRIM_KEY))) {
+            return
+        }
+        mainHandler.removeCallbacks(pendingBackgroundTrim)
+        trimCoilMemoryCache(this)
+        LyricInkTrim.requestTrim(force = true)
+        ownerTasks.execute { bridge.controller.trimBackgroundMemory() }
+        libraryWorker.execute {
+            val runtime = Runtime.getRuntime()
+            val beforeMb = (runtime.totalMemory() - runtime.freeMemory()) / (1024 * 1024)
+            runtime.gc()
+            val afterMb = (runtime.totalMemory() - runtime.freeMemory()) / (1024 * 1024)
+            Logger.info("BackgroundMemoryTrim({}): freed UI caches, heap {} -> {} MB", reason, beforeMb, afterMb)
+        }
+    }
+
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_BACKGROUND) {
-            trimCoilMemoryCache(this)
-            LyricInkTrim.requestTrim()
+            performBackgroundMemoryTrim("trim-$level", forceImmediate = true)
+        } else if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            scheduleBackgroundMemoryTrim()
         }
+    }
+
+    private companion object {
+        const val BACKGROUND_TRIM_DELAY_MS = 15_000L
     }
 
     /**

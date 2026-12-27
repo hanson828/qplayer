@@ -38,6 +38,7 @@ public final class LyricColumnMotion {
     private float[] velocity = new float[0];
     private float[] target = new float[0];
     private double[] delay = new double[0];
+    private final double[] springStep = new double[4];
     private boolean initialized;
     private int windowStart;
     private int windowEnd;
@@ -125,6 +126,7 @@ public final class LyricColumnMotion {
         }
 
         LyricSpring spring = gliding ? GLIDE : springOn ? FLOW : FIRM;
+        spring.prepareStep(dt, springStep);
         boolean cascade = springOn && !gliding && !userDriven;
         double sinceAnchorChange = (nowNs - anchorChangeNs) / 1_000_000_000.0;
         boolean settled = true;
@@ -139,7 +141,7 @@ public final class LyricColumnMotion {
             } else if (!cascade || sinceAnchorChange >= delay[i]) {
                 target[i] = rest;
             }
-            spring.step(top, velocity, i, target[i], dt);
+            spring.stepPrepared(top, velocity, i, target[i], springStep);
             if (Math.abs(top[i] - rest) > 0.5f || Math.abs(velocity[i]) > 5f) settled = false;
         }
         if (gliding && settled) gliding = false;

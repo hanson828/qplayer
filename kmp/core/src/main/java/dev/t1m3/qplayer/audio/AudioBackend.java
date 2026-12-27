@@ -55,6 +55,12 @@ public interface AudioBackend {
     default void setLoudnessGainMb(int gainMb) { }
 
     /**
+     * Whether the backend should request and obey system audio focus (true, default) or
+     * allow mixing with other apps (false). Default no-op on platforms without focus APIs.
+     */
+    default void setHandleAudioFocus(boolean handle) { }
+
+    /**
      * Callback invoked when the current source plays through to its end
      * (not on pause/seek/manual replace). May fire on the audio thread —
      * the controller marshals to the render thread itself.
@@ -76,6 +82,14 @@ public interface AudioBackend {
     default void setOnPaused(Runnable callback) { }
 
     default void setOnResumed(Runnable callback) { }
+
+    /**
+     * Another app took audio focus for good (a video player, another music app) while the
+     * user was looking at the device. Unlike {@link #setOnPaused}, the controller treats
+     * this as a real pause, so the UI stops claiming to play and returning to the app does
+     * not restart the music. Fired in addition to the paused callback. Default no-op.
+     */
+    default void setOnFocusLost(Runnable callback) { }
 
     /**
      * Callback invoked when the backend encounters a playback error (e.g.

@@ -132,6 +132,10 @@ class ControllerBridge(
             settingsCore.attach(controller)
             settingsCore.load(store, platform)
             settingsImpl.publish()
+            controller.setUrlOpener { url -> host.openUrl(url) }
+            controller.setExitListener { host.exit() }
+            controller.setMainExecutor { task -> execute { task.run() } }
+            controller.setRenderWake { execute { pumpAndPublish() } }
         }
         owner.execute {
             synchronized(ControllerLock.MONITOR) {
@@ -139,10 +143,6 @@ class ControllerBridge(
             }
             pumpAndPublish()
         }
-        controller.setUrlOpener { url -> host.openUrl(url) }
-        controller.setExitListener { host.exit() }
-        controller.setMainExecutor { task -> execute { task.run() } }
-        controller.setRenderWake { execute { pumpAndPublish() } }
         hostWindow?.state?.onEach { pumpAndPublish() }?.launchIn(hostScope)
         desktopLyricHost?.state?.onEach { pumpAndPublish() }?.launchIn(hostScope)
     }
@@ -191,11 +191,15 @@ class ControllerBridge(
     /** Settings rows whose handlers and live text the hosts used to register, plus the pickers. */
     private fun registerSettingsHost() {
         settingsCore.registerAction("clearCache", controller::clearDiskCache)
+        settingsCore.registerAction("clearLyricTranslations", controller::clearLyricTranslationCache)
         settingsCore.registerAction("checkUpdate", controller::checkForUpdateManual)
         // Through the controller's URL opener ([HostServices.openUrl]), which it calls off the lock.
         settingsCore.registerAction("openRepo") { controller.openExternalUrl(REPO_URL) }
         settingsCore.registerInfo("version") { "v" + controller.appVersion.peek().orEmpty() }
         settingsCore.registerInfo("cacheUsage") { "${controller.cacheSizeMB.peek() ?: 0L} MB" }
+        settingsCore.registerInfo("lyricTranslateCacheUsage") {
+            text("settings.lyricTranslateClearCache.summary", controller.lyricTranslationCacheCount())
+        }
         // SettingsCore calls the pickers under the lock; the host is reached from a fresh
         // owner task instead, and its answer comes back as an action.
         host.directoryPicker?.let { picker ->

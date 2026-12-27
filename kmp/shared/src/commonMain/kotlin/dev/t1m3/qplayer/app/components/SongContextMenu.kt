@@ -11,6 +11,7 @@ import androidx.compose.ui.unit.DpOffset
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.bridge.SongItem
 import dev.t1m3.qplayer.app.bridge.SongKind
+import dev.t1m3.qplayer.app.dialogs.TrackInfoDialogState
 
 /**
  * The QML `SongContextMenu` ([MiuixMenu]) for a song row, built when it opens from the
@@ -100,12 +101,20 @@ private suspend fun buildSongMenu(
                 actions.downloadLocalFile(path)
                 downloadChosen()
             }
+            items += MenuEntry.Item(bridge.text("menu.trackInfo"), "info") {
+                TrackInfoDialogState.song = s
+            }
         }
         SongKind.Media -> {
             val songId = s.mediaId
             if (s.artistIdsCsv.isNotEmpty() || s.artistLinkId.isNotEmpty()) {
                 items += MenuEntry.Item(bridge.text("menu.viewArtist"), "person") {
                     bridge.navigation.openSongArtists(s)
+                }
+            }
+            if (s.albumId.isNotEmpty()) {
+                items += MenuEntry.Item(bridge.text("menu.viewAlbum"), "album") {
+                    bridge.navigation.openMediaAlbum(s.albumId)
                 }
             }
             val prefix = songId.substringBefore(':') + ":"
@@ -152,6 +161,9 @@ private suspend fun buildSongMenu(
                 }
             }
             items += MenuEntry.Item(bridge.text("menu.copyLink"), "link") { actions.shareMedia(songId) }
+            items += MenuEntry.Item(bridge.text("menu.trackInfo"), "info") {
+                TrackInfoDialogState.song = s
+            }
         }
         SongKind.NeteaseSong -> {
             val songId = s.songId
@@ -206,6 +218,9 @@ private suspend fun buildSongMenu(
                 }
             }
             items += MenuEntry.Item(bridge.text("menu.copyLink"), "link") { actions.copySongLink(songId) }
+            items += MenuEntry.Item(bridge.text("menu.trackInfo"), "info") {
+                TrackInfoDialogState.song = s
+            }
         }
         SongKind.None -> Unit
     }

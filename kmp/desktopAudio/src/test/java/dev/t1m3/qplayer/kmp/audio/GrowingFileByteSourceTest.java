@@ -101,6 +101,130 @@ public class GrowingFileByteSourceTest {
         }
     }
 
+    @Test
+    public void wavPcmSourceRejectsTruncatedAndUnsupportedHeadersAndScalesHasBuffered() throws Exception {
+        Path truncated = Files.createTempFile("qplayer-wav-trunc-", ".wav");
+        Path badBits = Files.createTempFile("qplayer-wav-bits-", ".wav");
+        try {
+            Files.write(truncated, new byte[]{'R', 'I', 'F', 'F', 0, 0});
+            try (FileByteSource src = new FileByteSource(truncated.toString())) {
+                assertThrows(IOException.class, () -> new WavPcmSource(src));
+            }
+            byte[] header = ProgressiveAudioTest.wav(4_096);
+            // Corrupt bitsPerSample (offset 34-35) to 12-bit (unsupported)
+            header[34] = 12;
+            header[35] = 0;
+            Files.write(badBits, header);
+            try (FileByteSource src = new FileByteSource(badBits.toString())) {
+                assertThrows(IOException.class, () -> new WavPcmSource(src));
+            }
+        } finally {
+            Files.deleteIfExists(truncated);
+            Files.deleteIfExists(badBits);
+        }
+    }
+
+    @Test
+    public void seekableRandomFileInputStreamDoesNotOpenRedundantBackingFileHandle() throws Exception {
+        Path file = Files.createTempFile("qplayer-flac-handle-", ".tmp");
+        Files.write(file, new byte[]{1, 2, 3, 4});
+        FileByteSource src = new FileByteSource(file.toString());
+        SeekableRandomFileInputStream stream = new SeekableRandomFileInputStream(src);
+        try {
+            assertEquals(1, stream.read());
+            src.close();
+            // Even before stream.close() runs, closing src must release all OS locks on Windows.
+            assertTrue("backing file must be deletable without redundant RandomAccessFile lock",
+                    Files.deleteIfExists(file));
+        } finally {
+            stream.close();
+            Files.deleteIfExists(file);
+        }
+    }
+
+    @Test
+    public void constructorAdoptsAlreadyPromotedCompleteCache() throws Exception {
+        Path pending = Files.createTempFile("qplayer-grow-prepromoted-", ".part");
+        Path complete = pending.resolveSibling(pending.getFileName() + ".cache");
+        Files.write(pending, new byte[]{9, 8, 7});
+        Files.move(pending, complete);
+        try (GrowingFileByteSource src = new GrowingFileByteSource(pending.toString(), false, complete.toString())) {
+            byte[] buf = new byte[4];
+            assertEquals(3, src.read(buf, 0, 4));
+            assertEquals(-1, src.read(buf, 0, 4));
+        } finally {
+            Files.deleteIfExists(pending);
+            Files.deleteIfExists(complete);
+        }
+    }
+
+    @Test(timeout = 5_000)
+    public void deletedPendingCacheUnblocksReadWithIoExceptionAfterGraceWindow() throws Exception {
+        Path pending = Files.createTempFile("qplayer-grow-deleted-", ".part");
+        Files.write(pending, new byte[]{1, 2});
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try (GrowingFileByteSource src = new GrowingFileByteSource(
+                pending.toString(), false, null, 80_000_000L)) {
+            byte[] buf = new byte[4];
+            assertEquals(2, src.read(buf, 0, 4));
+            Files.deleteIfExists(pending);
+            Future<Integer> blocked = worker.submit(() -> src.read(buf, 0, 4));
+            ExecutionException err = assertThrows(ExecutionException.class,
+                    () -> blocked.get(2, TimeUnit.SECONDS));
+            assertTrue(err.getCause() instanceof IOException);
+        } finally {
+            worker.shutdownNow();
+            Files.deleteIfExists(pending);
+        }
+    }
+
+    @Test(timeout = 5_000)
+    public void httpByteSourceStripsSensitiveHeadersAcrossOriginRedirect() throws Exception {
+        com.sun.net.httpserver.HttpServer targetServer = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        java.util.concurrent.atomic.AtomicReference<String> targetAuth =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> targetCookie =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        targetServer.createContext("/audio", exchange -> {
+            targetAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            targetCookie.set(exchange.getRequestHeaders().getFirst("Cookie"));
+            byte[] payload = new byte[]{10, 20, 30, 40};
+            exchange.sendResponseHeaders(200, payload.length);
+            exchange.getResponseBody().write(payload);
+            exchange.close();
+        });
+        targetServer.start();
+        com.sun.net.httpserver.HttpServer originServer = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        originServer.createContext("/start", exchange -> {
+            exchange.getResponseHeaders().add("Location",
+                    "http://127.0.0.1:" + targetServer.getAddress().getPort() + "/audio");
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+        });
+        originServer.start();
+        java.util.Map<String, String> headers = new java.util.LinkedHashMap<>();
+        headers.put("Authorization", "Bearer audio-secret");
+        headers.put("Cookie", "MUSIC_U=audio-cookie");
+        try (HttpByteSource src = new HttpByteSource(
+                "http://127.0.0.1:" + originServer.getAddress().getPort() + "/start", headers)) {
+            byte[] buf = new byte[4];
+            int total = 0;
+            while (total < 4) {
+                int n = src.read(buf, total, 4 - total);
+                if (n < 0) break;
+                total += n;
+            }
+            assertEquals(4, total);
+            assertNull("cross-origin audio redirect must strip Authorization", targetAuth.get());
+            assertNull("cross-origin audio redirect must strip Cookie", targetCookie.get());
+        } finally {
+            originServer.stop(0);
+            targetServer.stop(0);
+        }
+    }
+
     private static void assertWaiting(Future<?> future) throws Exception {
         try {
             future.get(150, TimeUnit.MILLISECONDS);

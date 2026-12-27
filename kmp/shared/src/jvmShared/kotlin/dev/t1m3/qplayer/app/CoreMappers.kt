@@ -312,6 +312,7 @@ internal fun LyricLine.toRow(): LyricRow = LyricRow(
     startMs = startMs(),
     text = text().orEmpty(),
     translation = translation.orEmpty(),
+    romaji = romaji.orEmpty(),
 )
 
 internal fun SongComment.toItem(): SongCommentItem = SongCommentItem(

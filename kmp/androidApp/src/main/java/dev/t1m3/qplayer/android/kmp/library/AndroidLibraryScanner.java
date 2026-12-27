@@ -23,8 +23,11 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Android 11+ (Scoped Storage) compatible library scanner using MediaStore.
@@ -55,8 +58,12 @@ public final class AndroidLibraryScanner {
     public List<Track> scan() {
         List<Track> out = new ArrayList<>();
         Map<String, Track> cached = cache.load();
-        Map<String, Uri> downloadSidecars = downloadSidecars();
+        Map<String, Uri> downloadSidecars = null;
+        Map<Path, DirListing> dirFiles = new HashMap<>();
+        Map<Path, String[]> sharedCoverCache = new HashMap<>();
         int reused = 0;
+        boolean contentUriChanged = false;
+        boolean scanCompleted = false;
         Uri collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
 
         String[] projection = {
@@ -96,26 +103,35 @@ public final class AndroidLibraryScanner {
 
                 Track prev = cached.get(filePath);
                 if (LibraryCache.isFresh(prev, size, mtime)) {
-                    prev.contentUri = contentUri; // ids can change across reboots
+                    if (!contentUri.equals(prev.contentUri)) {
+                        prev.contentUri = contentUri; // ids can change across reboots
+                        contentUriChanged = true;
+                    }
                     out.add(prev);
                     reused++;
                     continue;
                 }
+                if (downloadSidecars == null) downloadSidecars = downloadSidecars();
                 out.add(buildTrack(cursor, filePath, contentUri, size, mtime,
-                        titleCol, artistCol, albumCol, durationCol, downloadSidecars));
+                        titleCol, artistCol, albumCol, durationCol, downloadSidecars,
+                        dirFiles, sharedCoverCache));
             }
+            scanCompleted = true;
         } catch (Throwable e) {
             Logger.exception(e);
         }
 
-        cache.save(out);
+        if (scanCompleted && (contentUriChanged || reused != out.size() || out.size() != cached.size())) {
+            cache.save(out);
+        }
         Logger.info("AndroidLibraryScanner: scan done, {} tracks ({} reused from cache)", out.size(), reused);
         return out;
     }
 
     /** Full (expensive) build for a new or changed file. */
     private Track buildTrack(Cursor cursor, String filePath, String contentUri, long size, long mtime,
-            int titleCol, int artistCol, int albumCol, int durationCol, Map<String, Uri> downloadSidecars) {
+            int titleCol, int artistCol, int albumCol, int durationCol, Map<String, Uri> downloadSidecars,
+            Map<Path, DirListing> dirFiles, Map<Path, String[]> sharedCoverCache) {
         Track t = new Track();
         t.source = Track.Source.LOCAL;
         t.filePath = filePath;
@@ -149,23 +165,78 @@ public final class AndroidLibraryScanner {
         Path parent = parentFile != null ? parentFile.toPath() : null;
         String baseName = baseName(filePath);
         if (parent != null) {
+            DirListing listing = listDir(parent, dirFiles);
             if (t.coverThumbPath == null) {
-                byte[] sidecar = readSidecarCover(parent, baseName);
-                if (sidecar != null) cache.writeCovers(t, filePath, sidecar);
+                Path coverFile = findSidecarCover(parent, baseName, listing);
+                if (coverFile != null) {
+                    String[] cachedPaths = sharedCoverCache.get(coverFile);
+                    if (cachedPaths != null) {
+                        t.coverThumbPath = cachedPaths[0];
+                        t.coverLocalPath = cachedPaths[1];
+                    } else {
+                        try {
+                            byte[] sidecar = StorageFiles.readBytes(coverFile);
+                            if (sidecar != null && sidecar.length > 0) {
+                                cache.writeCovers(t, coverFile.toString(), sidecar);
+                                sharedCoverCache.put(coverFile, new String[]{t.coverThumbPath, t.coverLocalPath});
+                            }
+                        } catch (Throwable ignored) { }
+                    }
+                }
             }
-            t.lyricFilePath = pickLyric(parent, baseName, downloadSidecars,
+            t.lyricFilePath = pickLyric(parent, baseName, listing, downloadSidecars,
                     ".ttml", ".lys", ".qrc", ".yrc", ".eslrc", ".wordtime.lrc", ".lrc");
-            t.translationFilePath = pickLyric(parent, baseName, downloadSidecars, ".tlrc", ".translation.lrc");
-            t.romajiFilePath = pickLyric(parent, baseName, downloadSidecars, ".romaji.lrc", ".romaji.lys");
+            t.translationFilePath = pickLyric(parent, baseName, listing, downloadSidecars, ".tlrc", ".translation.lrc");
+            t.romajiFilePath = pickLyric(parent, baseName, listing, downloadSidecars, ".romaji.lrc", ".romaji.lys");
         }
 
         // No sidecar lyric -> try the file's embedded lyrics (via content URI so it
-        // works under Scoped Storage), extracted once to a cache .lrc.
-        if (t.lyricFilePath == null) {
+        // works under Scoped Storage), skipping container formats EmbeddedLyrics cannot parse.
+        if (t.lyricFilePath == null && mayContainEmbeddedLyrics(filePath)) {
             String embedded = extractEmbeddedLyric(contentUri);
             if (embedded != null) t.lyricFilePath = cache.writeLyric(filePath, embedded);
         }
         return t;
+    }
+
+    private static final class DirListing {
+        static final DirListing EMPTY = new DirListing(Collections.emptySet(), Collections.emptyMap());
+        final Set<String> exact;
+        final Map<String, String> lowerToActual;
+
+        DirListing(Set<String> exact, Map<String, String> lowerToActual) {
+            this.exact = exact;
+            this.lowerToActual = lowerToActual;
+        }
+
+        boolean isEmpty() {
+            return exact.isEmpty();
+        }
+
+        String resolve(String name) {
+            if (exact.contains(name)) return name;
+            return lowerToActual.get(name.toLowerCase(Locale.ROOT));
+        }
+    }
+
+    private static DirListing listDir(Path dir, Map<Path, DirListing> cache) {
+        DirListing existing = cache.get(dir);
+        if (existing != null) return existing;
+        String[] names = dir.toFile().list();
+        DirListing listing;
+        if (names == null || names.length == 0) {
+            listing = DirListing.EMPTY;
+        } else {
+            Set<String> exact = new HashSet<>(names.length * 2);
+            Map<String, String> lower = new HashMap<>(names.length * 2);
+            for (String n : names) {
+                exact.add(n);
+                lower.putIfAbsent(n.toLowerCase(Locale.ROOT), n);
+            }
+            listing = new DirListing(exact, lower);
+        }
+        cache.put(dir, listing);
+        return listing;
     }
 
     /** Scoped storage may allow a song path while restricting its non-audio sidecars. */
@@ -189,19 +260,50 @@ public final class AndroidLibraryScanner {
         return sidecars;
     }
 
-    private String pickLyric(Path dir, String baseName, Map<String, Uri> downloadSidecars, String... extensions) {
+    private String pickLyric(Path dir, String baseName, DirListing listing,
+                             Map<String, Uri> downloadSidecars, String... extensions) {
         for (String extension : extensions) {
-            Path candidate = dir.resolve(baseName + extension);
-            if (Files.isRegularFile(candidate) && Files.isReadable(candidate)) return candidate.toString();
-            Uri uri = downloadSidecars.get(candidate.toString());
+            String fileName = baseName + extension;
+            String actual = listing.resolve(fileName);
+            if (actual != null) {
+                Path candidate = dir.resolve(actual);
+                if (Files.isRegularFile(candidate) && Files.isReadable(candidate)) {
+                    return candidate.toString();
+                }
+            }
+            if (downloadSidecars.isEmpty()) continue;
+            Path expected = dir.resolve(fileName);
+            Uri uri = downloadSidecars.get(expected.toString());
             if (uri == null) continue;
             try (InputStream stream = resolver.openInputStream(uri)) {
                 if (stream != null) return cache.writeLyricSidecar(dir.resolve(baseName).toString(), extension, stream);
             } catch (IOException | SecurityException error) {
-                Logger.warn("AndroidLibraryScanner: cannot read download lyric {}: {}", candidate, error.toString());
+                Logger.warn("AndroidLibraryScanner: cannot read download lyric {}: {}", expected, error.toString());
             }
         }
         return null;
+    }
+
+    private static boolean mayContainEmbeddedLyrics(String filePath) {
+        if (filePath == null) return false;
+        int dot = filePath.lastIndexOf('.');
+        if (dot < 0) return true;
+        String ext = filePath.substring(dot).toLowerCase(Locale.ROOT);
+        switch (ext) {
+            case ".m4a":
+            case ".mp4":
+            case ".ogg":
+            case ".opus":
+            case ".wav":
+            case ".wma":
+            case ".webm":
+            case ".amr":
+            case ".aac":
+            case ".aiff":
+                return false;
+            default:
+                return true;
+        }
     }
 
     private String extractEmbeddedLyric(String contentUri) {
@@ -218,8 +320,8 @@ public final class AndroidLibraryScanner {
         return dot >= 0 ? name.substring(0, dot) : name;
     }
 
-    private static byte[] readSidecarCover(Path dir, String baseName) {
-        if (dir == null) return null;
+    private static Path findSidecarCover(Path dir, String baseName, DirListing listing) {
+        if (dir == null || listing.isEmpty()) return null;
         String[] candidates = {
                 baseName + ".jpg", baseName + ".jpeg", baseName + ".png",
                 "cover.jpg", "cover.jpeg", "cover.png",
@@ -227,11 +329,10 @@ public final class AndroidLibraryScanner {
                 "album.jpg", "album.jpeg", "album.png",
         };
         for (String name : candidates) {
-            Path p = dir.resolve(name);
-            if (Files.exists(p)) {
-                try {
-                    return StorageFiles.readBytes(p);
-                } catch (Throwable ignored) { }
+            String actual = listing.resolve(name);
+            if (actual != null) {
+                Path p = dir.resolve(actual);
+                if (Files.isRegularFile(p)) return p;
             }
         }
         return null;

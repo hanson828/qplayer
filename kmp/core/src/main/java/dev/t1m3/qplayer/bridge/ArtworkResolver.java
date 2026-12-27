@@ -32,6 +32,10 @@ final class ArtworkResolver {
         }
     }
 
+    synchronized void clearWarmed() {
+        warmed.clear();
+    }
+
     static String url(Track track, String size) {
         if (track == null || track.coverUrl == null || track.coverUrl.isEmpty()) return "";
         String url = track.coverUrl;
@@ -44,9 +48,16 @@ final class ArtworkResolver {
             String local = track.coverLocalPath != null ? track.coverLocalPath : track.coverThumbPath;
             return local != null && !local.startsWith("http") ? local : null;
         }
-        String path = cache.getImage(url(track, "1024"));
-        if (path == null) path = cache.getThumb64(url(track, "512"));
-        if (path == null) path = cache.getThumb64(url(track, "64"));
+        String fullUrl = url(track, "1024");
+        if (fullUrl.isEmpty()) return null;
+        String path = cache.getImage(fullUrl);
+        if (path != null) return path;
+        if (track.source == Track.Source.NETEASE) {
+            path = cache.getThumb64(url(track, "512"));
+            if (path == null) path = cache.getThumb64(url(track, "64"));
+        } else {
+            path = cache.getThumb64(fullUrl);
+        }
         return path;
     }
 
@@ -60,7 +71,7 @@ final class ArtworkResolver {
         byte[] bytes = track.coverBytes;
         if (bytes == null && path != null && !path.isEmpty()) bytes = StorageFiles.readBytes(java.nio.file.Paths.get(path));
         Cover cover = new Cover(bytes, path == null ? "" : path);
-        if (bytes != null && track.source == Track.Source.LOCAL) {
+        if (bytes != null) {
             synchronized (this) {
                 // A late IO completion must not reinsert a track already skipped past.
                 if (track == current || track == previous || track == next) warmed.put(track, cover);

@@ -80,6 +80,10 @@ data class LyricsState(
     val lyricOffsetMs: Int = 0,
     val lyricOffsetPanelOpen: Boolean = false,
     val temperaOpen: Boolean = false,
+    val translationVisible: Boolean = true,
+    val translating: Boolean = false,
+    val hasTranslation: Boolean = false,
+    val translatedByEngine: Boolean = false,
     val songCommentsSupported: Boolean = false,
     val songCommentsPanelOpen: Boolean = false,
     val songCommentsLoading: Boolean = false,
@@ -92,6 +96,10 @@ data class LyricsState(
     val songComments: List<SongCommentItem> = emptyList(),
     val songCommentRepliesSupported: Boolean = false,
     val songCommentReplies: Map<String, SongCommentRepliesState> = emptyMap(),
+    val songCommentPostSupported: Boolean = false,
+    val songCommentLikeSupported: Boolean = false,
+    val songCommentSubmitting: Boolean = false,
+    val songCommentPostSeq: Int = 0,
 )
 
 @Stable
@@ -107,6 +115,9 @@ interface LyricsBridge {
     /** The page's manual lyrics/cover switch. */
     fun setCoverMode(on: Boolean)
 
+    fun toggleLyricTranslation() {}
+    fun retranslateCurrentLyrics() {}
+
     /** Opens the current track's artist (the lyric page artist link). */
     fun openPlayingArtist()
 
@@ -115,4 +126,15 @@ interface LyricsBridge {
     fun reloadSongComments()
     fun loadMoreSongComments()
     fun loadSongCommentReplies(commentId: String, append: Boolean = false) {}
+    /** Resolve a comment/reply avatar within the owning provider's resource boundary. */
+    suspend fun resolveCommentAvatar(mediaId: String, avatarUrl: String): String = ""
+    /** Resolve a comment attachment image within the owning provider's resource boundary. */
+    suspend fun resolveCommentImage(mediaId: String, imageUrl: String): String = ""
+    fun postSongComment(
+        content: String,
+        replyToCommentId: String = "",
+        rootCommentId: String = "",
+        replyToAuthor: String = "",
+    ) {}
+    fun toggleSongCommentLike(commentId: String, liked: Boolean, rootCommentId: String = "") {}
 }

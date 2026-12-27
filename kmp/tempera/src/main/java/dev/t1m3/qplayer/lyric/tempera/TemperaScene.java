@@ -36,6 +36,15 @@ public final class TemperaScene {
         public boolean paintText;
         /** 本镜选中的用户插图（无则为 null）；移植自 folia 的图层图片。 */
         public ShotImage image;
+        // 构建期预计算的镜头常量，避免每帧重复哈希/三角函数运算。
+        float breathPhase;
+        float flowCos;
+        float flowSin;
+        float handoff;
+        // 按 textView.generation() 缓存的水印与边角散字整形句柄。
+        private TemperaGraphics.Text watermarkText;
+        private TemperaGraphics.Text[] fragmentTexts;
+        private long decorGeneration = -1L;
     }
 
     /**
@@ -113,6 +122,10 @@ public final class TemperaScene {
     /** 本段场景用的插图池（绘制时按 id 解码原生贴图）；由 build 写入。 */
     private TemperaTextView textView;
     private TemperaImagePool imagePool;
+    private int watermarkArgb;
+    private int fragmentArgb;
+    private final TemperaCamera.Frame scratchCamera = new TemperaCamera.Frame();
+    private final TemperaCamera.Frame scratchBreath = new TemperaCamera.Frame();
 
     private TemperaScene(float width, float height) {
         this.width = width;
@@ -137,6 +150,8 @@ public final class TemperaScene {
         TemperaScene scene = new TemperaScene(width, height);
         scene.paragraph = paragraph;
         scene.palette = palette;
+        scene.watermarkArgb = TemperaColor.withAlpha(palette.tone4, 1f);
+        scene.fragmentArgb = TemperaColor.withAlpha(palette.ink, 1f);
         scene.textView = textView;
         scene.imagePool = imagePool;
         scene.echoCount = tuning.showDecor && !staticMode ? 2 : 0;
@@ -160,6 +175,11 @@ public final class TemperaScene {
         // 开关（默认开），而不是搭在 postProcessEnabled 上。
 
         int shotCount = paragraph.shots.size();
+        java.util.Map<Integer, TemperaTypes.CompiledLine> lineBySourceIndex = new java.util.HashMap<>(
+                Math.max(8, paragraph.lines.size() * 2));
+        for (TemperaTypes.CompiledLine candidate : paragraph.lines) {
+            lineBySourceIndex.put(candidate.sourceIndex, candidate);
+        }
         List<TemperaTypes.LayerImage> imagePoolList =
                 (imagePool != null && tuning.layerImagesEnabled) ? imagePool.list() : new ArrayList<>();
         String previousImageId = null;
@@ -167,18 +187,18 @@ public final class TemperaScene {
             TemperaTypes.Shot shot = paragraph.shots.get(shotIndex);
             ShotView view = new ShotView();
             view.shot = shot;
+            view.breathPhase = (float) (Integer.remainderUnsigned(
+                    TemperaRandom.hashSeed(shot.id), 1024) / 1024.0 * Math.PI * 2);
+            view.flowCos = (float) Math.cos(shot.flowAngle);
+            view.flowSin = (float) Math.sin(shot.flowAngle);
+            view.handoff = (float) TemperaMotionEasing.resolveShotPacedDuration(
+                    shot.endTime - shot.startTime, 0.3, 0.4, 1.1);
             int shotSeed = sceneSeed + shotIndex * 97;
 
             // 一个镜头通常显示一个半句切片；整行模式则刻意用一部分字级来换取整行合唱。
             List<List<TemperaTypes.Segment>> linesSegments = new ArrayList<>();
             for (TemperaTypes.ShotSlice slice : shot.slices) {
-                TemperaTypes.CompiledLine line = null;
-                for (TemperaTypes.CompiledLine candidate : paragraph.lines) {
-                    if (candidate.sourceIndex == slice.lineIndex) {
-                        line = candidate;
-                        break;
-                    }
-                }
+                TemperaTypes.CompiledLine line = lineBySourceIndex.get(slice.lineIndex);
                 if (line == null || line.segments == null) continue;
                 int from = Math.max(0, Math.min(slice.segmentStart, line.segments.size()));
                 int to = Math.max(from, Math.min(slice.segmentEnd, line.segments.size()));
@@ -327,18 +347,13 @@ public final class TemperaScene {
             double duration = Math.max(view.shot.endTime - view.shot.startTime, 0.001);
             float rawProgress = (float) ((time - view.shot.startTime) / duration);
             TemperaCamera.Frame frame = TemperaCamera.resolve(
-                    new TemperaCamera.Key(view.shot.camera.x, view.shot.camera.y,
-                            view.shot.camera.zoom, view.shot.camera.rotation),
-                    new TemperaCamera.Key(view.shot.cameraEnd.x, view.shot.cameraEnd.y,
-                            view.shot.cameraEnd.zoom, view.shot.cameraEnd.rotation),
-                    rawProgress);
+                    view.shot.camera, view.shot.cameraEnd, rawProgress, scratchCamera);
 
             float breathWeight = TemperaCamera.breathWeight(
                     (float) time, (float) view.revealDoneTime, 1.2f);
             if (breathWeight > 0f) {
-                float breathPhase = (float) (Integer.remainderUnsigned(
-                        TemperaRandom.hashSeed(view.shot.id), 1024) / 1024.0 * Math.PI * 2);
-                TemperaCamera.Frame breath = TemperaCamera.breath((float) time, breathPhase);
+                TemperaCamera.Frame breath = TemperaCamera.breath(
+                        (float) time, view.breathPhase, scratchBreath);
                 frame.x += breath.x * breathWeight;
                 frame.y += breath.y * breathWeight;
                 frame.scale += breath.scale * breathWeight;
@@ -347,8 +362,7 @@ public final class TemperaScene {
 
             // 交接：镜头沿自己的流动矢量从上游抵达，结束后继续向下游出画。重叠期间两个镜头
             // 同时跑这一套，于是离场的构图是被 visibly 推走，而不是被切掉。
-            float handoff = (float) TemperaMotionEasing.resolveShotPacedDuration(
-                    view.shot.endTime - view.shot.startTime, 0.3, 0.4, 1.1);
+            float handoff = view.handoff;
             float span = Math.max(width, height);
             // 抵达刻意前置：字形在镜头自己的时间线上开始亮相，所以慢入场会露出画面外的字。
             float enter = TemperaMotionEasing.easeEnter(TemperaMotionEasing.clamp01(
@@ -356,10 +370,8 @@ public final class TemperaScene {
             float exit = TemperaMotionEasing.easeInOut(TemperaMotionEasing.clamp01(
                     (time - view.shot.endTime) / handoff));
             float travel = exit * span * 0.55f - (1f - enter) * span * 0.32f;
-            view.x = (float) (view.baseX + frame.x * width * camera
-                    + Math.cos(view.shot.flowAngle) * travel);
-            view.y = (float) (view.baseY + frame.y * height * camera
-                    + Math.sin(view.shot.flowAngle) * travel);
+            view.x = view.baseX + frame.x * width * camera + view.flowCos * travel;
+            view.y = view.baseY + frame.y * height * camera + view.flowSin * travel;
             // 进来时是不透明的：这是一次推入，不是溶解。只有退场才淡出。
             view.alpha = 1f - exit;
             view.scale = (1f + (frame.scale - 1f) * camera) * (1f - exit * 0.08f);
@@ -394,10 +406,8 @@ public final class TemperaScene {
                         (float) ((time - view.shot.startTime - paceDuration * 0.1) / (paceDuration * 0.5)));
                 img.alpha = img.placementOpacity * imgEnter;
                 img.visible = imgEnter > 0.001f;
-                float flowX = (float) Math.cos(view.shot.flowAngle);
-                float flowY = (float) Math.sin(view.shot.flowAngle);
-                img.x = img.placementX * width + flowX * creep;
-                img.y = img.placementY * height + flowY * creep;
+                img.x = img.placementX * width + view.flowCos * creep;
+                img.y = img.placementY * height + view.flowSin * creep;
             }
         }
     }
@@ -447,29 +457,60 @@ public final class TemperaScene {
         // 字 / 水印 / 边角批注只属于当前正在唱的那个镜头：交接时退场镜头正在淡出，它的
         // 水印和字会让反色滤镜读到一份「上一句色块 + 这一句色块」的复合底色，字色会算成
         // 中灰——也就是你看到的「worldwide」读不清的根因。
-        if (view.paintText && tuning.showDecor && view.shot.decor != null
-                && view.shot.decor.watermark != null) {
-            textView.drawWatermark(canvas, view.shot.decor.watermark, palette,
-                    FONT_WEIGHT, view.baseFontSize, width, height);
-        }
-        // 边角散字属于 textLayer，所以它们与普通字形一样参与反色——同样只在当前镜头画。
-        if (view.paintText && tuning.showDecor && view.shot.decor != null
-                && view.shot.decor.fragments != null) {
-            for (TemperaTypes.DecorFragment fragment : view.shot.decor.fragments) {
-                textView.drawFragment(canvas, fragment, palette,
-                        FONT_WEIGHT, view.baseFontSize, width, height, inversion);
+        List<TemperaTypes.DecorFragment> fragments = null;
+        if (view.paintText && tuning.showDecor && view.shot.decor != null) {
+            ensureDecorLines(canvas, view);
+            if (view.shot.decor.watermark != null && view.watermarkText != null) {
+                textView.drawWatermarkLine(canvas, view.shot.decor.watermark, view.watermarkText,
+                        watermarkArgb, width, height);
+            }
+            if (view.shot.decor.fragments != null && !view.shot.decor.fragments.isEmpty()) {
+                fragments = view.shot.decor.fragments;
             }
         }
-        // 文字（影子 + 普通字形走反色；残影与关键字在其上、不反色）。
+        // 文字（边角散字 + 影子 + 残影 + 普通字形共享单次反色层；关键字在其上、不反色）。
         if (view.paintText) {
             textView.paint(canvas, view.glyphs, time, motion, echoCount,
-                    tuning.showDecor, inversion);
+                    tuning.showDecor, inversion,
+                    fragments, fragments != null ? view.fragmentTexts : null,
+                    fragmentArgb, width, height);
         }
         // front 插图在文字之上：不参与反色，像贴在玻璃上的照片。退场时也不画，避免抢戏。
         if (view.paintText) drawShotImage(canvas, view.image, true);
 
         if (layer >= 0) canvas.restoreToCount(layer);
         canvas.restoreToCount(save);
+    }
+
+    private void ensureDecorLines(TemperaGraphics canvas, ShotView view) {
+        if (view.decorGeneration == textView.generation()) return;
+        var decor = view.shot.decor;
+        if (decor.watermark != null && decor.watermark.text != null
+                && !decor.watermark.text.trim().isEmpty()) {
+            float size = Math.max(48f, view.baseFontSize * decor.watermark.scale);
+            view.watermarkText = textView.lineFor(canvas, FONT_WEIGHT, size, decor.watermark.text);
+        } else {
+            view.watermarkText = null;
+        }
+        if (decor.fragments != null && !decor.fragments.isEmpty()) {
+            int count = decor.fragments.size();
+            if (view.fragmentTexts == null || view.fragmentTexts.length != count) {
+                view.fragmentTexts = new TemperaGraphics.Text[count];
+            }
+            for (int i = 0; i < count; i++) {
+                TemperaTypes.DecorFragment fragment = decor.fragments.get(i);
+                if (fragment != null && fragment.charText != null
+                        && !fragment.charText.trim().isEmpty()) {
+                    float size = Math.max(12f, view.baseFontSize * fragment.scale);
+                    view.fragmentTexts[i] = textView.lineFor(canvas, FONT_WEIGHT, size, fragment.charText);
+                } else {
+                    view.fragmentTexts[i] = null;
+                }
+            }
+        } else {
+            view.fragmentTexts = null;
+        }
+        view.decorGeneration = textView.generation();
     }
 
     /** 画一张插图；{@code frontPass} 为 true 时只画 depth=front 的，false 时只画 depth=back 的。 */

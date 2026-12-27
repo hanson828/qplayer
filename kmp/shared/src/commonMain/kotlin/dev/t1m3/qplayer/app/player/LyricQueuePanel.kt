@@ -25,6 +25,7 @@ import dev.t1m3.qplayer.app.components.rememberVirtualListState
 import dev.t1m3.qplayer.app.design.PlaybackDockedSheet
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.playbackPanelHairline
+import dev.t1m3.qplayer.app.dialogs.DialogTextField
 import dev.t1m3.qplayer.app.dialogs.MiuixDialog
 import dev.t1m3.qplayer.app.pages.detail.FilterField
 import dev.t1m3.qplayer.app.pages.detail.NoMatchesText
@@ -55,6 +56,8 @@ fun LyricQueuePanel(
     val listState = rememberVirtualListState()
     val scope = rememberCoroutineScope()
     var clearOpen by remember { mutableStateOf(false) }
+    var saveDialogOpen by remember { mutableStateOf(false) }
+    var savePlaylistName by remember { mutableStateOf("") }
     var filterText by remember { mutableStateOf("") }
     var pendingScrollIndex by remember { mutableStateOf(-1) }
 
@@ -73,6 +76,7 @@ fun LyricQueuePanel(
     LaunchedEffect(open) {
         if (!open) {
             clearOpen = false
+            saveDialogOpen = false
             filterText = ""
             pendingScrollIndex = -1
         } else if (currentIndex >= 0) {
@@ -121,6 +125,41 @@ fun LyricQueuePanel(
                 iconSize = 18.dp,
                 containerColor = if (locateEnabled) actionBg else Color.Transparent,
                 contentColor = if (locateEnabled) Ui.colors.textPrimary else Color.Unspecified,
+            )
+            val saveEnabled = !empty
+            GlyphIconButton(
+                icon = "playlist_add",
+                onClick = {
+                    savePlaylistName = bridge.text("queue.saveDefaultName")
+                    saveDialogOpen = true
+                },
+                enabled = saveEnabled,
+                width = 34.dp,
+                height = 34.dp,
+                iconSize = 18.dp,
+                containerColor = if (saveEnabled) actionBg else Color.Transparent,
+                contentColor = if (saveEnabled) Ui.colors.textPrimary else Color.Unspecified,
+            )
+            val dedupEnabled = trackCount > 1
+            GlyphIconButton(
+                icon = "filter_list",
+                onClick = { bridge.playback.deduplicateQueue() },
+                enabled = dedupEnabled,
+                width = 34.dp,
+                height = 34.dp,
+                iconSize = 18.dp,
+                containerColor = if (dedupEnabled) actionBg else Color.Transparent,
+                contentColor = if (dedupEnabled) Ui.colors.textPrimary else Color.Unspecified,
+            )
+            GlyphIconButton(
+                icon = "shuffle",
+                onClick = { bridge.playback.shuffleQueue() },
+                enabled = dedupEnabled,
+                width = 34.dp,
+                height = 34.dp,
+                iconSize = 18.dp,
+                containerColor = if (dedupEnabled) actionBg else Color.Transparent,
+                contentColor = if (dedupEnabled) Ui.colors.textPrimary else Color.Unspecified,
             )
             val clearEnabled = !empty
             GlyphIconButton(
@@ -195,4 +234,28 @@ fun LyricQueuePanel(
         rejectText = bridge.text("common.cancel"),
         onAccept = { bridge.playback.clearQueue() },
     )
+
+    MiuixDialog(
+        show = saveDialogOpen,
+        onDismissRequest = { saveDialogOpen = false },
+        icon = "playlist_add",
+        title = bridge.text("queue.saveDialog.title"),
+        acceptText = bridge.text("queue.saveAsPlaylist"),
+        rejectText = bridge.text("common.cancel"),
+        onAccept = {
+            bridge.playback.saveQueueAsLocalPlaylist(savePlaylistName)
+            saveDialogOpen = false
+        },
+    ) {
+        DialogTextField(
+            value = savePlaylistName,
+            onValueChange = { savePlaylistName = it },
+            label = bridge.text("queue.saveDialog.placeholder"),
+            leadingIcon = "playlist_add",
+            onAccepted = {
+                bridge.playback.saveQueueAsLocalPlaylist(savePlaylistName)
+                saveDialogOpen = false
+            },
+        )
+    }
 }

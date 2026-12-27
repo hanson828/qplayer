@@ -25,8 +25,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.onSizeChanged
@@ -73,9 +73,9 @@ fun HomeDailyHero(
     val colors = Ui.colors
     val source = remember { MutableInteractionSource() }
     val hovered by source.collectIsHoveredAsState()
-    val spread by animateFloatAsState(if (hovered) 1f else 0f, Ui.springSpatial(visibilityThreshold = 0.001f), label = "heroSpread")
-    val washAlpha by animateFloatAsState(if (hovered) 1f else 0f, Ui.springSnappy(visibilityThreshold = 0.001f), label = "heroWash")
-    val shape = RoundedCornerShape(Ui.radiusLg)
+    val spreadState = animateFloatAsState(if (hovered) 1f else 0f, Ui.springSpatial(visibilityThreshold = 0.001f), label = "heroSpread")
+    val washAlphaState = animateFloatAsState(if (hovered) 1f else 0f, Ui.springSnappy(visibilityThreshold = 0.001f), label = "heroWash")
+    val shape = remember { RoundedCornerShape(Ui.radiusLg) }
     fun coverOf(i: Int): String = if (songCount <= i) "" else songs.getOrNull(i)?.cover.orEmpty()
     val today = remember { Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()).date }
 
@@ -97,7 +97,7 @@ fun HomeDailyHero(
                 shape,
             ),
         )
-        Box(Modifier.fillMaxSize().alpha(washAlpha).background(colors.surfaceHover, shape))
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = washAlphaState.value }.background(colors.surfaceHover, shape))
         Box(
             Modifier
                 .fillMaxSize()
@@ -108,13 +108,19 @@ fun HomeDailyHero(
 
         if (songCount > 2) {
             val size = (cover.value * 0.74f).roundToInt().dp
-            val x = backX - cover * (spread * 0.08f)
-            FanCover(coverOf(2), size, x, (h - size) / 2, Ui.radiusSm, 28.dp, "music_note", colors.surfaceAlpha(0.38f))
+            FanCover(
+                coverOf(2), size, backX, (h - size) / 2, Ui.radiusSm, 28.dp, "music_note",
+                colors.surfaceAlpha(0.38f),
+                Modifier.graphicsLayer { translationX = -(cover * (spreadState.value * 0.08f)).toPx() },
+            )
         }
         if (songCount > 1) {
             val size = (cover.value * 0.87f).roundToInt().dp
-            val x = frontX - cover * 0.33f - cover * (spread * 0.04f)
-            FanCover(coverOf(1), size, x, (h - size) / 2, Ui.radiusMd, 30.dp, "music_note", colors.surfaceAlpha(0.2f))
+            FanCover(
+                coverOf(1), size, frontX - cover * 0.33f, (h - size) / 2, Ui.radiusMd, 30.dp, "music_note",
+                colors.surfaceAlpha(0.2f),
+                Modifier.graphicsLayer { translationX = -(cover * (spreadState.value * 0.04f)).toPx() },
+            )
         }
         FanCover(coverOf(0), cover, frontX, (h - cover) / 2, Ui.radiusMd, 40.dp, "today", null)
 
@@ -173,9 +179,11 @@ private fun FanCover(
     iconSize: Dp,
     icon: String,
     veil: androidx.compose.ui.graphics.Color?,
+    shiftModifier: Modifier = Modifier,
 ) {
-    Box(Modifier.offset(x, y).size(size)) {
+    val veilShape = remember(radius) { RoundedCornerShape(radius) }
+    Box(Modifier.offset(x, y).then(shiftModifier).size(size)) {
         CoverImage(source, Modifier.fillMaxSize(), radius = radius, icon = icon, iconSize = iconSize)
-        if (veil != null) Box(Modifier.fillMaxSize().background(veil, RoundedCornerShape(radius)))
+        if (veil != null) Box(Modifier.fillMaxSize().background(veil, veilShape))
     }
 }

@@ -41,6 +41,7 @@ import dev.t1m3.qplayer.app.components.collectDerived
 import dev.t1m3.qplayer.app.components.rememberVirtualListState
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
+import dev.t1m3.qplayer.app.dialogs.DialogTextField
 import dev.t1m3.qplayer.app.dialogs.MiuixDialog
 import dev.t1m3.qplayer.app.pages.detail.FilterField
 import dev.t1m3.qplayer.app.pages.detail.NoMatchesText
@@ -63,6 +64,8 @@ fun QueuePage(host: PageHost, modifier: Modifier = Modifier) {
     val trackCount = queue.size
     val empty = trackCount == 0
     var clearOpen by remember { mutableStateOf(false) }
+    var saveDialogOpen by remember { mutableStateOf(false) }
+    var savePlaylistName by remember { mutableStateOf("") }
     var filterText by remember { mutableStateOf("") }
     var pendingScrollIndex by remember { mutableStateOf(-1) }
     val listState = rememberVirtualListState()
@@ -98,9 +101,9 @@ fun QueuePage(host: PageHost, modifier: Modifier = Modifier) {
         val gutter = Ui.gutter(width)
         val listInset = max(0.dp, gutter - 12.dp)
         val compact = width < Ui.compactMax
-        val blockHeight = if (compact) 76.dp else 88.dp
+        val stackHeaderActions = width < 520.dp
+        val blockHeight = if (stackHeaderActions) 114.dp else if (compact) 76.dp else 88.dp
         val headerHeight = if (empty) 0.dp else blockHeight + 76.dp
-        val contentY = with(density) { listState.contentY.toDp() }
 
         // Grab handle; tapping it (with a 10 dp margin) closes, like the scrim.
         Box(
@@ -124,24 +127,37 @@ fun QueuePage(host: PageHost, modifier: Modifier = Modifier) {
                     var titleHeight by remember { mutableStateOf(0.dp) }
                     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
                         Box(Modifier.fillMaxWidth().height(blockHeight)) {
-                            Row(Modifier.fillMaxWidth()) {
-                                Column(Modifier.weight(1f).padding(end = Ui.space3)) {
-                                    BasicText(
-                                        bridge.text("nav.queue"),
-                                        modifier = Modifier.onSizeChanged { with(density) { titleHeight = it.height.toDp() } },
-                                        style = uiText(if (compact) Ui.textTitle1 else Ui.textDisplay, bold = true, color = colors.textPrimary),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                            val actionRow: @Composable (Modifier) -> Unit = { rowModifier ->
+                                Row(rowModifier, verticalAlignment = Alignment.CenterVertically) {
+                                    GlyphIconButton(
+                                        "playlist_add",
+                                        onClick = {
+                                            savePlaylistName = bridge.text("queue.saveDefaultName")
+                                            saveDialogOpen = true
+                                        },
+                                        type = IconButtonType.Standard,
+                                        width = Ui.iconButton,
+                                        height = Ui.iconButton,
                                     )
-                                    Spacer(Modifier.height(2.dp))
-                                    BasicText(
-                                        bridge.text("common.songCount", trackCount),
-                                        style = uiText(Ui.textCallout, color = colors.textSecondary),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                Row(Modifier.offset(y = max(0.dp, (titleHeight - Ui.iconButton) / 2))) {
+                                    if (trackCount > 1) {
+                                        Spacer(Modifier.width(4.dp))
+                                        GlyphIconButton(
+                                            "filter_list",
+                                            onClick = { bridge.playback.deduplicateQueue() },
+                                            type = IconButtonType.Standard,
+                                            width = Ui.iconButton,
+                                            height = Ui.iconButton,
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        GlyphIconButton(
+                                            "shuffle",
+                                            onClick = { bridge.playback.shuffleQueue() },
+                                            type = IconButtonType.Standard,
+                                            width = Ui.iconButton,
+                                            height = Ui.iconButton,
+                                        )
+                                    }
+                                    Spacer(Modifier.width(4.dp))
                                     GlyphIconButton(
                                         "delete_sweep",
                                         onClick = { clearOpen = true },
@@ -172,6 +188,45 @@ fun QueuePage(host: PageHost, modifier: Modifier = Modifier) {
                                     )
                                 }
                             }
+                            if (stackHeaderActions) {
+                                Column(Modifier.fillMaxWidth()) {
+                                    BasicText(
+                                        bridge.text("nav.queue"),
+                                        style = uiText(Ui.textTitle1, bold = true, color = colors.textPrimary),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    BasicText(
+                                        bridge.text("common.songCount", trackCount),
+                                        style = uiText(Ui.textCallout, color = colors.textSecondary),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    actionRow(Modifier.fillMaxWidth())
+                                }
+                            } else {
+                                Row(Modifier.fillMaxWidth()) {
+                                    Column(Modifier.weight(1f).padding(end = Ui.space3)) {
+                                        BasicText(
+                                            bridge.text("nav.queue"),
+                                            modifier = Modifier.onSizeChanged { with(density) { titleHeight = it.height.toDp() } },
+                                            style = uiText(if (compact) Ui.textTitle1 else Ui.textDisplay, bold = true, color = colors.textPrimary),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Spacer(Modifier.height(2.dp))
+                                        BasicText(
+                                            bridge.text("common.songCount", trackCount),
+                                            style = uiText(Ui.textCallout, color = colors.textSecondary),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    actionRow(Modifier.offset(y = max(0.dp, (titleHeight - Ui.iconButton) / 2)))
+                                }
+                            }
                         }
                         Spacer(Modifier.height(8.dp))
                         FilterField(
@@ -198,10 +253,12 @@ fun QueuePage(host: PageHost, modifier: Modifier = Modifier) {
         )
 
         if (!empty && query.isNotEmpty() && filteredSongs.isEmpty()) {
+            val topBasePx = with(density) { (HandleHeight + headerHeight + 24.dp).roundToPx() }
+            val gutterPx = with(density) { gutter.roundToPx() }
             NoMatchesText(
                 bridge,
                 Modifier
-                    .offset(gutter, HandleHeight + headerHeight - contentY + 24.dp)
+                    .offset { androidx.compose.ui.unit.IntOffset(gutterPx, topBasePx - listState.contentY.toInt()) }
                     .width(width - gutter * 2),
             )
         }
@@ -227,4 +284,28 @@ fun QueuePage(host: PageHost, modifier: Modifier = Modifier) {
         rejectText = bridge.text("common.cancel"),
         onAccept = { bridge.playback.clearQueue() },
     )
+
+    MiuixDialog(
+        show = saveDialogOpen,
+        onDismissRequest = { saveDialogOpen = false },
+        icon = "playlist_add",
+        title = bridge.text("queue.saveDialog.title"),
+        acceptText = bridge.text("queue.saveAsPlaylist"),
+        rejectText = bridge.text("common.cancel"),
+        onAccept = {
+            bridge.playback.saveQueueAsLocalPlaylist(savePlaylistName)
+            saveDialogOpen = false
+        },
+    ) {
+        DialogTextField(
+            value = savePlaylistName,
+            onValueChange = { savePlaylistName = it },
+            label = bridge.text("queue.saveDialog.placeholder"),
+            leadingIcon = "playlist_add",
+            onAccepted = {
+                bridge.playback.saveQueueAsLocalPlaylist(savePlaylistName)
+                saveDialogOpen = false
+            },
+        )
+    }
 }

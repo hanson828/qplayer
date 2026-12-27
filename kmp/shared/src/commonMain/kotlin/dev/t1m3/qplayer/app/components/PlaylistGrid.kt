@@ -61,6 +61,7 @@ fun PlaylistGrid(
     reorderable: Boolean = false,
     onDelete: (PlaylistItem) -> Unit = {},
     onUnsubscribe: (PlaylistItem) -> Unit = {},
+    onHide: ((PlaylistItem) -> Unit)? = null,
     onMove: (from: Int, to: Int) -> Unit = { _, _ -> },
     onReorderCommitted: () -> Unit = {},
 ) {
@@ -155,16 +156,20 @@ fun PlaylistGrid(
             verticalArrangement = Arrangement.spacedBy(gap),
             userScrollEnabled = !reorder.active,
         ) {
-            items(rows, contentType = { "cardRow" }) { row ->
+            items(
+                rows,
+                key = { row -> playlists.getOrNull(row * cols)?.id ?: "row$row" },
+                contentType = { "cardRow" },
+            ) { row ->
                 Box(Modifier.fillMaxWidth().height(cardH)) {
                     for (col in 0 until cols) {
                         val index = row * cols + col
                         if (index >= count) break
                         val playlist = playlists[index]
-                        val active = reorder.active
-                        val eff = reorder.effectiveIndex(index)
-                        val dx = reorderShift(if (active) indexToX(eff) - indexToX(index) else 0f, active)
-                        val dy = reorderShift(if (active) indexToY(eff) - indexToY(index) else 0f, active)
+                        val active = reorderable && reorder.active
+                        val eff = if (active) reorder.effectiveIndex(index) else index
+                        val dx = if (active) reorderShift(indexToX(eff) - indexToX(index), true) else null
+                        val dy = if (active) reorderShift(indexToY(eff) - indexToY(index), true) else null
                         val deferMs = remember {
                             val first = (state.lazyListState.firstVisibleItemIndex - 1).coerceAtLeast(0) * cols
                             ((index - first).coerceAtLeast(0) * 24).coerceAtMost(480)
@@ -177,12 +182,13 @@ fun PlaylistGrid(
                             modifier = Modifier
                                 .offset(sidePad + (tile + gap) * col, 0.dp)
                                 .graphicsLayer {
-                                    translationX = if (reorder.active) dx.value else 0f
-                                    translationY = if (reorder.active) dy.value else 0f
+                                    translationX = dx?.value ?: 0f
+                                    translationY = dy?.value ?: 0f
                                     alpha = if (reorder.dragFrom == index) 0f else 1f
                                 },
                             onDelete = { onDelete(playlist) },
                             onUnsubscribe = { onUnsubscribe(playlist) },
+                            onHide = onHide?.let { handler -> { handler(playlist) } },
                             coverDeferMs = deferMs,
                             showOverflow = reorderable,
                             reorderable = reorderable,

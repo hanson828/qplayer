@@ -41,8 +41,9 @@ fun AlbumCard(
     val titleStyle = uiText(metrics.titleSize, color = colors.textPrimary)
     val subtitleStyle = uiText(metrics.subtitleSize, color = colors.textSecondary)
     val titleLines = cardTitleLines(metrics, titleStyle, subtitleStyle)
+    val desktop = remember(bridge) { bridge.system.state.value.isDesktop }
     val source = remember { MutableInteractionSource() }
-    val hovered by source.collectIsHoveredAsState()
+    val hovered = if (desktop) source.collectIsHoveredAsState().value else false
     val caption = subtitle.ifEmpty {
         if (album.trackCount > 0) bridge.text("common.songCountShort", album.trackCount) else ""
     }
@@ -50,7 +51,7 @@ fun AlbumCard(
         modifier
             .size(tile, metrics.cardHeight)
             .hyperPressScale(source, pressedScale = 0.96f)
-            .cardWash(hovered),
+            .cardWash(hovered, enabled = desktop),
     ) {
         Column(Modifier.matchParentSize()) {
             CoverImage(
@@ -66,7 +67,7 @@ fun AlbumCard(
             Spacer(Modifier.height(2.dp))
             BasicText(caption, Modifier.fillMaxWidth(), style = subtitleStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        val shape = RoundedCornerShape(Ui.radiusMd)
+        val shape = remember { RoundedCornerShape(Ui.radiusMd) }
         Box(
             Modifier
                 .matchParentSize()

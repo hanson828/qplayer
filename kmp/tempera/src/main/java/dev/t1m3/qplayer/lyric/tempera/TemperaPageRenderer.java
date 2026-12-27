@@ -31,6 +31,15 @@ public final class TemperaPageRenderer {
     private float width;
     private float height;
     private TemperaPalette.Palette palette;
+    private int paperArgb;
+    private int blockAArgb;
+    private int blockBArgb;
+    private int accentArgb;
+    private int tone3Argb;
+    private TemperaTypes.Shot cachedFirstShot;
+    private TemperaTypes.Shot cachedLastShot;
+    private float cachedFirstHandoff;
+    private float cachedLastHandoff = 0.4f;
 
     private final TreeMap<Integer, TemperaScene> sceneCache = new TreeMap<>();
     private int activeParagraphIndex = -1;
@@ -41,6 +50,8 @@ public final class TemperaPageRenderer {
     private final TemperaMeasure measure;
     private final TemperaTextView textViews = new TemperaTextView();
     private final TemperaIdle idle = new TemperaIdle(textViews);
+    private final TemperaTransitions.TemperaTransitionFrame scratchTransition =
+            new TemperaTransitions.TemperaTransitionFrame();
     private final int[] vignetteColors = new int[3];
     private static final float[] VIGNETTE_STOPS = {0f, 0.52f, 1f};
     private final int[] blobColors = new int[2];
@@ -69,13 +80,14 @@ public final class TemperaPageRenderer {
         this.coverColors = coverColors == null ? new String[0] : coverColors;
         this.palette = theme == null ? null
                 : TemperaPalette.resolve(theme, tuning.colorMode, this.coverColors);
+        updateCachedPalette();
+        updateCachedShotBounds();
         clearScenes();
     }
 
     public void setTuning(TemperaTuning tuning) {
         if (tuning == null || tuning == this.tuning) return;
-        boolean rebuild = (this.tuning.colorMode != null
-                    && !this.tuning.colorMode.equals(tuning.colorMode))
+        boolean rebuild = !java.util.Objects.equals(this.tuning.colorMode, tuning.colorMode)
                 || this.tuning.textureResolution != tuning.textureResolution
                 || this.tuning.glyphSettleStretch != tuning.glyphSettleStretch
                 || this.tuning.showBlocks != tuning.showBlocks
@@ -83,12 +95,54 @@ public final class TemperaPageRenderer {
                 || this.tuning.textInversion != tuning.textInversion
                 || this.tuning.enableTransitions != tuning.enableTransitions
                 || this.tuning.wholeLineLyrics != tuning.wholeLineLyrics
-                || this.tuning.layerImagesEnabled != tuning.layerImagesEnabled;
+                || this.tuning.layerImagesEnabled != tuning.layerImagesEnabled
+                || this.tuning.layerImageFrequency != tuning.layerImageFrequency
+                || this.tuning.layerImageDepth != tuning.layerImageDepth;
         this.tuning = tuning;
         if (theme != null) {
             this.palette = TemperaPalette.resolve(theme, tuning.colorMode, coverColors);
+            updateCachedPalette();
         }
         if (rebuild) clearScenes();
+    }
+
+    private void updateCachedPalette() {
+        if (palette == null) {
+            paperArgb = 0xFFFFFFFF;
+            blockAArgb = 0xFFFFFFFF;
+            blockBArgb = 0xFFFFFFFF;
+            accentArgb = 0xFFFFFFFF;
+            tone3Argb = 0xFFFFFFFF;
+            return;
+        }
+        paperArgb = TemperaColor.withAlpha(palette.paper, 1f);
+        blockAArgb = TemperaColor.withAlpha(palette.blockA, 1f);
+        blockBArgb = TemperaColor.withAlpha(palette.blockB, 1f);
+        accentArgb = TemperaColor.withAlpha(palette.accent, 1f);
+        tone3Argb = TemperaColor.withAlpha(palette.tone3, 1f);
+    }
+
+    private void updateCachedShotBounds() {
+        cachedFirstShot = null;
+        cachedLastShot = null;
+        cachedFirstHandoff = 0.4f;
+        cachedLastHandoff = 0.4f;
+        if (program == null || program.paragraphs == null || program.paragraphs.isEmpty()) return;
+        for (TemperaTypes.Paragraph paragraph : program.paragraphs) {
+            if (paragraph.shots != null && !paragraph.shots.isEmpty()) {
+                cachedFirstShot = paragraph.shots.get(0);
+                cachedFirstHandoff = shotHandoff(cachedFirstShot);
+                break;
+            }
+        }
+        for (int index = program.paragraphs.size() - 1; index >= 0; index -= 1) {
+            TemperaTypes.Paragraph paragraph = program.paragraphs.get(index);
+            if (paragraph.shots != null && !paragraph.shots.isEmpty()) {
+                cachedLastShot = paragraph.shots.get(paragraph.shots.size() - 1);
+                cachedLastHandoff = shotHandoff(cachedLastShot);
+                break;
+            }
+        }
     }
 
     public void setLyricsFontScale(float scale) {
@@ -124,14 +178,13 @@ public final class TemperaPageRenderer {
 
 
     private void pruneScenes(int index) {
-        List<Integer> drop = new ArrayList<>();
-        for (int key : sceneCache.keySet()) {
-            if (Math.abs(key - index) > 1) drop.add(key);
-        }
-        for (int key : drop) {
-            TemperaScene scene = sceneCache.remove(key);
-            if (scene != null) {
-                scene.dispose();
+        java.util.Iterator<Map.Entry<Integer, TemperaScene>> it = sceneCache.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<Integer, TemperaScene> entry = it.next();
+            if (Math.abs(entry.getKey() - index) > 1) {
+                TemperaScene scene = entry.getValue();
+                it.remove();
+                if (scene != null) scene.dispose();
             }
         }
     }
@@ -184,7 +237,7 @@ public final class TemperaPageRenderer {
         canvas.scale(uiScale, uiScale);
         // 满屏纸色底：构图自带纸色洗底，但关掉色块层或还没进场时也要有一层不透明底，
         // 否则会透出下面的宿主场景（甚至是一块黑板）。
-        canvas.drawRect(0f, 0f, w, h, TemperaColor.withAlpha(palette.paper, 1f), 1f);
+        canvas.drawRect(0f, 0f, w, h, paperArgb, 1f);
         if (tuning.fluidBackdrop) {
             drawFluidBackdrop(canvas, w, h, time);
         }
@@ -197,14 +250,17 @@ public final class TemperaPageRenderer {
             return;
         }
 
-        TemperaTypes.Shot first = firstShot();
+        TemperaTypes.Shot first = cachedFirstShot;
+        TemperaTypes.Shot last = cachedLastShot;
         float introAlpha = first == null ? 1f : TemperaMotionEasing.easeInOut(
-                TemperaMotionEasing.clamp01((time - first.startTime) / shotHandoff(first)));
+                TemperaMotionEasing.clamp01((time - first.startTime) / cachedFirstHandoff));
+        float outroAlpha = last == null ? 1f : 1f - TemperaMotionEasing.easeInOut(
+                TemperaMotionEasing.clamp01((time - last.endTime) / cachedLastHandoff));
+        float bookendAlpha = introAlpha * outroAlpha;
         if (showIdleCard(time)) {
-            float cardAlpha = first != null && time < first.startTime + shotHandoff(first)
-                    ? 1f - introAlpha : 1f;
-            // Sparse scenes do not cover the whole title card. Fade it out too,
-            // so its text cannot disappear abruptly at the end of the handoff.
+            float cardAlpha = 1f - bookendAlpha;
+            // Sparse scenes do not cover the whole title card. Fade it in/out
+            // smoothly at both ends so neither text nor scene pops abruptly.
             int cardSave = cardAlpha >= 0.999f ? canvas.save() : canvas.saveAlpha(0f, 0f, w, h, cardAlpha);
             idle.paint(canvas, palette, w, h, time, title, artist, tuning.textInversion);
             canvas.restoreToCount(cardSave);
@@ -229,6 +285,10 @@ public final class TemperaPageRenderer {
         TemperaTypes.Transition outgoing = program.paragraphs.get(paragraphIndex).transitionOut;
         boolean preRoll = transitionsEnabled && outgoing != null
                 && !"block-wipe".equals(outgoing.kind) && time >= outgoing.startTime;
+        if (preRoll && paragraphIndex + 1 < program.paragraphs.size()
+                && !sceneCache.containsKey(paragraphIndex + 1)) {
+            ensureScene(paragraphIndex + 1);
+        }
         float motion = tuning.glyphMotion * animationScale();
 
         for (Map.Entry<Integer, TemperaScene> entry : sceneCache.entrySet()) {
@@ -238,8 +298,9 @@ public final class TemperaPageRenderer {
             boolean isIncoming = preRoll && index == paragraphIndex + 1;
             // The paragraph lookup returns index 0 even before the song's first
             // lyric. Keep its frozen opening pose off the animated title card,
-            // then fade the whole scene in during the first shot's handoff.
-            boolean visible = (isActive || isIncoming) && introAlpha > 0f;
+            // then fade the whole scene in during the first shot's handoff (and
+            // symmetrically out during the outro handoff).
+            boolean visible = (isActive || isIncoming) && bookendAlpha > 0.001f;
             scene.visible = visible;
             // 到达的场景必须叠在它替换的那个之上；缓存的插入顺序说明不了段落顺序。
             scene.zIndex = index;
@@ -262,16 +323,17 @@ public final class TemperaPageRenderer {
                     && time <= scene.paragraph.startTime + enterDuration;
             TemperaTransitions.TemperaTransitionFrame transition;
             if (isIncoming && outgoing != null) {
-                transition = TemperaTransitions.resolveTemperaEnterTransitionFrame(
+                transition = TemperaTransitions.resolveTemperaEnterTransitionFrameInto(
                         outgoing.kind, time - outgoing.startTime,
-                        Math.max(0.001, outgoing.endTime - outgoing.startTime), true, flowAngle(scene));
+                        Math.max(0.001, outgoing.endTime - outgoing.startTime), true, flowAngle(scene),
+                        scratchTransition);
             } else if (entering && previousTransition != null) {
-                transition = TemperaTransitions.resolveTemperaEnterTransitionFrame(
+                transition = TemperaTransitions.resolveTemperaEnterTransitionFrameInto(
                         previousTransition.kind, time - scene.paragraph.startTime,
-                        enterDuration, true, flowAngle(scene));
+                        enterDuration, true, flowAngle(scene), scratchTransition);
             } else {
-                transition = TemperaTransitions.resolveTemperaExitTransitionFrame(
-                        scene.paragraph, time, transitionsEnabled);
+                transition = TemperaTransitions.resolveTemperaExitTransitionFrameInto(
+                        scene.paragraph, time, transitionsEnabled, scratchTransition);
             }
 
             // 严格确定这个场景里唯一的活动镜头，避免场景内的残留。
@@ -301,11 +363,11 @@ public final class TemperaPageRenderer {
             scene.sceneY = h / 2f + transition.y * h;
             scene.sceneScale = transition.scale;
             scene.sceneRotation = transition.rotation;
-            scene.sceneAlpha = transition.alpha * introAlpha;
+            scene.sceneAlpha = transition.alpha * bookendAlpha;
             scene.paint(canvas, time, tuning, tuning.textInversion);
 
             if (transition.wipe > 0.001f && transition.wipe < 1.999f) {
-                drawWipe(canvas, transition.wipe, transition.wipeAngle, w, h, palette.tone3);
+                drawWipe(canvas, transition.wipe, transition.wipeAngle, w, h, tone3Argb);
             }
         }
 
@@ -324,29 +386,8 @@ public final class TemperaPageRenderer {
      * 出现空帧。
      */
     private boolean showIdleCard(double time) {
-        TemperaTypes.Shot first = firstShot();
-        if (first != null && time < first.startTime + shotHandoff(first)) return true;
-        TemperaTypes.Shot last = lastShot();
-        return last != null && time > last.endTime;
-    }
-
-    private TemperaTypes.Shot firstShot() {
-        for (TemperaTypes.Paragraph paragraph : program.paragraphs) {
-            if (paragraph.shots != null && !paragraph.shots.isEmpty()) {
-                return paragraph.shots.get(0);
-            }
-        }
-        return null;
-    }
-
-    private TemperaTypes.Shot lastShot() {
-        for (int index = program.paragraphs.size() - 1; index >= 0; index -= 1) {
-            TemperaTypes.Paragraph paragraph = program.paragraphs.get(index);
-            if (paragraph.shots != null && !paragraph.shots.isEmpty()) {
-                return paragraph.shots.get(paragraph.shots.size() - 1);
-            }
-        }
-        return null;
+        if (cachedFirstShot != null && time < cachedFirstShot.startTime + cachedFirstHandoff) return true;
+        return cachedLastShot != null && time > cachedLastShot.endTime;
     }
 
     /** 一个镜头的交接时长；与 {@link TemperaScene#updateShots} 用同一条公式。 */
@@ -360,18 +401,13 @@ public final class TemperaPageRenderer {
         return scene.paragraph.shots.get(0).flowAngle;
     }
 
-    private float resolveShotHandoff(TemperaScene.ShotView view) {
-        return (float) TemperaMotionEasing.resolveShotPacedDuration(
-                view.shot.endTime - view.shot.startTime, 0.3, 0.4, 1.1);
-    }
-
     private float resolveShotExit(TemperaScene.ShotView view, double time) {
         return TemperaMotionEasing.clamp01(
-                (float) ((time - view.shot.endTime) / resolveShotHandoff(view)));
+                (float) ((time - view.shot.endTime) / view.handoff));
     }
 
     /** 沿 {@code angle} 滑过一块满屏的块；{@code travel} 跑 0..2，1 时恰好完全覆盖。 */
-    private void drawWipe(TemperaGraphics canvas, float travel, float angle, float w, float h, String color) {
+    private void drawWipe(TemperaGraphics canvas, float travel, float angle, float w, float h, int colorArgb) {
         if (travel <= 0.001f || travel >= 1.999f) return;
         // 在一个按屏幕对角线放大的旋转局部系里绘制，于是任何角度都满幅。
         if (wipePath == null) {
@@ -391,7 +427,7 @@ public final class TemperaPageRenderer {
         canvas.translate(w / 2f, h / 2f);
         canvas.rotate((float) Math.toDegrees(angle));
         canvas.translate(start, 0f);
-        canvas.drawPath(wipePath, TemperaColor.withAlpha(color, 1f), 1f, 0f, null);
+        canvas.drawPath(wipePath, colorArgb, 1f, 0f, null);
         canvas.restoreToCount(save);
     }
 
@@ -406,7 +442,7 @@ public final class TemperaPageRenderer {
         float strength = Math.min(1f, Math.max(0f, amount));
         float breath = 1f + 0.035f * (float) Math.sin(frameTime * 0.5);
         float radius = (float) Math.hypot(w, h) * 0.62f * breath;
-        vignetteColors[2] = TemperaColor.withAlpha("#000000", strength);
+        vignetteColors[2] = Math.round(strength * 255f) << 24;
         canvas.drawRadial(w, h, w / 2f, h / 2f, radius, vignetteColors, VIGNETTE_STOPS, 1f);
     }
 
@@ -417,21 +453,21 @@ public final class TemperaPageRenderer {
      */
     private void drawFluidBackdrop(TemperaGraphics canvas, float w, float h, double time) {
         if (palette == null) return;
-        drawBlob(canvas, w, h, time, 0.013, 0.30, 0.34, palette.blockA, 0.22f, 0);
-        drawBlob(canvas, w, h, time, 0.011, 0.72, 0.66, palette.blockB, 0.18f, 1);
-        drawBlob(canvas, w, h, time, 0.009, 0.50, 0.50, palette.accent, 0.14f, 2);
+        drawBlob(canvas, w, h, time, 0.013, 0.30, 0.34, blockAArgb, 0.22f, 0);
+        drawBlob(canvas, w, h, time, 0.011, 0.72, 0.66, blockBArgb, 0.18f, 1);
+        drawBlob(canvas, w, h, time, 0.009, 0.50, 0.50, accentArgb, 0.14f, 2);
     }
 
     /** 一团软色斑：圆心漂移 + 半径呼吸，从纯色渐隐到透明。 */
     private void drawBlob(TemperaGraphics canvas, float w, float h, double time,
-                          double freq, double cx0, double cy0, String color,
+                          double freq, double cx0, double cy0, int colorArgb,
                           float alpha, int phase) {
         double tau = time * Math.PI * 2.0 * freq;
         float cx = (float) (w * (cx0 + Math.sin(tau + phase) * 0.20));
         float cy = (float) (h * (cy0 + Math.cos(tau * 1.3 + phase * 1.7) * 0.18));
         float r = (float) (Math.max(w, h) * (0.44 + Math.sin(tau * 0.7 + phase) * 0.07));
         if (r < 1f) return;
-        blobColors[0] = TemperaColor.withAlpha(color, 1f);
+        blobColors[0] = colorArgb;
         canvas.drawRadial(w, h, cx, cy, r, blobColors, BLOB_STOPS, alpha);
     }
 }

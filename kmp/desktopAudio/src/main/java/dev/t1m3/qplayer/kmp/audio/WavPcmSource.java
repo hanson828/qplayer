@@ -16,17 +16,24 @@ final class WavPcmSource implements PcmSource {
     private final long dataStart;
     private final long dataLen;
     private final int inFrame;        // bytes per input frame
+    private long dataOffset;
     private byte[] in = new byte[0];
 
     @Override public boolean hasBuffered(int n) {
-        return src.position() - dataStart >= dataLen || src.hasBuffered(n);
+        if (dataOffset >= dataLen) return true;
+        int outFrame = channels * 2;
+        long needed = ((long) n * inFrame + outFrame - 1) / outFrame;
+        long remaining = dataLen - dataOffset;
+        int check = (int) Math.min(Math.max(1L, needed), Math.min(remaining, Integer.MAX_VALUE));
+        return src.hasBuffered(check);
     }
 
     WavPcmSource(SeekableByteSource src) throws IOException {
         this.src = src;
         // RIFF header: "RIFF" <size> "WAVE", then a sequence of <id><size><body>.
         byte[] h = readAt(0, 12);
-        if (h[8] != 'W' || h[9] != 'A' || h[10] != 'V' || h[11] != 'E') {
+        if (h.length < 12 || h[0] != 'R' || h[1] != 'I' || h[2] != 'F' || h[3] != 'F'
+                || h[8] != 'W' || h[9] != 'A' || h[10] != 'V' || h[11] != 'E') {
             throw new IOException("not a WAVE file");
         }
         int sr = 0, ch = 0, bps = 0, fmt = 0;
@@ -40,7 +47,9 @@ final class WavPcmSource implements PcmSource {
             long sz = u32(ch8, 4);
             long body = off + 8;
             if ("fmt ".equals(id)) {
+                if (sz < 16) throw new IOException("malformed WAVE fmt chunk");
                 byte[] f = readAt(body, (int) Math.min(sz, 40));
+                if (f.length < 16) throw new IOException("truncated WAVE fmt chunk");
                 fmt = u16(f, 0);
                 ch = u16(f, 2);
                 sr = (int) u32(f, 4);
@@ -55,14 +64,14 @@ final class WavPcmSource implements PcmSource {
         if (dStart < 0 || sr <= 0 || ch <= 0 || bps <= 0) {
             throw new IOException("malformed WAVE (fmt/data missing)");
         }
-        if (fmt != 1 || ch > 2) {
+        if (fmt != 1 || ch > 2 || !(bps == 8 || bps == 16 || bps == 24 || bps == 32)) {
             throw new IOException("unsupported WAVE: format=" + fmt + " channels=" + ch + " bits=" + bps);
         }
         this.sampleRate = sr;
         this.channels = ch;
         this.bits = bps;
         this.dataStart = dStart;
-        this.dataLen = (fileSize > 0) ? Math.min(dLen, fileSize - dStart) : dLen;
+        this.dataLen = (fileSize > 0) ? Math.max(0L, Math.min(dLen, fileSize - dStart)) : dLen;
         this.inFrame = ch * (bps / 8);
         src.seek(dataStart);
     }
@@ -81,10 +90,22 @@ final class WavPcmSource implements PcmSource {
     public int read(byte[] dst, int off, int len) throws IOException {
         int outFrames = len / (channels * 2);
         if (outFrames <= 0) return 0;
-        long consumed = src.position() - dataStart;
-        long remainBytes = dataLen - consumed;
+        long remainBytes = dataLen - dataOffset;
         if (remainBytes <= 0) return -1;
         int wantInBytes = (int) Math.min((long) outFrames * inFrame, remainBytes);
+        // Fast path for native 16-bit LE PCM: stream straight into dst with zero intermediate copy.
+        if (bits == 16) {
+            int got = 0;
+            while (got < wantInBytes) {
+                int n = src.read(dst, off + got, wantInBytes - got);
+                if (n < 0) break;
+                got += n;
+            }
+            dataOffset += got;
+            int frames = got / inFrame;
+            if (frames <= 0) return -1;
+            return frames * inFrame;
+        }
         if (in.length < wantInBytes) in = new byte[wantInBytes];
         int got = 0;
         while (got < wantInBytes) {
@@ -92,6 +113,7 @@ final class WavPcmSource implements PcmSource {
             if (n < 0) break;
             got += n;
         }
+        dataOffset += got;
         int frames = got / inFrame;
         if (frames <= 0) return -1;
         int bytesPerSample = bits / 8;
@@ -103,7 +125,6 @@ final class WavPcmSource implements PcmSource {
                 short v;
                 switch (bits) {
                     case 8:  v = (short) (((in[s] & 0xff) - 128) << 8); break;
-                    case 16: v = (short) ((in[s] & 0xff) | (in[s + 1] << 8)); break;
                     case 24: v = (short) ((in[s + 1] & 0xff) | (in[s + 2] << 8)); break;
                     default: v = (short) ((in[s + 2] & 0xff) | (in[s + 3] << 8)); break; // 32
                 }
@@ -121,6 +142,7 @@ final class WavPcmSource implements PcmSource {
         if (byteOff < 0) byteOff = 0;
         if (byteOff > dataLen) byteOff = dataLen - (dataLen % inFrame);
         src.seek(dataStart + byteOff);
+        dataOffset = byteOff;
         return (byteOff / inFrame) * 1000L / sampleRate;
     }
 

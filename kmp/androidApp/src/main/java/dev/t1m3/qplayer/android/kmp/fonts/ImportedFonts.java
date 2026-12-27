@@ -28,8 +28,8 @@ final class ImportedFonts {
      *  deliberately generous; it only exists to stop an obviously wrong file. */
     private static final long MAX_BYTES = 64L * 1024L * 1024L;
 
-    private FontTable table = new FontTable();
-    private boolean loaded;
+    private volatile FontTable table = new FontTable();
+    private volatile boolean loaded;
 
     /** Read whatever is already in the font directory. Cheap — a user imports a
      *  handful of files, not a system font set — so it runs inline. */
@@ -74,10 +74,10 @@ final class ImportedFonts {
         try {
             Path dir = AppDirs.fontsDir();
             Files.createDirectories(dir);
-            Path target = dir.resolve(fileName(face.family, suggestedName));
+            Path target = dir.resolve(fileName(face.family, face.weight, suggestedName));
             Files.write(target, bytes);
             ensureLoaded();
-            table.add(target.toFile(), face);
+            table = table.copyWith(target.toFile(), face);
             Logger.info("imported font {} ({} KiB) as {}", face.family, bytes.length / 1024,
                     target.getFileName());
             return face.family;
@@ -87,18 +87,29 @@ final class ImportedFonts {
         }
     }
 
-    /** A stable, filesystem-safe name: the family plus the original extension,
-     *  so re-importing the same font overwrites rather than accumulates. */
-    private static String fileName(String family, String suggestedName) {
+    /** A stable, filesystem-safe name distinguishing both CJK families (via hash)
+     *  and multiple weights of the same family, so re-importing the same face overwrites
+     *  while distinct weights/CJK families never clobber one another. */
+    private static String fileName(String family, int weight, String suggestedName) {
         StringBuilder safe = new StringBuilder();
-        for (int i = 0; i < family.length() && safe.length() < 48; i++) {
+        for (int i = 0; i < family.length() && safe.length() < 36; i++) {
             char c = family.charAt(i);
             boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
                     || (c >= '0' && c <= '9') || c == '-' || c == '_';
-            safe.append(ok ? c : '_');
+            if (ok) safe.append(c);
         }
         if (safe.length() == 0) safe.append("font");
-        return safe + "." + extensionOf(suggestedName);
+        return safe + "-" + weight + "-" + familyHashHex(family) + "." + extensionOf(suggestedName);
+    }
+
+    private static String familyHashHex(String family) {
+        String normalized = family.toLowerCase(Locale.ROOT);
+        long h = 0xcbf29ce484222325L;
+        for (int i = 0; i < normalized.length(); i++) {
+            h ^= normalized.charAt(i);
+            h *= 0x100000001b3L;
+        }
+        return String.format(Locale.ROOT, "%08x", (int) (h ^ (h >>> 32)));
     }
 
     private static String extensionOf(String suggestedName) {
@@ -115,8 +126,13 @@ final class ImportedFonts {
     }
 
     /** Returns already-loaded imported families without parsing disk files on startup. */
-    synchronized String[] familiesIfLoaded() {
+    String[] familiesIfLoaded() {
         return loaded ? table.families() : new String[0];
+    }
+
+    /** Lock-free lookup against already-loaded imported fonts; never blocks UI Frame 1 on I/O. */
+    File fileIfLoaded(String family, int weight) {
+        return loaded ? table.nearest(family, weight) : null;
     }
 
     synchronized File file(String family, int weight) {

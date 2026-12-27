@@ -20,7 +20,9 @@ import java.security.GeneralSecurityException;
 import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Pattern;
 
 /** Namespaced encrypted secrets; callers can never address another plugin's path. */
@@ -40,6 +42,7 @@ public final class PluginCredentialVault {
     private static final int MAX_CREDENTIAL_BYTES = 1024 * 1024;
     private final Path root;
     private final CredentialCipher cipher;
+    private final Map<String, byte[]> valueCache = new HashMap<>();
     private final Object eventLock = new Object();
     private final List<CredentialEvent> pendingEvents = new ArrayList<>();
     private volatile CredentialListener listener;
@@ -69,6 +72,7 @@ public final class PluginCredentialVault {
         byte[] plaintext = envelope(pluginId, key, value);
         try {
             StorageFiles.writeCredentialBytesAtomic(target, cipher.encrypt(plaintext));
+            valueCache.put(cacheKey(pluginId, key), Arrays.copyOf(value, value.length));
             observeKeyAccess(false, newCredential);
         } catch (IOException | GeneralSecurityException error) {
             emit(CredentialEvent.KEYSTORE_READ_FAILED);
@@ -81,6 +85,9 @@ public final class PluginCredentialVault {
     public synchronized byte[] get(String pluginId, String key)
             throws IOException, GeneralSecurityException {
         Path source = path(pluginId, key);
+        String ck = cacheKey(pluginId, key);
+        byte[] cached = valueCache.get(ck);
+        if (cached != null) return Arrays.copyOf(cached, cached.length);
         if (!Files.isRegularFile(source)) return null;
         final byte[] plaintext;
         try {
@@ -96,6 +103,7 @@ public final class PluginCredentialVault {
                 Arrays.fill(value, (byte) 0);
                 throw new GeneralSecurityException("credential value is too large");
             }
+            valueCache.put(ck, Arrays.copyOf(value, value.length));
             return value;
         } finally {
             Arrays.fill(plaintext, (byte) 0);
@@ -120,6 +128,7 @@ public final class PluginCredentialVault {
                 Arrays.fill(value, (byte) 0);
                 throw new GeneralSecurityException("credential value is too large");
             }
+            valueCache.put(cacheKey(pluginId, key), Arrays.copyOf(value, value.length));
             return value;
         } finally {
             Arrays.fill(plaintext, (byte) 0);
@@ -127,7 +136,19 @@ public final class PluginCredentialVault {
     }
 
     public synchronized boolean delete(String pluginId, String key) throws IOException {
-        return Files.deleteIfExists(path(pluginId, key));
+        Path target = path(pluginId, key);
+        byte[] removed = valueCache.remove(cacheKey(pluginId, key));
+        if (removed != null) Arrays.fill(removed, (byte) 0);
+        return Files.deleteIfExists(target);
+    }
+
+    private void clearValueCache() {
+        for (byte[] entry : valueCache.values()) Arrays.fill(entry, (byte) 0);
+        valueCache.clear();
+    }
+
+    private static String cacheKey(String pluginId, String key) {
+        return pluginId + '\0' + key;
     }
 
     /** Attach after the UI exists; startup events are queued instead of lost. */
@@ -167,6 +188,7 @@ public final class PluginCredentialVault {
     /** Abandon inaccessible ciphertext and persist the explicitly weaker mode. */
     public synchronized boolean fallbackUnreadableCredentials() {
         try {
+            clearValueCache();
             cipher.forceOwnerOnlyFallback();
             clearCredentialFiles();
             fallbackNoticeSent = true;
@@ -183,6 +205,7 @@ public final class PluginCredentialVault {
     public synchronized boolean resetUnreadableCredentialsForPlatformLogin() {
         try {
             cipher.verifyPlatformProtectionAvailable();
+            clearValueCache();
             cipher.resetForPlatformProtection();
             clearCredentialFiles();
             fallbackNoticeSent = false;
@@ -195,6 +218,7 @@ public final class PluginCredentialVault {
 
     public synchronized boolean enableSystemCredentialProtection() {
         try {
+            clearValueCache();
             cipher.enablePlatformProtectionInteractively();
             fallbackNoticeSent = false;
             emit(CredentialEvent.ENCRYPTED);

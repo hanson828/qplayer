@@ -63,8 +63,7 @@ fun AlbumDetailPage(host: PageHost, modifier: Modifier = Modifier) {
         val width = maxWidth
         val showActionIcons = width >= 400.dp
         val heroHeight = heroHeaderHeight(width, album.artistName, heroMeta)
-        val progress = if (loading) 1f
-        else titleProgress(with(density) { state.contentY.toDp() }, heroTitleBottom(width, album.artistName, heroMeta))
+        val titleBottom = heroTitleBottom(width, album.artistName, heroMeta)
         val alpha = listAlpha(loading)
 
         if (alpha > 0.01f) {
@@ -132,8 +131,12 @@ fun AlbumDetailPage(host: PageHost, modifier: Modifier = Modifier) {
             RouteHeader(
                 title = album.name,
                 onBack = host::popPage,
-                titleOpacity = progress,
-                elevated = !loading && progress > 0.01f,
+                titleOpacityProvider = {
+                    if (loading) 1f else titleProgress(with(density) { state.contentY.toDp() }, titleBottom)
+                },
+                elevatedProvider = {
+                    !loading && titleProgress(with(density) { state.contentY.toDp() }, titleBottom) > 0.01f
+                },
             )
         }
     }

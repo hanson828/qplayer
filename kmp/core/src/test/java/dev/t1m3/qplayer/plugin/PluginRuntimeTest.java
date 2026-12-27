@@ -156,6 +156,92 @@ public class PluginRuntimeTest {
                 () -> PluginRuntime.start(temporary.getRoot().toPath(), manifest, noOpHost()));
     }
 
+    @Test(timeout = 5_000)
+    public void asyncPromiseResolvingToInvalidValueFailsImmediatelyWithoutDroppingMicrotasks() throws Exception {
+        Files.write(temporary.getRoot().toPath().resolve("main.js"), (
+                "module.exports = { handlers: {\n"
+                + " badAsync: function() {\n"
+                + "   return qplayer.call('storage.get', {key: 'k'}).then(function() { return { value: NaN }; });\n"
+                + " },\n"
+                + " ok: function() { return 'alive'; }\n"
+                + "} };\n").getBytes(StandardCharsets.UTF_8));
+        PluginHostApi asyncHost = (pluginId, method, arguments) ->
+                CompletableFuture.supplyAsync(() -> "ok");
+        try (PluginRuntime runtime = PluginRuntime.start(
+                temporary.getRoot().toPath(), manifest(), asyncHost)) {
+            java.util.concurrent.ExecutionException error = assertThrows(
+                    java.util.concurrent.ExecutionException.class,
+                    () -> runtime.invoke("badAsync", Collections.emptyMap()).get(2, TimeUnit.SECONDS));
+            assertEquals(PluginExecutionException.class, error.getCause().getClass());
+            assertEquals("alive", runtime.invoke("ok", Collections.emptyMap()).get(2, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test(timeout = 5_000)
+    public void closingRuntimeFailsPendingAsyncCallsImmediately() throws Exception {
+        Files.write(temporary.getRoot().toPath().resolve("main.js"), (
+                "module.exports = { handlers: {\n"
+                + " hang: function() { return qplayer.call('storage.get', {key: 'k'}); }\n"
+                + "} };\n").getBytes(StandardCharsets.UTF_8));
+        CompletableFuture<Object> never = new CompletableFuture<>();
+        PluginRuntime runtime = PluginRuntime.start(
+                temporary.getRoot().toPath(), manifest(), (pluginId, method, arguments) -> never);
+        CompletableFuture<Object> call = runtime.invoke("hang", Collections.emptyMap());
+        runtime.close();
+        java.util.concurrent.ExecutionException error = assertThrows(
+                java.util.concurrent.ExecutionException.class,
+                () -> call.get(2, TimeUnit.SECONDS));
+        assertEquals(IllegalStateException.class, error.getCause().getClass());
+    }
+
+    @Test
+    public void sparseArraysConvertHolesToNullInsteadOfLeakingNotFound() throws Exception {
+        Files.write(temporary.getRoot().toPath().resolve("main.js"), (
+                "module.exports = { handlers: {\n"
+                + " sparse: function() { var a = []; a[0] = 1; a[2] = 3; return a; }\n"
+                + "} };\n").getBytes(StandardCharsets.UTF_8));
+        try (PluginRuntime runtime = PluginRuntime.start(
+                temporary.getRoot().toPath(), manifest(), noOpHost())) {
+            java.util.List<?> list = (java.util.List<?>) runtime.invoke("sparse", Collections.emptyMap())
+                    .get(2, TimeUnit.SECONDS);
+            assertEquals(3, list.size());
+            assertEquals(1, ((Number) list.get(0)).intValue());
+            assertEquals(null, list.get(1));
+            assertEquals(3, ((Number) list.get(2)).intValue());
+        }
+    }
+
+    @Test(timeout = 5_000)
+    public void numericStringMapKeysAndAsyncPromisePermissionErrorsWork() throws Exception {
+        Files.write(temporary.getRoot().toPath().resolve("main.js"), (
+                "module.exports = { handlers: {\n"
+                + " readKeys: function(arg) { return { a: arg.m['0'], b: arg.m['12345'], c: arg.m[0] }; },\n"
+                + " asyncDenied: function() {\n"
+                + "   return qplayer.call('storage.get', {key: 'k'}).then(function() {\n"
+                + "     return qplayer.call('http.request', {});\n"
+                + "   });\n"
+                + " }\n"
+                + "} };\n").getBytes(StandardCharsets.UTF_8));
+        PluginHostApi asyncHost = (pluginId, method, arguments) ->
+                CompletableFuture.supplyAsync(() -> "ok");
+        try (PluginRuntime runtime = PluginRuntime.start(
+                temporary.getRoot().toPath(), manifest(), asyncHost)) {
+            Map<String, Object> numMap = new java.util.LinkedHashMap<>();
+            numMap.put("0", "zero");
+            numMap.put("12345", "many");
+            Map<?, ?> read = (Map<?, ?>) runtime.invoke("readKeys",
+                    Collections.<String, Object>singletonMap("m", numMap)).get(2, TimeUnit.SECONDS);
+            assertEquals("zero", read.get("a"));
+            assertEquals("many", read.get("b"));
+            assertEquals("zero", read.get("c"));
+
+            java.util.concurrent.ExecutionException error = assertThrows(
+                    java.util.concurrent.ExecutionException.class,
+                    () -> runtime.invoke("asyncDenied", Collections.emptyMap()).get(2, TimeUnit.SECONDS));
+            assertEquals(PluginExecutionException.class, error.getCause().getClass());
+        }
+    }
+
     private static PluginManifest manifest() {
         PluginManifest manifest = new PluginManifest();
         manifest.schemaVersion = 1;

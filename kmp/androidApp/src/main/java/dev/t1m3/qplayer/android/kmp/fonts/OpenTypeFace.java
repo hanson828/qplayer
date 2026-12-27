@@ -31,6 +31,8 @@ final class OpenTypeFace {
     private static final int NAME_FAMILY = 1;
     private static final int NAME_TYPOGRAPHIC_FAMILY = 16;
     private static final int WEIGHT_NORMAL = 400;
+    private static final int MAX_TABLES = 512;
+    private static final int MAX_NAME_TABLE_BYTES = 2 * 1024 * 1024;
 
     final String family;
     final int weight;
@@ -40,17 +42,94 @@ final class OpenTypeFace {
         this.weight = weight;
     }
 
-    /** @return the face, or null when the file is not a font this parser can read */
+    static OpenTypeFace of(String family, int weight) {
+        if (family == null || family.isEmpty()) return null;
+        int clamped = (weight < 1 || weight > 1000) ? WEIGHT_NORMAL : weight;
+        return new OpenTypeFace(family, clamped);
+    }
+
+    /**
+     * Reads only the SFNT header, table directory, {@code name} table, and 6-byte
+     * {@code OS/2} header via positional {@link FileChannel} reads instead of
+     * {@code channel.map()}, avoiding retaining multi-megabyte mmap VMAs for every
+     * scanned CJK system font.
+     *
+     * @return the face, or null when the file is not a font this parser can read
+     */
     static OpenTypeFace read(File file) {
         try (RandomAccessFile raf = new RandomAccessFile(file, "r");
              FileChannel channel = raf.getChannel()) {
             long size = channel.size();
             if (size < 12 || size > Integer.MAX_VALUE) return null;
-            ByteBuffer map = channel.map(FileChannel.MapMode.READ_ONLY, 0, size);
-            return parse(map);
+            ByteBuffer head = readExact(channel, 0L, (int) Math.min(16L, size));
+            if (head == null) return null;
+            long fontOffset = 0L;
+            if (head.getInt(0) == TAG_TTCF) {
+                if (head.limit() < 16 || head.getInt(8) < 1) return null;
+                fontOffset = head.getInt(12) & 0xFFFFFFFFL;
+                if (fontOffset + 12L > size) return null;
+                head = readExact(channel, fontOffset, 12);
+                if (head == null) return null;
+            }
+            int version = head.getInt(0);
+            if (version != SFNT_TRUETYPE && version != SFNT_OTTO
+                    && version != SFNT_TRUE && version != SFNT_TYP1) {
+                return null;
+            }
+            int numTables = head.getShort(4) & 0xFFFF;
+            if (numTables == 0 || numTables > MAX_TABLES) return null;
+            long dirBytes = numTables * 16L;
+            if (fontOffset + 12L + dirBytes > size) return null;
+            ByteBuffer dir = readExact(channel, fontOffset + 12L, (int) dirBytes);
+            if (dir == null) return null;
+            long nameOffset = -1L;
+            int nameLength = 0;
+            long os2Offset = -1L;
+            int os2Length = 0;
+            for (int i = 0; i < numTables; i++) {
+                int record = i * 16;
+                int tag = dir.getInt(record);
+                long offset = dir.getInt(record + 8) & 0xFFFFFFFFL;
+                long length = dir.getInt(record + 12) & 0xFFFFFFFFL;
+                if (tag == TAG_NAME) {
+                    nameOffset = offset;
+                    nameLength = length > Integer.MAX_VALUE ? -1 : (int) length;
+                } else if (tag == TAG_OS2) {
+                    os2Offset = offset;
+                    os2Length = length > Integer.MAX_VALUE ? -1 : (int) length;
+                }
+            }
+            if (nameOffset < 0L || nameLength < 6 || nameLength > MAX_NAME_TABLE_BYTES
+                    || nameOffset + nameLength > size) {
+                return null;
+            }
+            ByteBuffer nameTable = readExact(channel, nameOffset, nameLength);
+            if (nameTable == null) return null;
+            String family = familyName(nameTable, 0, nameLength);
+            if (family == null || family.isEmpty()) return null;
+            int weight = WEIGHT_NORMAL;
+            if (os2Offset >= 0L && os2Length >= 6 && os2Offset + 6L <= size) {
+                ByteBuffer os2 = readExact(channel, os2Offset, 6);
+                if (os2 != null) weight = os2.getShort(4) & 0xFFFF;
+            }
+            if (weight < 1 || weight > 1000) weight = WEIGHT_NORMAL;
+            return new OpenTypeFace(family, weight);
         } catch (IOException | RuntimeException e) {
             return null;
         }
+    }
+
+    private static ByteBuffer readExact(FileChannel channel, long position, int length) throws IOException {
+        ByteBuffer buf = ByteBuffer.allocate(length);
+        long pos = position;
+        while (buf.hasRemaining()) {
+            int n = channel.read(buf, pos);
+            if (n < 0) return null;
+            pos += n;
+        }
+        buf.flip();
+        buf.order(ByteOrder.BIG_ENDIAN);
+        return buf;
     }
 
     /** @return the face, or null when the bytes are not a font this parser can read */

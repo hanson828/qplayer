@@ -45,9 +45,9 @@ internal fun Modifier.blockPointerInputBelow(active: Boolean = true): Modifier =
 @Composable
 fun TemperaLayer(host: PageHost, motion: LyricMotion, modifier: Modifier = Modifier) {
     val bridge = host.bridge
-    val lyrics by bridge.lyrics.state.collectAsState()
+    val temperaOpen by bridge.lyrics.state.collectDerived { it.temperaOpen }
     val fading by remember(motion) { derivedStateOf { motion.temperaVisible } }
-    if (!lyrics.temperaOpen && !fading) return
+    if (!temperaOpen && !fading) return
     val playing by bridge.playback.state.collectDerived { it.playing }
     val settings by bridge.settings.state.collectAsState()
     val system by bridge.system.state.collectAsState()

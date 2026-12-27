@@ -20,7 +20,18 @@ fun SettingGroup(
     bridge: PlayerBridge,
     modifier: Modifier = Modifier,
 ) {
-    fun rowVisible(spec: SettingSpec) = spec.dependsOn.isEmpty() || settings.bool(spec.dependsOn)
+    fun rowVisible(spec: SettingSpec): Boolean {
+        val dep = spec.dependsOn
+        if (dep.isEmpty()) return true
+        val eq = dep.indexOf('=')
+        return if (eq > 0) {
+            val key = dep.substring(0, eq)
+            val expected = dep.substring(eq + 1).toIntOrNull()
+            expected != null && settings.int(key) == expected
+        } else {
+            settings.bool(dep)
+        }
+    }
     val firstVisible = group.rows.indexOfFirst { rowVisible(it) }
     if (firstVisible < 0) return
     CaptionedCard(bridge.text("settings.group." + group.id), modifier) {

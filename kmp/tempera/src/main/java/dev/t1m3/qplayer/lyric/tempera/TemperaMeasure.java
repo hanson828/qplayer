@@ -16,17 +16,23 @@ public final class TemperaMeasure {
     record TextKey(int weight, float size, String text) { }
 
     private final TemperaGraphics graphics;
-    private final Map<TextKey, Float> cache = new LinkedHashMap<>();
+    private final Map<TextKey, Float> cache = new LinkedHashMap<>(64, 0.75f, true);
 
     TemperaMeasure(TemperaGraphics graphics) {
         this.graphics = graphics;
     }
 
+    static float quantizeSize(float size) {
+        float quantized = Math.round(size * 4f) / 4f;
+        return quantized > 0f ? quantized : size;
+    }
+
     private float measureText(int weight, float size, String text) {
-        TextKey key = new TextKey(weight, size, text);
+        float qSize = quantizeSize(size);
+        TextKey key = new TextKey(weight, qSize, text);
         Float cached = cache.get(key);
         if (cached != null) return cached;
-        float width = Math.max(size * 0.08f, graphics.measure(weight, size, text));
+        float width = Math.max(qSize * 0.08f, graphics.measure(weight, qSize, text));
         if (cache.size() >= MEASURE_CACHE_LIMIT) {
             var oldest = cache.keySet().iterator();
             oldest.next();
@@ -88,7 +94,7 @@ public final class TemperaMeasure {
                     ? scaledSize * 0.3f : measureText(weight, scaledSize, text);
             rawTotal += raw[index];
         }
-        String wordText = segment.text == null ? "" : segment.text.replaceAll("\\s+$", "");
+        String wordText = segment.text == null ? "" : trimTrailingWhitespace(segment.text);
         float shaped = measureText(weight, scaledSize, wordText);
         // 按比例分摊整形差异，而不是把校正全推给某一个字素。
         float correction = rawTotal > 0f ? shaped / rawTotal : 1f;
@@ -115,5 +121,15 @@ public final class TemperaMeasure {
         unit.startTime = unit.glyphs.get(0).startTime;
         unit.endTime = unit.glyphs.get(unit.glyphs.size() - 1).endTime;
         return unit;
+    }
+
+    private static String trimTrailingWhitespace(String text) {
+        int end = text.length();
+        while (end > 0) {
+            char c = text.charAt(end - 1);
+            if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != 0x0B) break;
+            end--;
+        }
+        return end == text.length() ? text : text.substring(0, end);
     }
 }

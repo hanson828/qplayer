@@ -28,9 +28,12 @@ import dev.t1m3.qplayer.i18n.I18n;
 import dev.t1m3.qplayer.util.Logger;
 import dev.t1m3.qplayer.android.kmp.R;
 
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Foreground service that bridges {@link PlayerController} to the system media
@@ -52,7 +55,9 @@ public final class PlaybackService extends Service {
 
     public static final String ACTION_REFRESH = "dev.t1m3.qplayer.action.REFRESH";
     public static final String ACTION_TOGGLE_OVERLAY_LOCK = "dev.t1m3.qplayer.action.TOGGLE_OVERLAY_LOCK";
+    public static final String ACTION_TOGGLE_LIKE = "dev.t1m3.qplayer.action.TOGGLE_LIKE";
     private static final String CUSTOM_OVERLAY_LOCK = "TOGGLE_OVERLAY_LOCK";
+    private static final String CUSTOM_TOGGLE_LIKE = "TOGGLE_LIKE";
     private static final String CHANNEL_ID = "qplayer.playback";
     /** Package-visible so {@link QPlayerKmpApplication}'s crash handler can cancel
      *  this notification without needing a live Service instance. */
@@ -70,10 +75,22 @@ public final class PlaybackService extends Service {
     private MediaSessionCompat session;
     private final PlayerController.PlaybackListener selfListener = this::onControllerChanged;
     private ScheduledExecutorService checkpointWorker;
+    private ScheduledFuture<?> lyricTicker;
+    private ExecutorService backgroundWorker;
     private LyriconBridge lyricon;
     private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final AtomicBoolean refreshQueued = new AtomicBoolean();
+    private final Runnable refreshTask = this::runCoalescedRefresh;
     private boolean stopping;
     private boolean taskRemoved;
+    private boolean foregroundStarted;
+    private PendingIntent contentPi;
+    private PendingIntent prevPi;
+    private PendingIntent playPausePi;
+    private PendingIntent nextPi;
+    private PendingIntent stopPi;
+    private PendingIntent overlayLockPi;
+    private PendingIntent likePi;
     private PlaybackSnapshot.Artwork artworkVersion;
     private int artworkSize;
     private Bitmap artwork;
@@ -83,6 +100,21 @@ public final class PlaybackService extends Service {
     // unchanged metadata on every transport change drove GC with native pressure.
     private String metadataKey;
     private Bitmap metadataArt;
+    private boolean hasPublishedState;
+    private boolean lastStatePlaying;
+    private float lastStateSpeed = Float.NaN;
+    private long lastStatePos = Long.MIN_VALUE;
+    private long lastStatePlaybackRev = Long.MIN_VALUE;
+    private long lastStateSeekRev = Long.MIN_VALUE;
+    private boolean lastStateOverlayWanted;
+    private boolean lastStateOverlayLocked;
+    private boolean lastStateCanLike;
+    private boolean lastStateLiked;
+    private String lastNotifKey;
+    private Bitmap lastNotifArt;
+    private boolean lastNotifPlaying;
+    private String lastWidgetKey;
+    private Bitmap lastWidgetArt;
 
     @Override
     public void onCreate() {
@@ -118,15 +150,19 @@ public final class PlaybackService extends Service {
                 stopSelf();
             }
             @Override public void onCustomAction(String action, Bundle extras) {
-                if (CUSTOM_OVERLAY_LOCK.equals(action)) {
+                if (CUSTOM_TOGGLE_LIKE.equals(action)) {
+                    PlayerController c = controller;
+                    if (c != null) c.toggleLike();
+                } else if (CUSTOM_OVERLAY_LOCK.equals(action)) {
                     OverlayLyricWindow.toggleLocked();
-                    try { refresh(); } catch (Throwable e) {
+                    try { refresh(false); } catch (Throwable e) {
                         Logger.error("PlaybackService: refresh failed: {}", e.toString());
                     }
                 }
             }
         });
         session.setActive(true);
+        cachePendingIntents();
         // Android does not call onDestroy() for a low-memory process kill. Keep the
         // queue/position checkpoint close to the live play head so a rare kill loses
         // at most a few seconds instead of restoring the beginning of the track.
@@ -135,35 +171,61 @@ public final class PlaybackService extends Service {
             t.setDaemon(true);
             return t;
         });
+        backgroundWorker = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "playback-bg");
+            t.setDaemon(true);
+            return t;
+        });
         checkpointWorker.scheduleWithFixedDelay(() -> {
             PlayerController current = controller;
             if (current != null && current.isPlaying()) current.saveSessionStateAsync();
         }, 15L, 15L, TimeUnit.SECONDS);
         lyricon = new LyriconBridge();
-        lyricon.start(this);
+        lyricon.start(this, backgroundWorker);
         OverlayLyricWindow.attach(this);
-        checkpointWorker.scheduleWithFixedDelay(() -> {
-            LyriconBridge bridge = lyricon;
-            if (bridge != null) bridge.pushPosition();
-            OverlayLyricWindow.tick(controller);
-        }, 100L, 100L, TimeUnit.MILLISECONDS);
         // Take over as the controller's listener so state changes refresh us directly,
         // in-process, instead of round-tripping through startForegroundService.
         PlayerController c = controller;
         if (c != null) {
             c.setPlaybackListener(selfListener);
             lyricon.bind(c);
+            syncLyricTicker(c.isPlaying());
         }
+    }
+
+    private void cachePendingIntents() {
+        Intent open = new Intent(this, MainActivity.class)
+                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        int immutable = Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0;
+        contentPi = PendingIntent.getActivity(this, 0, open, immutable);
+        prevPi = MediaButtonReceiver.buildMediaButtonPendingIntent(
+                this, PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS);
+        playPausePi = MediaButtonReceiver.buildMediaButtonPendingIntent(
+                this, PlaybackStateCompat.ACTION_PLAY_PAUSE);
+        nextPi = MediaButtonReceiver.buildMediaButtonPendingIntent(
+                this, PlaybackStateCompat.ACTION_SKIP_TO_NEXT);
+        stopPi = MediaButtonReceiver.buildMediaButtonPendingIntent(
+                this, PlaybackStateCompat.ACTION_STOP);
+        Intent toggle = new Intent(this, PlaybackService.class).setAction(ACTION_TOGGLE_OVERLAY_LOCK);
+        overlayLockPi = PendingIntent.getService(
+                this, 2, toggle, PendingIntent.FLAG_UPDATE_CURRENT | immutable);
+        Intent likeIntent = new Intent(this, PlaybackService.class).setAction(ACTION_TOGGLE_LIKE);
+        likePi = PendingIntent.getService(
+                this, 3, likeIntent, PendingIntent.FLAG_UPDATE_CURRENT | immutable);
     }
 
     private void onControllerChanged() {
         if (stopping) return;
-        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
-            main.post(this::onControllerChanged);
-            return;
+        if (refreshQueued.compareAndSet(false, true)) {
+            main.post(refreshTask);
         }
+    }
+
+    private void runCoalescedRefresh() {
+        refreshQueued.set(false);
+        if (stopping) return;
         try {
-            refresh();
+            refresh(false);
         } catch (Throwable e) {
             Logger.error("PlaybackService: refresh failed: {}", e.toString());
         }
@@ -175,6 +237,9 @@ public final class PlaybackService extends Service {
         MediaButtonReceiver.handleIntent(session, intent);
         if (intent != null && ACTION_TOGGLE_OVERLAY_LOCK.equals(intent.getAction())) {
             OverlayLyricWindow.toggleLocked();
+        } else if (intent != null && ACTION_TOGGLE_LIKE.equals(intent.getAction())) {
+            PlayerController target = controller;
+            if (target != null) target.toggleLike();
         }
         PlayerController c = controller;
         if (c != null) {
@@ -182,9 +247,24 @@ public final class PlaybackService extends Service {
             if (lyricon != null) lyricon.bind(c);
         }
         try {
-            refresh();
+            refresh(true);
         } catch (Throwable e) {
             Logger.error("PlaybackService: refresh failed: {}", e.toString());
+        }
+        if (!foregroundStarted) {
+            // Android requires startForeground() promptly after startForegroundService(),
+            // even when controller is null or the service is already tearing down.
+            try {
+                startPlaybackForeground(buildNotification("QPlayer", "", false, null, 0,
+                        false, false, false, false));
+            } catch (Throwable e) {
+                Logger.error("PlaybackService: fallback startForeground failed: {}", e.toString());
+            }
+            if (stopping || controller == null) {
+                clearNotification();
+                stopSelf(startId);
+                return START_NOT_STICKY;
+            }
         }
         return START_NOT_STICKY;
     }
@@ -200,26 +280,42 @@ public final class PlaybackService extends Service {
         // swiped away (stopWithTask="true") or explicitly stopped.
         if (instance == this) instance = null;
         stopping = true;
+        refreshQueued.set(false);
+        main.removeCallbacks(refreshTask);
         artworkGeneration++;
         artworkVersion = null;
         artwork = null;
         metadataKey = null;
         metadataArt = null;
+        lastNotifKey = null;
+        lastNotifArt = null;
+        lastWidgetKey = null;
+        lastWidgetArt = null;
+        foregroundStarted = false;
+        hasPublishedState = false;
+        lastStateSpeed = Float.NaN;
+        syncLyricTicker(false);
         if (checkpointWorker != null) {
             checkpointWorker.shutdownNow();
             checkpointWorker = null;
         }
+        if (backgroundWorker != null) {
+            backgroundWorker.shutdownNow();
+            backgroundWorker = null;
+        }
         destroyLyricon();
-        OverlayLyricWindow.detach();
-        PlayerController c = controller;
-        if (c != null) {
-            // Capture position/queue/playMode before anything below pauses/tears
-            // playback down — the process-wide controller outlives the activity, so
-            // this is the only save-on-real-exit this path gets.
-            c.saveSessionStateAsync();
-            c.setPlaybackListener(null);
-            c.mediaPause();
-            if (!taskRemoved) c.setPlaybackListener(bootstrapListener);
+        if (!taskRemoved) {
+            OverlayLyricWindow.detach();
+            PlayerController c = controller;
+            if (c != null) {
+                // Capture position/queue/playMode before anything below pauses/tears
+                // playback down — the process-wide controller outlives the activity, so
+                // this is the only save-on-real-exit this path gets.
+                c.saveSessionStateAsync();
+                c.setPlaybackListener(null);
+                c.mediaPause();
+                c.setPlaybackListener(bootstrapListener);
+            }
         }
         session.setActive(false);
         session.release();
@@ -229,7 +325,7 @@ public final class PlaybackService extends Service {
         // hold at all if this method never runs (see onTaskRemoved / the crash
         // handler in QPlayerKmpApplication for the paths where it might not).
         clearNotification();
-        QPlayerWidgetProvider.updateStoppedAsync(this);
+        if (!taskRemoved) QPlayerWidgetProvider.updateStoppedAsync(this);
         super.onDestroy();
     }
 
@@ -266,8 +362,10 @@ public final class PlaybackService extends Service {
      *  and foreground state never survive the task disappearing. */
     @Override
     public void onTaskRemoved(Intent rootIntent) {
+        if (instance == this) instance = null;
         stopping = true;
         taskRemoved = true;
+        syncLyricTicker(false);
         PlayerController c = controller;
         if (c != null) {
             // See onDestroy(): capture position/queue/playMode before pausing.
@@ -303,7 +401,7 @@ public final class PlaybackService extends Service {
     }
 
     /** Rebuild metadata + playback state + notification from the controller. */
-    private void refresh() {
+    private void refresh(boolean forceForeground) {
         if (stopping) return;
         PlayerController c = controller;
         if (c == null) return;
@@ -312,6 +410,14 @@ public final class PlaybackService extends Service {
         boolean playing = snapshot.playing();
         long pos = snapshot.positionMs();
         long dur = snapshot.durationMs();
+        long playbackRev = snapshot.revision();
+        long seekRev = snapshot.seekRevision();
+        float speed = playing ? c.playbackSpeed() : 0f;
+        syncLyricTicker(playing);
+        boolean overlayWanted = OverlayLyricWindow.isWanted();
+        boolean overlayLocked = overlayWanted && OverlayLyricWindow.isLocked();
+        boolean canLike = t != null && Boolean.TRUE.equals(c.currentLikeable.peek());
+        boolean liked = canLike && Boolean.TRUE.equals(c.currentLiked.peek());
 
         Bitmap art = notificationArtwork(t != null ? t.artwork() : null);
         String key = t == null ? "" : t.canonicalId() + '\n' + nz(t.title()) + '\n' + nz(t.artist())
@@ -330,39 +436,110 @@ public final class PlaybackService extends Service {
             metadataArt = art;
         }
 
-        PlaybackStateCompat.Builder state = new PlaybackStateCompat.Builder()
-                .setActions(PlaybackStateCompat.ACTION_PLAY
-                        | PlaybackStateCompat.ACTION_PAUSE
-                        | PlaybackStateCompat.ACTION_PLAY_PAUSE
-                        | PlaybackStateCompat.ACTION_SKIP_TO_NEXT
-                        | PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
-                        | PlaybackStateCompat.ACTION_SEEK_TO
-                        | PlaybackStateCompat.ACTION_STOP)
-                .setState(playing ? PlaybackStateCompat.STATE_PLAYING : PlaybackStateCompat.STATE_PAUSED,
-                        pos, playing ? 1f : 0f);
-        if (OverlayLyricWindow.isWanted()) {
-            boolean locked = OverlayLyricWindow.isLocked();
-            state.addCustomAction(new PlaybackStateCompat.CustomAction.Builder(
-                    CUSTOM_OVERLAY_LOCK,
-                    I18n.tr(locked ? "notif.overlayLyric.unlock" : "notif.overlayLyric.lock"),
-                    locked ? R.drawable.ic_overlay_unlock : R.drawable.ic_overlay_lock)
-                    .build());
+        if (!hasPublishedState || lastStatePlaying != playing || lastStatePos != pos
+                || Float.compare(lastStateSpeed, speed) != 0
+                || lastStatePlaybackRev != playbackRev || lastStateSeekRev != seekRev
+                || lastStateOverlayWanted != overlayWanted || lastStateOverlayLocked != overlayLocked
+                || lastStateCanLike != canLike || lastStateLiked != liked) {
+            PlaybackStateCompat.Builder state = new PlaybackStateCompat.Builder()
+                    .setActions(PlaybackStateCompat.ACTION_PLAY
+                            | PlaybackStateCompat.ACTION_PAUSE
+                            | PlaybackStateCompat.ACTION_PLAY_PAUSE
+                            | PlaybackStateCompat.ACTION_SKIP_TO_NEXT
+                            | PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
+                            | PlaybackStateCompat.ACTION_SEEK_TO
+                            | PlaybackStateCompat.ACTION_STOP)
+                    .setState(playing ? PlaybackStateCompat.STATE_PLAYING : PlaybackStateCompat.STATE_PAUSED,
+                            pos, speed);
+            if (canLike) {
+                state.addCustomAction(new PlaybackStateCompat.CustomAction.Builder(
+                        CUSTOM_TOGGLE_LIKE,
+                        I18n.tr(liked ? "notif.unlike" : "notif.like"),
+                        liked ? R.drawable.ic_notif_favorite_filled : R.drawable.ic_notif_favorite_border)
+                        .build());
+            }
+            if (overlayWanted) {
+                state.addCustomAction(new PlaybackStateCompat.CustomAction.Builder(
+                        CUSTOM_OVERLAY_LOCK,
+                        I18n.tr(overlayLocked ? "notif.overlayLyric.unlock" : "notif.overlayLyric.lock"),
+                        overlayLocked ? R.drawable.ic_overlay_unlock : R.drawable.ic_overlay_lock)
+                        .build());
+            }
+            session.setPlaybackState(state.build());
+            hasPublishedState = true;
+            lastStatePlaying = playing;
+            lastStateSpeed = speed;
+            lastStatePos = pos;
+            lastStatePlaybackRev = playbackRev;
+            lastStateSeekRev = seekRev;
+            lastStateOverlayWanted = overlayWanted;
+            lastStateOverlayLocked = overlayLocked;
+            lastStateCanLike = canLike;
+            lastStateLiked = liked;
         }
-        session.setPlaybackState(state.build());
 
         // Extract Monet seed from cover for notification accent (progress bar tint).
         String seedHex = c.coverSeed.peek();
         int accentColor = parseHexColor(seedHex);
 
-        Notification n = buildNotification(t, playing, art, accentColor);
-        // Stay foreground for the whole session — including while paused — so we never
-        // need to re-promote from the background (Android 12+ forbids starting a FGS
-        // from the background, which previously left controls stuck after a pause).
-        // The notification is dismissible (setOngoing not set) and STOP fully exits.
-        startForeground(NOTIF_ID, n);
-        if (lyricon != null) lyricon.push();
+        String notifTitle = t != null ? nz(t.title()) : "QPlayer";
+        String notifArtist = t != null ? nz(t.artist()) : "";
+        String notifKey = notifTitle + '\0' + notifArtist + '\0' + playing + '\0' + accentColor
+                + '\0' + overlayWanted + '\0' + overlayLocked + '\0' + canLike + '\0' + liked;
+        boolean notifChanged = !notifKey.equals(lastNotifKey) || art != lastNotifArt;
+        if (forceForeground || !foregroundStarted || notifChanged) {
+            Notification n = buildNotification(notifTitle, notifArtist, playing, art, accentColor,
+                    overlayWanted, overlayLocked, canLike, liked);
+            // Stay foreground for the whole session — including while paused — so we never
+            // need to re-promote from the background (Android 12+ forbids starting a FGS
+            // from the background, which previously left controls stuck after a pause).
+            // The notification is dismissible (setOngoing not set) and STOP fully exits.
+            if (forceForeground || !foregroundStarted || lastNotifPlaying != playing) {
+                startPlaybackForeground(n);
+            } else {
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) nm.notify(NOTIF_ID, n);
+                else startPlaybackForeground(n);
+            }
+            lastNotifKey = notifKey;
+            lastNotifArt = art;
+            lastNotifPlaying = playing;
+        }
+        if (lyricon != null) lyricon.pushAsync();
         OverlayLyricWindow.tick(c);
-        QPlayerWidgetProvider.updateAsync(this, t, playing, art);
+        String widgetKey = (t == null ? "" : t.canonicalId() + '\0' + nz(t.title()) + '\0' + nz(t.artist()))
+                + '\0' + playing;
+        if (!widgetKey.equals(lastWidgetKey) || art != lastWidgetArt) {
+            lastWidgetKey = widgetKey;
+            lastWidgetArt = art;
+            QPlayerWidgetProvider.updateAsync(this, t, playing, art);
+        }
+    }
+
+    private void startPlaybackForeground(Notification notification) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIF_ID, notification,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+        } else {
+            startForeground(NOTIF_ID, notification);
+        }
+        foregroundStarted = true;
+    }
+
+    private void syncLyricTicker(boolean playing) {
+        if (playing && !stopping) {
+            if (lyricTicker == null && checkpointWorker != null && !checkpointWorker.isShutdown()) {
+                lyricTicker = checkpointWorker.scheduleWithFixedDelay(() -> {
+                    LyriconBridge bridge = lyricon;
+                    if (bridge != null) bridge.pushPosition();
+                    OverlayLyricWindow.tick(controller);
+                }, 100L, 100L, TimeUnit.MILLISECONDS);
+            }
+        } else {
+            ScheduledFuture<?> ticker = lyricTicker;
+            lyricTicker = null;
+            if (ticker != null) ticker.cancel(false);
+        }
     }
 
     private void destroyLyricon() {
@@ -371,17 +548,14 @@ public final class PlaybackService extends Service {
         if (bridge != null) bridge.destroy();
     }
 
-    private Notification buildNotification(PlaybackSnapshot.TrackMetadata t, boolean playing,
-                                           Bitmap art, int accentColor) {
-        Intent open = new Intent(this, MainActivity.class)
-                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        int pf = Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0;
-        PendingIntent contentPi = PendingIntent.getActivity(this, 0, open, pf);
-
+    private Notification buildNotification(String title, String artist, boolean playing,
+                                           Bitmap art, int accentColor,
+                                           boolean overlayWanted, boolean overlayLocked,
+                                           boolean canLike, boolean liked) {
         NotificationCompat.Builder b = new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_media_play)
-                .setContentTitle(t != null ? nz(t.title()) : "QPlayer")
-                .setContentText(t != null ? nz(t.artist()) : "")
+                .setContentTitle(title)
+                .setContentText(artist)
                 .setContentIntent(contentPi)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 // CATEGORY_TRANSPORT + an ongoing notification while playing is how OEM
@@ -396,23 +570,23 @@ public final class PlaybackService extends Service {
                 .setColorized(true);
         if (art != null) b.setLargeIcon(art);
 
-        b.addAction(new NotificationCompat.Action(android.R.drawable.ic_media_previous, "prev",
-                MediaButtonReceiver.buildMediaButtonPendingIntent(this,
-                        PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS)));
+        b.addAction(new NotificationCompat.Action(android.R.drawable.ic_media_previous, "prev", prevPi));
         b.addAction(new NotificationCompat.Action(
                 playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
                 playing ? "pause" : "play",
-                MediaButtonReceiver.buildMediaButtonPendingIntent(this,
-                        PlaybackStateCompat.ACTION_PLAY_PAUSE)));
-        b.addAction(new NotificationCompat.Action(android.R.drawable.ic_media_next, "next",
-                MediaButtonReceiver.buildMediaButtonPendingIntent(this,
-                        PlaybackStateCompat.ACTION_SKIP_TO_NEXT)));
-        if (OverlayLyricWindow.isWanted()) {
-            boolean locked = OverlayLyricWindow.isLocked();
+                playPausePi));
+        b.addAction(new NotificationCompat.Action(android.R.drawable.ic_media_next, "next", nextPi));
+        if (canLike) {
             b.addAction(new NotificationCompat.Action(
-                    locked ? R.drawable.ic_overlay_unlock : R.drawable.ic_overlay_lock,
-                    I18n.tr(locked ? "notif.overlayLyric.unlock" : "notif.overlayLyric.lock"),
-                    overlayLockIntent()));
+                    liked ? R.drawable.ic_notif_favorite_filled : R.drawable.ic_notif_favorite_border,
+                    I18n.tr(liked ? "notif.unlike" : "notif.like"),
+                    likePi));
+        }
+        if (overlayWanted) {
+            b.addAction(new NotificationCompat.Action(
+                    overlayLocked ? R.drawable.ic_overlay_unlock : R.drawable.ic_overlay_lock,
+                    I18n.tr(overlayLocked ? "notif.overlayLyric.unlock" : "notif.overlayLyric.lock"),
+                    overlayLockPi));
         }
 
         androidx.media.app.NotificationCompat.MediaStyle style =
@@ -420,17 +594,9 @@ public final class PlaybackService extends Service {
                         .setMediaSession(session.getSessionToken())
                         .setShowActionsInCompactView(0, 1, 2)
                         .setShowCancelButton(true)
-                        .setCancelButtonIntent(MediaButtonReceiver.buildMediaButtonPendingIntent(this,
-                                PlaybackStateCompat.ACTION_STOP));
+                        .setCancelButtonIntent(stopPi);
         b.setStyle(style);
         return b.build();
-    }
-
-    private PendingIntent overlayLockIntent() {
-        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
-        Intent toggle = new Intent(this, PlaybackService.class).setAction(ACTION_TOGGLE_OVERLAY_LOCK);
-        return PendingIntent.getService(this, 2, toggle, flags);
     }
 
     private void createChannel() {
@@ -452,8 +618,8 @@ public final class PlaybackService extends Service {
         artworkSize = size;
         artwork = null;
         long generation = ++artworkGeneration;
-        if (version == null || checkpointWorker == null) return null;
-        checkpointWorker.execute(() -> {
+        if (version == null || backgroundWorker == null) return null;
+        backgroundWorker.execute(() -> {
             Bitmap decoded = decode(version, size);
             main.post(() -> {
                 if (stopping || instance != this || artworkGeneration != generation) return;

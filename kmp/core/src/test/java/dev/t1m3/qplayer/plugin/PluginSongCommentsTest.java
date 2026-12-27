@@ -76,6 +76,12 @@ public final class PluginSongCommentsTest {
         assertEquals("songCommentReplies", ProviderCapability.SONG_COMMENT_REPLIES.wireName());
         assertEquals(ProviderCapability.SONG_COMMENT_REPLIES,
                 ProviderCapability.fromWireName("songCommentReplies"));
+        assertEquals("songCommentPost", ProviderCapability.SONG_COMMENT_POST.wireName());
+        assertEquals(ProviderCapability.SONG_COMMENT_POST,
+                ProviderCapability.fromWireName("songCommentPost"));
+        assertEquals("songCommentLike", ProviderCapability.SONG_COMMENT_LIKE.wireName());
+        assertEquals(ProviderCapability.SONG_COMMENT_LIKE,
+                ProviderCapability.fromWireName("songCommentLike"));
     }
 
     @Test
@@ -87,6 +93,14 @@ public final class PluginSongCommentsTest {
                 service.songCommentReplies(MediaId.parse("netease:playlist:9"), "c1", "", 20));
         assertThrows(IllegalArgumentException.class, () ->
                 service.songCommentReplies(MediaId.parse("netease:song:9"), "   ", "", 20));
+        assertThrows(IllegalArgumentException.class, () ->
+                service.postSongComment(MediaId.parse("netease:playlist:9"), "hi", ""));
+        assertThrows(IllegalArgumentException.class, () ->
+                service.postSongComment(MediaId.parse("netease:song:9"), "   ", ""));
+        assertThrows(IllegalArgumentException.class, () ->
+                service.likeSongComment(MediaId.parse("netease:playlist:9"), "c1", true));
+        assertThrows(IllegalArgumentException.class, () ->
+                service.likeSongComment(MediaId.parse("netease:song:9"), "   ", true));
     }
 
     @Test
@@ -235,5 +249,64 @@ public final class PluginSongCommentsTest {
         assertEquals(1, root.replies.size());
         assertEquals(Collections.singletonList("http://127.0.0.1/reply.jpg"),
                 root.replies.get(0).images);
+    }
+
+    @Test
+    public void parsesInlineRepliesAtDepthOneAndFiltersReplyAvatars() throws Exception {
+        Map<String, Object> grandChild = commentItem("r2", "Dave", "Nested too deep");
+        Map<String, Object> child = commentItem("r1", "Bob", "Inline reply");
+        child.put("avatarUrl", "https://evil.example.com/bad-avatar.jpg");
+        child.put("replies", Collections.singletonList(grandChild));
+
+        Map<String, Object> childAllowed = commentItem("r3", "Carol", "Allowed avatar reply");
+        childAllowed.put("avatarUrl", "http://127.0.0.1/carol.jpg");
+
+        Map<String, Object> parent = commentItem("c1", "Alice", "Root comment");
+        parent.put("replyCount", 5);
+        parent.put("replies", List.of(child, childAllowed));
+
+        SongCommentPage page = parseCommentPage(
+                Collections.singletonMap("items", Collections.singletonList(parent)),
+                Collections.singletonList("127.0.0.1"));
+
+        SongComment root = page.items.get(0);
+        assertEquals(5L, root.replyCount);
+        assertEquals(2, root.replies.size());
+        assertEquals("", root.replies.get(0).avatarUrl);
+        assertTrue(root.replies.get(0).replies.isEmpty());
+        assertEquals("http://127.0.0.1/carol.jpg", root.replies.get(1).avatarUrl);
+    }
+
+    private SongComment invokeParsePostedComment(Object raw) throws Exception {
+        CorePluginHostApi hostApi = new CorePluginHostApi(
+                temp.newFolder().toPath(),
+                new PluginCredentialVault());
+        PluginProviderService service = new PluginProviderService(null, hostApi);
+        Method parse = PluginProviderService.class.getDeclaredMethod(
+                "parsePostedComment", String.class, Object.class);
+        parse.setAccessible(true);
+        try {
+            return (SongComment) parse.invoke(service, "netease", raw);
+        } catch (InvocationTargetException e) {
+            if (e.getCause() instanceof Exception) throw (Exception) e.getCause();
+            throw e;
+        }
+    }
+
+    @Test
+    public void parsesPostedCommentShapesAndRejectsExplicitFalse() throws Exception {
+        Map<String, Object> comment = commentItem("new1", "Me", "Nice track!");
+        Map<String, Object> wrapped = new LinkedHashMap<>();
+        wrapped.put("success", true);
+        wrapped.put("comment", comment);
+
+        SongComment parsed = invokeParsePostedComment(wrapped);
+        assertEquals("new1", parsed.id);
+        assertEquals("Nice track!", parsed.content);
+
+        assertEquals(null, invokeParsePostedComment(Boolean.TRUE));
+        assertThrows(IllegalStateException.class, () -> invokeParsePostedComment(Boolean.FALSE));
+        assertThrows(IllegalStateException.class, () ->
+                invokeParsePostedComment(Collections.singletonMap("success", false)));
     }
 }

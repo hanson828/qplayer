@@ -48,6 +48,7 @@ public final class LibraryCache {
     private final Path indexFile;
     private final Path baseDir;
     private final Path legacyBaseDir;
+    private final Path legacyBaseDirNormalized;
     private final Path coversDir;
     private final Path lyricsDir;
     private final Gson gson = new Gson();
@@ -66,6 +67,7 @@ public final class LibraryCache {
 
     public LibraryCache() {
         this.legacyBaseDir = Paths.get(AppDirs.cacheBase(), "local-cache");
+        this.legacyBaseDirNormalized = legacyBaseDir.toAbsolutePath().normalize();
         this.baseDir = AppDirs.localCacheDir();
         this.indexFile = baseDir.resolve("library.json");
         this.coversDir = baseDir.resolve("covers");
@@ -150,23 +152,33 @@ public final class LibraryCache {
     }
 
     /** Downscale the raw cover once and cache a row thumbnail + a now-playing copy,
-     *  setting both paths on the track. Undecodable bytes fall back to storing the
-     *  original for both. */
+     *  setting both paths on the track. Identical embedded/sidecar cover bytes share
+     *  one content-addressed pair on disk so multi-track albums skip redundant
+     *  decoding and encoding. Undecodable bytes fall back to storing the original. */
     public void writeCovers(Track t, String filePath, byte[] bytes) {
         if (bytes == null || bytes.length == 0) return;
+        String key = "c-" + hashBytes(bytes);
+        Path thumbPath = coversDir.resolve(key + ".thumb.img");
+        Path playPath = coversDir.resolve(key + ".img");
+        if (Files.isRegularFile(thumbPath) && Files.isRegularFile(playPath)) {
+            t.coverThumbPath = thumbPath.toString();
+            t.coverLocalPath = playPath.toString();
+            return;
+        }
         byte[][] sized = CoverThumbnailer.downscale(bytes, THUMB_EDGE, PLAY_EDGE);
         byte[] thumb = sized != null ? sized[0] : bytes;
         byte[] play = sized != null ? sized[1] : bytes;
-        t.coverThumbPath = writeCoverFile(filePath, thumb, ".thumb.img");
-        t.coverLocalPath = writeCoverFile(filePath, play, ".img");
+        t.coverThumbPath = writeCoverPath(filePath, thumbPath, thumb);
+        t.coverLocalPath = writeCoverPath(filePath, playPath, play);
     }
 
-    private String writeCoverFile(String filePath, byte[] bytes, String suffix) {
+    private String writeCoverPath(String filePath, Path p, byte[] bytes) {
         if (bytes == null || bytes.length == 0) return null;
         try {
             Files.createDirectories(coversDir);
-            Path p = coversDir.resolve(hash(filePath) + suffix);
-            StorageFiles.writeBytesAtomic(p, bytes);
+            if (!Files.isRegularFile(p)) {
+                StorageFiles.writeBytesAtomic(p, bytes);
+            }
             return p.toString();
         } catch (Throwable t) {
             Logger.warn("LibraryCache: cover write failed for {}: {}", filePath, t.getMessage());
@@ -227,9 +239,8 @@ public final class LibraryCache {
         if (value == null || value.isEmpty()) return value;
         try {
             Path path = Paths.get(value).toAbsolutePath().normalize();
-            Path legacy = legacyBaseDir.toAbsolutePath().normalize();
-            if (!path.startsWith(legacy)) return value;
-            return baseDir.resolve(legacy.relativize(path)).toString();
+            if (!path.startsWith(legacyBaseDirNormalized)) return value;
+            return baseDir.resolve(legacyBaseDirNormalized.relativize(path)).toString();
         } catch (RuntimeException ignored) {
             // A malformed optional artwork/lyric path must not discard the whole
             // otherwise-valid local library index.
@@ -288,13 +299,17 @@ public final class LibraryCache {
     }
 
     private static String hash(String s) {
+        return hashBytes(s.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String hashBytes(byte[] data) {
         try {
-            byte[] d = MessageDigest.getInstance("SHA-1").digest(s.getBytes(StandardCharsets.UTF_8));
+            byte[] d = MessageDigest.getInstance("SHA-1").digest(data);
             StringBuilder sb = new StringBuilder(d.length * 2);
             for (byte b : d) sb.append(Character.forDigit((b >> 4) & 0xf, 16)).append(Character.forDigit(b & 0xf, 16));
             return sb.toString();
         } catch (Throwable t) {
-            return Integer.toHexString(s.hashCode());
+            return Integer.toHexString(java.util.Arrays.hashCode(data));
         }
     }
 }

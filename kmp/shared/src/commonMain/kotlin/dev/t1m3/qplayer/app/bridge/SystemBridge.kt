@@ -138,4 +138,7 @@ interface SystemBridge {
     fun saveImagePng(suggestedName: String, pngBytes: ByteArray, onResult: (Boolean) -> Unit = {}) {
         onResult(false)
     }
+
+    /** Copies text to the OS clipboard and optionally shows a toast message. */
+    fun copyText(text: String, toastMessage: String = "") = Unit
 }

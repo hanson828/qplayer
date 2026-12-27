@@ -1,13 +1,19 @@
 package dev.t1m3.qplayer.kmp.audio;
 
+import dev.t1m3.qplayer.plugin.CorePluginHostApi;
+
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.URL;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.TreeMap;
@@ -19,9 +25,16 @@ import java.util.TreeMap;
  * the owner to publish and cancel the source before decoder initialization.
  */
 final class HttpByteSource implements SeekableByteSource {
+    private static final int READ_AHEAD_BYTES = 32 * 1024;
     private final File tempFile;
     private final RandomAccessFile reader;
+    private final FileChannel readerChannel;
     private final Object lock = new Object();
+    private final Object fillLock = new Object();
+    private byte[] readBuf = new byte[READ_AHEAD_BYTES];
+    private byte[] fillBuf = new byte[READ_AHEAD_BYTES];
+    private long readBufStart;
+    private int readBufLen;
     private final String url;
     private final Map<String, String> headers;
     private final TreeMap<Long, Long> ranges = new TreeMap<>();
@@ -46,6 +59,7 @@ final class HttpByteSource implements SeekableByteSource {
                 : Collections.unmodifiableMap(new LinkedHashMap<>(headers));
         tempFile = File.createTempFile("qplayer-audio", ".tmp");
         reader = new RandomAccessFile(tempFile, "r");
+        readerChannel = reader.getChannel();
         synchronized (lock) { startRequest(0); }
     }
 
@@ -62,16 +76,22 @@ final class HttpByteSource implements SeekableByteSource {
         downloader.start();
     }
 
-    private HttpURLConnection connect(long start, long revision) throws IOException {
-        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+    private static final int MAX_REDIRECTS = 5;
+
+    private HttpURLConnection openAttempt(URL target, long start, long revision,
+                                          Map<String, String> activeHeaders) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) target.openConnection();
         synchronized (lock) {
-            if (closed || revision != requestRevision) throw new InterruptedIOException("audio request cancelled");
+            if (closed || revision != requestRevision) {
+                conn.disconnect();
+                throw new InterruptedIOException("audio request cancelled");
+            }
             connections.put(revision, conn);
         }
         conn.setConnectTimeout(10_000);
         conn.setReadTimeout(20_000);
         conn.setRequestProperty("User-Agent", "qplayer");
-        for (Map.Entry<String, String> header : headers.entrySet()) {
+        for (Map.Entry<String, String> header : activeHeaders.entrySet()) {
             String key = header.getKey();
             if ("Host".equalsIgnoreCase(key) || "Content-Length".equalsIgnoreCase(key)
                     || "Connection".equalsIgnoreCase(key) || "Range".equalsIgnoreCase(key)
@@ -80,14 +100,114 @@ final class HttpByteSource implements SeekableByteSource {
         }
         conn.setRequestProperty("Accept-Encoding", "identity");
         if (start > 0) conn.setRequestProperty("Range", "bytes=" + start + "-");
-        conn.setInstanceFollowRedirects(true);
+        conn.setInstanceFollowRedirects(false);
         return conn;
+    }
+
+    private HttpURLConnection connectWithRedirects(long start, long revision) throws IOException {
+        URL currentUrl = new URL(url);
+        validateHttpScheme(currentUrl);
+        boolean initialIsPrivate = hasNonGlobalAddress(currentUrl.getHost());
+        Map<String, String> activeHeaders = headers;
+        for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            HttpURLConnection conn = openAttempt(currentUrl, start, revision, activeHeaders);
+            int status;
+            try {
+                status = conn.getResponseCode();
+            } catch (IOException error) {
+                conn.disconnect();
+                throw error;
+            }
+            if (!isRedirectStatus(status)) {
+                return conn;
+            }
+            String location = conn.getHeaderField("Location");
+            conn.disconnect();
+            if (location == null || location.isEmpty() || hop == MAX_REDIRECTS) {
+                throw new IOException("HTTP audio redirect failed: " + status);
+            }
+            URL nextUrl = new URL(currentUrl, location);
+            validateHttpScheme(nextUrl);
+            screenRedirectTarget(nextUrl, initialIsPrivate);
+            if (!sameOrigin(currentUrl, nextUrl)) {
+                activeHeaders = stripSensitiveHeaders(activeHeaders);
+            }
+            currentUrl = nextUrl;
+        }
+        throw new IOException("HTTP audio redirect limit reached");
+    }
+
+    private static void validateHttpScheme(URL target) throws IOException {
+        String protocol = target.getProtocol();
+        String host = target.getHost();
+        if (host == null || host.isEmpty()
+                || !("https".equalsIgnoreCase(protocol) || "http".equalsIgnoreCase(protocol))) {
+            throw new IOException("unsupported audio URL protocol: " + protocol);
+        }
+    }
+
+    private static boolean hasNonGlobalAddress(String host) throws IOException {
+        for (InetAddress address : InetAddress.getAllByName(host)) {
+            if (CorePluginHostApi.isPrivateOrNonGlobalAddress(address)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void screenRedirectTarget(URL target, boolean initialIsPrivate) throws IOException {
+        for (InetAddress address : InetAddress.getAllByName(target.getHost())) {
+            if (!initialIsPrivate) {
+                if (CorePluginHostApi.isPrivateOrNonGlobalAddress(address)) {
+                    throw new IOException("blocked redirect to non-public audio address");
+                }
+            } else if (address.isLinkLocalAddress() || address.isAnyLocalAddress()) {
+                throw new IOException("blocked redirect to restricted local address");
+            }
+        }
+    }
+
+    private static boolean isRedirectStatus(int status) {
+        return status == HttpURLConnection.HTTP_MOVED_PERM
+                || status == HttpURLConnection.HTTP_MOVED_TEMP
+                || status == HttpURLConnection.HTTP_SEE_OTHER
+                || status == 307
+                || status == 308;
+    }
+
+    private static boolean sameOrigin(URL a, URL b) {
+        return a.getProtocol().equalsIgnoreCase(b.getProtocol())
+                && a.getHost().equalsIgnoreCase(b.getHost())
+                && effectivePort(a) == effectivePort(b);
+    }
+
+    private static int effectivePort(URL target) {
+        int port = target.getPort();
+        if (port >= 0) return port;
+        if ("https".equalsIgnoreCase(target.getProtocol())) return 443;
+        if ("http".equalsIgnoreCase(target.getProtocol())) return 80;
+        return target.getDefaultPort();
+    }
+
+    private static Map<String, String> stripSensitiveHeaders(Map<String, String> current) {
+        if (current.isEmpty()) return current;
+        Map<String, String> filtered = null;
+        for (Map.Entry<String, String> entry : current.entrySet()) {
+            String key = entry.getKey();
+            if ("Authorization".equalsIgnoreCase(key)
+                    || "Proxy-Authorization".equalsIgnoreCase(key)
+                    || "Cookie".equalsIgnoreCase(key)) {
+                if (filtered == null) filtered = new LinkedHashMap<>(current);
+                filtered.remove(key);
+            }
+        }
+        return filtered != null ? Collections.unmodifiableMap(filtered) : current;
     }
 
     private void download(long start, long revision) {
         HttpURLConnection conn = null;
         try (RandomAccessFile writer = new RandomAccessFile(tempFile, "rw")) {
-            conn = connect(start, revision);
+            conn = connectWithRedirects(start, revision);
             int status = conn.getResponseCode();
             long responseEnd;
             long responseTotal;
@@ -133,8 +253,13 @@ final class HttpByteSource implements SeekableByteSource {
                 // Do not discard that still-progressing response while a Range
                 // request is connecting: the server may serialize requests.
                 // Only a validated replacement response can take ownership.
-                for (Map.Entry<Long, HttpURLConnection> entry : connections.entrySet()) {
-                    if (entry.getKey() != revision) disconnectAsync(entry.getValue());
+                Iterator<Map.Entry<Long, HttpURLConnection>> it = connections.entrySet().iterator();
+                while (it.hasNext()) {
+                    Map.Entry<Long, HttpURLConnection> entry = it.next();
+                    if (entry.getKey() != revision) {
+                        disconnectAsync(entry.getValue());
+                        it.remove();
+                    }
                 }
                 // A seek may have moved again while these headers were in
                 // flight. Refill a hole outside this response now: the backend
@@ -147,7 +272,7 @@ final class HttpByteSource implements SeekableByteSource {
                 }
                 lock.notifyAll();
             }
-            writer.seek(start);
+            FileChannel writerChannel = writer.getChannel();
             long offset = start;
             try (InputStream in = conn.getInputStream()) {
                 byte[] buffer = new byte[64 * 1024];
@@ -158,9 +283,17 @@ final class HttpByteSource implements SeekableByteSource {
                     int n = in.read(buffer);
                     if (n < 0) break;
                     if (n == 0) continue;
+                    // Write to sparse temp file off-lock via positional FileChannel so the
+                    // audio reader never blocks on disk I/O while holding lock.
+                    ByteBuffer slice = ByteBuffer.wrap(buffer, 0, n);
+                    long writePos = offset;
+                    while (slice.hasRemaining()) {
+                        int written = writerChannel.write(slice, writePos);
+                        if (written <= 0) throw new IOException("audio temp cache write stalled");
+                        writePos += written;
+                    }
                     synchronized (lock) {
                         if (closed || (revision != requestRevision && revision != acceptedRevision)) return;
-                        writer.write(buffer, 0, n);
                         addRange(offset, offset + n);
                         offset += n;
                         if (revision == requestRevision) writingPosition = offset;
@@ -229,8 +362,17 @@ final class HttpByteSource implements SeekableByteSource {
     @Override
     public int read(byte[] dst, int off, int len) throws IOException {
         if (len <= 0) return 0;
+        long readPos;
+        long avail;
         synchronized (lock) {
-            while (available() == 0) {
+            if (!closed && readBufLen > 0 && pos >= readBufStart && pos < readBufStart + readBufLen) {
+                int bufOff = (int) (pos - readBufStart);
+                int copy = Math.min(len, readBufLen - bufOff);
+                System.arraycopy(readBuf, bufOff, dst, off, copy);
+                pos += copy;
+                return copy;
+            }
+            while ((avail = available()) == 0) {
                 if (closed) throw new InterruptedIOException("audio source closed");
                 if (error != null) throw error;
                 if (total >= 0 && pos >= total) return -1;
@@ -247,11 +389,46 @@ final class HttpByteSource implements SeekableByteSource {
                 }
             }
             if (closed) throw new InterruptedIOException("audio source closed");
-            reader.seek(pos);
-            int n = reader.read(dst, off, (int) Math.min(len, available()));
+            readPos = pos;
+        }
+        // Perform positional disk read off-lock so download threads can publish ranges concurrently.
+        if (len >= READ_AHEAD_BYTES) {
+            int want = (int) Math.min(len, avail);
+            int n = readChannelAt(dst, off, want, readPos);
             if (n < 0) throw new IOException("downloaded audio cache is truncated");
-            pos += n;
+            synchronized (lock) {
+                if (closed) throw new InterruptedIOException("audio source closed");
+                if (pos == readPos) pos += n;
+            }
             return n;
+        }
+        synchronized (fillLock) {
+            int want = (int) Math.min(READ_AHEAD_BYTES, avail);
+            int filled = readChannelAt(fillBuf, 0, want, readPos);
+            if (filled < 0) throw new IOException("downloaded audio cache is truncated");
+            int copy = Math.min(len, filled);
+            System.arraycopy(fillBuf, 0, dst, off, copy);
+            synchronized (lock) {
+                if (closed) throw new InterruptedIOException("audio source closed");
+                byte[] swap = readBuf;
+                readBuf = fillBuf;
+                fillBuf = swap;
+                readBufStart = readPos;
+                readBufLen = filled;
+                if (pos == readPos) pos += copy;
+            }
+            return copy;
+        }
+    }
+
+    private int readChannelAt(byte[] dst, int off, int len, long filePos) throws IOException {
+        try {
+            return readerChannel.read(ByteBuffer.wrap(dst, off, len), filePos);
+        } catch (IOException e) {
+            synchronized (lock) {
+                if (closed) throw new InterruptedIOException("audio source closed");
+            }
+            throw e;
         }
     }
 

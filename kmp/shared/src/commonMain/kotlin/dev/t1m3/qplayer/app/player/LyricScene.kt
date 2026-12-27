@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.t1m3.qplayer.app.bridge.LyricsState
 import dev.t1m3.qplayer.app.bridge.PlaybackState
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
@@ -109,7 +110,9 @@ private val PortraitTransportBand: Dp = 140.dp
 @Composable
 private fun ComposeLyricBody(playback: PlaybackState, lyrics: LyricsState, bridge: PlayerBridge, motion: LyricMotion) {
     val system by bridge.system.state.collectAsState()
+    val settings by bridge.settings.state.collectAsState()
     val insets = system.insets
+    val transFontSp = settings.int("lyricTranslationFontSize", 14).sp
     val topPad = if (system.hostWindow.available) 6.dp else insets.top.dp + 6.dp
     val coverOnly = lyrics.lyricsCoverOnly || lyrics.coverModeManual
     val lyricsAlpha by animateFloatAsState(if (coverOnly) 0f else 1f, tween(Ui.motionSlow, easing = Ui.easeEnter))
@@ -157,10 +160,21 @@ private fun ComposeLyricBody(playback: PlaybackState, lyrics: LyricsState, bridg
                         text = row.text,
                         style = uiText(Ui.textTitle2, bold = true, color = Color.White.copy(alpha = if (current) 1f else 0.42f)),
                     )
-                    if (row.translation.isNotEmpty()) {
+                    if (lyrics.translationVisible && row.translation.isNotEmpty()) {
+                        val prefix = bridge.text("lyric.translate.prefix")
+                        val rawTrans = row.translation.trim()
+                        val displayTrans = if (rawTrans.startsWith(prefix) || rawTrans.startsWith(prefix.trim())
+                            || rawTrans.startsWith("译：") || rawTrans.startsWith("译:")
+                            || rawTrans.startsWith("譯：") || rawTrans.startsWith("譯:")
+                            || rawTrans.startsWith("訳：") || rawTrans.startsWith("訳:")
+                            || rawTrans.startsWith("Tr:")) {
+                            rawTrans
+                        } else {
+                            prefix + rawTrans
+                        }
                         BasicText(
-                            text = row.translation,
-                            style = uiText(Ui.textBody, color = Color.White.copy(alpha = if (current) 0.8f else 0.34f)),
+                            text = displayTrans,
+                            style = uiText(transFontSp, color = Color.White.copy(alpha = if (current) 0.78f else 0.34f)),
                         )
                     }
                 }

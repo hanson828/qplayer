@@ -1,7 +1,6 @@
 package dev.t1m3.qplayer.app.player
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -62,7 +61,6 @@ fun LyricTransportRow(bridge: PlayerBridge, modifier: Modifier = Modifier, gap: 
         TransportState(it.playing, it.playMode, it.currentLiked, it.currentLikeable)
     }
     val interactive = LocalLyricInteractive.current
-    val pausePop = rememberPop()
     val likePop = rememberPop()
     val scope = rememberCoroutineScope()
     val nudgePx = with(LocalDensity.current) { 6.dp.toPx() }
@@ -83,11 +81,8 @@ fun LyricTransportRow(bridge: PlayerBridge, modifier: Modifier = Modifier, gap: 
         Box(Modifier.fillMaxWidth().height(play)) {
             GlyphIconButton(
                 icon = if (playback.playing) "pause" else "play_arrow",
-                onClick = {
-                    pausePop.play(0.88f)
-                    bridge.playback.toggle()
-                },
-                modifier = Modifier.offset(playX, 0.dp).lyricTarget(LyricPart.Play).pop(pausePop),
+                onClick = bridge.playback::toggle,
+                modifier = Modifier.offset(playX, 0.dp).lyricTarget(LyricPart.Play),
                 enabled = interactive,
                 type = IconButtonType.Filled,
                 width = play,
@@ -101,7 +96,7 @@ fun LyricTransportRow(bridge: PlayerBridge, modifier: Modifier = Modifier, gap: 
                 onClick = {
                     scope.launch {
                         prevNudge.animateTo(-nudgePx, tween(70, easing = Ui.easeEnter))
-                        prevNudge.animateTo(0f, spring(dampingRatio = 0.55f, stiffness = 450f, visibilityThreshold = 0.5f))
+                        prevNudge.animateTo(0f, Ui.springBouncy(visibilityThreshold = 0.5f))
                     }
                     bridge.playback.prev()
                 },
@@ -119,7 +114,7 @@ fun LyricTransportRow(bridge: PlayerBridge, modifier: Modifier = Modifier, gap: 
                 onClick = {
                     scope.launch {
                         nextNudge.animateTo(nudgePx, tween(70, easing = Ui.easeEnter))
-                        nextNudge.animateTo(0f, spring(dampingRatio = 0.55f, stiffness = 450f, visibilityThreshold = 0.5f))
+                        nextNudge.animateTo(0f, Ui.springBouncy(visibilityThreshold = 0.5f))
                     }
                     bridge.playback.next()
                 },

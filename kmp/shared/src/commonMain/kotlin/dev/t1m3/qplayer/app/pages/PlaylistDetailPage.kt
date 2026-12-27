@@ -155,8 +155,7 @@ fun PlaylistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
         val gutter = Ui.gutter(width)
         val heroHeight = heroHeaderHeight(width, sourceName, heroMeta)
         val headerHeight = if (loading) Ui.headerHeight else heroHeight + toolbarHeight
-        val contentY = with(density) { state.contentY.toDp() }
-        val progress = if (loading) 1f else titleProgress(contentY, heroTitleBottom(width, sourceName, heroMeta))
+        val titleBottom = heroTitleBottom(width, sourceName, heroMeta)
         val alpha = listAlpha(loading && displayed.isEmpty())
 
         VirtualSongList(
@@ -250,11 +249,15 @@ fun PlaylistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
                         }
                         if (showFilter) {
                             val fieldY = heroHeight + 8.dp
+                            val thresholdPx = with(density) { (fieldY - Ui.headerHeight + 4.dp).toPx() }
+                            val filterEnabled by remember(state, thresholdPx) {
+                                androidx.compose.runtime.derivedStateOf { state.contentY <= thresholdPx }
+                            }
                             FilterField(
                                 bridge = bridge,
                                 text = filterText,
                                 onTextChange = { filterText = it },
-                                enabled = contentY <= fieldY - Ui.headerHeight + 4.dp,
+                                enabled = filterEnabled,
                                 width = filterWidth(width),
                                 modifier = Modifier.offset(gutter, fieldY),
                             )
@@ -278,9 +281,13 @@ fun PlaylistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
         if (loading && displayed.isEmpty()) LoadingIndicator(Modifier.align(Alignment.Center))
 
         if (!loading && filterText.isNotEmpty() && displayed.isEmpty()) {
+            val gutterPx = with(density) { gutter.roundToPx() }
+            val topBasePx = with(density) { (headerHeight + 24.dp).roundToPx() }
             NoMatchesText(
                 bridge,
-                Modifier.offset(gutter, headerHeight - contentY + 24.dp).width(width - gutter * 2),
+                Modifier
+                    .offset { androidx.compose.ui.unit.IntOffset(gutterPx, topBasePx - state.contentY.toInt()) }
+                    .width(width - gutter * 2),
             )
         }
 
@@ -319,8 +326,12 @@ fun PlaylistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
             RouteHeader(
                 title = detail.title.ifEmpty { bridge.text("playlist.title") },
                 onBack = host::popPage,
-                titleOpacity = progress,
-                elevated = progress > 0.01f,
+                titleOpacityProvider = {
+                    if (loading) 1f else titleProgress(with(density) { state.contentY.toDp() }, titleBottom)
+                },
+                elevatedProvider = {
+                    (if (loading) 1f else titleProgress(with(density) { state.contentY.toDp() }, titleBottom)) > 0.01f
+                },
             ) {
                 if (canSelect || selectMode) {
                     GlyphIconButton(
@@ -336,7 +347,7 @@ fun PlaylistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
                     MiuixMenu(
                         expanded = overflowOpen,
                         onDismissRequest = { overflowOpen = false },
-                        entries = buildList {
+                        entries = if (!overflowOpen) emptyList() else buildList {
                             add(MenuEntry.Item(bridge.text("queue.tab.queue"), "queue_music") { host.openQueue() })
                             if (hasSource || playlistId > 0) {
                                 add(

@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -14,6 +15,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -49,6 +51,7 @@ class Media3AudioBackend(context: Context) : AudioBackend {
     // Player-thread state (initialized before `player` so construction observes valid defaults).
     private var startPending = false
     private var externallyPaused = false
+    private var handleAudioFocus = true
     private var playbackSpeed = 1.0f
     private var eqPreset = 0
     private var loudnessGainMb = 0
@@ -56,15 +59,42 @@ class Media3AudioBackend(context: Context) : AudioBackend {
     private var equalizer: Equalizer? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
 
+    private data class PlaybackStateSnapshot(
+        val playing: Boolean = false,
+        val durationMs: Long = 0L,
+        val anchorPositionMs: Long = 0L,
+        val anchorRealtimeMs: Long = 0L,
+        val speed: Float = 1.0f,
+    )
+
+    @Volatile private var stateSnapshot = PlaybackStateSnapshot()
+    private val anchorRefreshRunnable = object : Runnable {
+        override fun run() {
+            if (released) return
+            val p = player ?: return
+            syncSnapshotLocked(p)
+            if (p.isPlaying) {
+                handler.postDelayed(this, ANCHOR_REFRESH_MS)
+            }
+        }
+    }
+
     @Volatile private var onComplete: Runnable? = null
     @Volatile private var onStarted: Runnable? = null
     @Volatile private var onPaused: Runnable? = null
     @Volatile private var onResumed: Runnable? = null
     @Volatile private var onError: Runnable? = null
+    @Volatile private var onFocusLost: Runnable? = null
     @Volatile private var released = false
+    private val power = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
 
     private val listener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            syncSnapshotLocked(player)
+            handler.removeCallbacks(anchorRefreshRunnable)
+            if (isPlaying && !released) {
+                handler.postDelayed(anchorRefreshRunnable, ANCHOR_REFRESH_MS)
+            }
             if (isPlaying && startPending) {
                 startPending = false
                 onStarted?.run()
@@ -72,13 +102,41 @@ class Media3AudioBackend(context: Context) : AudioBackend {
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            if (playbackState == Player.STATE_ENDED) onComplete?.run()
+            syncSnapshotLocked(player)
+            if (playbackState == Player.STATE_ENDED) {
+                handler.removeCallbacks(anchorRefreshRunnable)
+                onComplete?.run()
+            }
+        }
+
+        override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+            syncSnapshotLocked(player)
+        }
+
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int,
+        ) {
+            syncSnapshotLocked(player)
+        }
+
+        override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+            syncSnapshotLocked(player)
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             val external = reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ||
                 reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY
             if (!playWhenReady && external) markExternalPause()
+            // Unplugging headphones / losing Bluetooth audio must clear playingIntent even with
+            // screen off so returning to the app never blasts speaker audio.
+            if (!playWhenReady && (
+                reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY ||
+                (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS && power?.isInteractive != false)
+            )) {
+                onFocusLost?.run()
+            }
         }
 
         override fun onPlaybackSuppressionReasonChanged(reason: Int) {
@@ -95,6 +153,8 @@ class Media3AudioBackend(context: Context) : AudioBackend {
         override fun onPlayerError(error: PlaybackException) {
             Logger.error("Media3 playback failed: {}", error.errorCodeName)
             startPending = false
+            handler.removeCallbacks(anchorRefreshRunnable)
+            syncSnapshotLocked(player)
             // The controller retries stale URLs once and advances otherwise; also
             // reporting completion would race a second advance against that retry.
             onError?.run()
@@ -121,13 +181,7 @@ class Media3AudioBackend(context: Context) : AudioBackend {
                 .setMediaSourceFactory(
                     DefaultMediaSourceFactory(DefaultDataSource.Factory(appContext, httpFactory)),
                 )
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(C.USAGE_MEDIA)
-                        .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-                        .build(),
-                    true,
-                )
+                .setAudioAttributes(MUSIC_AUDIO_ATTRIBUTES, handleAudioFocus)
                 .setHandleAudioBecomingNoisy(true)
                 .setWakeMode(C.WAKE_MODE_NETWORK)
                 .build()
@@ -147,34 +201,61 @@ class Media3AudioBackend(context: Context) : AudioBackend {
 
     override fun play(source: String, headers: Map<String, String>, startMs: Long) = post {
         val p = player ?: return@post
+        val clampedStart = startMs.coerceAtLeast(0L)
         // Request headers apply to this source only.
         httpFactory.setDefaultRequestProperties(headers)
         startPending = true
         externallyPaused = false
-        p.setMediaItem(MediaItem.fromUri(Uri.parse(source)), startMs.coerceAtLeast(0L))
+        handler.removeCallbacks(anchorRefreshRunnable)
+        stateSnapshot = PlaybackStateSnapshot(
+            playing = false,
+            durationMs = 0L,
+            anchorPositionMs = clampedStart,
+            anchorRealtimeMs = SystemClock.elapsedRealtime(),
+            speed = playbackSpeed,
+        )
+        p.setMediaItem(MediaItem.fromUri(Uri.parse(source)), clampedStart)
         p.prepare()
         p.playWhenReady = true
     }
 
     override fun pause() = post {
         externallyPaused = false
-        player?.playWhenReady = false
+        player?.let { p ->
+            p.playWhenReady = false
+            handler.removeCallbacks(anchorRefreshRunnable)
+            syncSnapshotLocked(p, playingOverride = false)
+        }
     }
 
     override fun resume() = post {
         externallyPaused = false
-        player?.playWhenReady = true
+        player?.let { p ->
+            p.playWhenReady = true
+            syncSnapshotLocked(p)
+        }
     }
 
-    override fun isPlaying(): Boolean = !released && onPlayer { player?.isPlaying == true }
+    override fun isPlaying(): Boolean = !released && stateSnapshot.playing
 
-    override fun seek(ms: Long) = post { player?.seekTo(ms.coerceAtLeast(0L)) }
-
-    override fun position(): Long = if (released) 0L else onPlayer { player?.currentPosition ?: 0L }
-
-    override fun duration(): Long = if (released) 0L else onPlayer {
-        player?.duration?.takeIf { it != C.TIME_UNSET } ?: 0L
+    override fun seek(ms: Long) = post {
+        val target = ms.coerceAtLeast(0L)
+        player?.let { p ->
+            p.seekTo(target)
+            syncSnapshotLocked(p, positionOverride = target)
+        }
     }
+
+    override fun position(): Long {
+        if (released) return 0L
+        val s = stateSnapshot
+        if (!s.playing) return s.anchorPositionMs
+        val elapsed = (SystemClock.elapsedRealtime() - s.anchorRealtimeMs).coerceAtLeast(0L)
+        val estimated = s.anchorPositionMs + (elapsed * s.speed).toLong()
+        return if (s.durationMs > 0L) estimated.coerceIn(0L, s.durationMs) else estimated.coerceAtLeast(0L)
+    }
+
+    override fun duration(): Long = if (released) 0L else stateSnapshot.durationMs
 
     override fun setVolume(volume: Float) = post { player?.volume = volume.coerceIn(0f, 1f) }
 
@@ -202,21 +283,52 @@ class Media3AudioBackend(context: Context) : AudioBackend {
         applyLoudnessEnhancer()
     }
 
+    override fun setHandleAudioFocus(handle: Boolean) = post {
+        if (released || handleAudioFocus == handle) return@post
+        handleAudioFocus = handle
+        player?.setAudioAttributes(MUSIC_AUDIO_ATTRIBUTES, handle)
+    }
+
     override fun setOnComplete(callback: Runnable?) { onComplete = callback }
     override fun setOnStarted(callback: Runnable?) { onStarted = callback }
     override fun setOnPaused(callback: Runnable?) { onPaused = callback }
     override fun setOnResumed(callback: Runnable?) { onResumed = callback }
     override fun setOnError(callback: Runnable?) { onError = callback }
+    override fun setOnFocusLost(callback: Runnable?) { onFocusLost = callback }
 
     override fun release() {
         if (released) return
         released = true
+        stateSnapshot = PlaybackStateSnapshot()
         onPlayer {
+            handler.removeCallbacks(anchorRefreshRunnable)
             releaseAudioEffects()
             player?.release()
             player = null
         }
         thread.quitSafely()
+    }
+
+    private fun syncSnapshotLocked(
+        p: ExoPlayer?,
+        playingOverride: Boolean? = null,
+        positionOverride: Long? = null,
+    ) {
+        if (released || p == null) {
+            stateSnapshot = PlaybackStateSnapshot()
+            return
+        }
+        val dur = p.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+        val pos = (positionOverride ?: p.currentPosition).coerceAtLeast(0L)
+        val playingNow = playingOverride ?: p.isPlaying
+        val speedNow = p.playbackParameters.speed.coerceIn(0.5f, 2.0f)
+        stateSnapshot = PlaybackStateSnapshot(
+            playing = playingNow,
+            durationMs = dur,
+            anchorPositionMs = if (dur > 0L) pos.coerceAtMost(dur) else pos,
+            anchorRealtimeMs = SystemClock.elapsedRealtime(),
+            speed = speedNow,
+        )
     }
 
     private fun isValidSessionId(sessionId: Int): Boolean =
@@ -330,7 +442,13 @@ class Media3AudioBackend(context: Context) : AudioBackend {
 
     private companion object {
         const val QUERY_TIMEOUT_MS = 2_000L
+        const val ANCHOR_REFRESH_MS = 1_000L
         const val MAX_LOUDNESS_GAIN_MB = 1_500
+
+        val MUSIC_AUDIO_ATTRIBUTES: AudioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .build()
 
         // Log-frequency anchor points (Hz) for device-independent 5-band interpolation.
         val EQ_ANCHOR_LOG_HZ = doubleArrayOf(

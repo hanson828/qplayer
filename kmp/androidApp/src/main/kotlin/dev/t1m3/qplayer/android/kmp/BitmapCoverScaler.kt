@@ -32,21 +32,38 @@ object BitmapCoverScaler : CoverScaler {
             encoded, 0, encoded.size, BitmapFactory.Options().apply { inSampleSize = sample },
         ) ?: return null
         try {
-            return Array(targets.size) { i ->
-                val (targetWidth, targetHeight) = targets[i]
-                val scaled = shrink(decoded, targetWidth, targetHeight)
-                try {
-                    ByteArrayOutputStream().use { out ->
-                        if (!scaled.compress(Bitmap.CompressFormat.JPEG, 100, out)) null else out.toByteArray()
+            // Process targets from largest to smallest so smaller sizes cascade
+            // from the already-downscaled bitmap instead of re-shrinking decoded.
+            val order = targets.indices.sortedByDescending { max(targets[it].first, targets[it].second) }
+            val out = arrayOfNulls<ByteArray>(targets.size)
+            var current = decoded
+            try {
+                for (idx in order) {
+                    val (targetWidth, targetHeight) = targets[idx]
+                    val source = if (current.width >= targetWidth && current.height >= targetHeight) {
+                        current
+                    } else {
+                        decoded
                     }
-                } finally {
-                    if (scaled !== decoded) scaled.recycle()
+                    val scaled = shrink(source, targetWidth, targetHeight)
+                    if (scaled !== current && current !== decoded) {
+                        current.recycle()
+                    }
+                    current = scaled
+                    out[idx] = ByteArrayOutputStream(32 * 1024).use { buf ->
+                        if (!scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, buf)) null else buf.toByteArray()
+                    }
                 }
+            } finally {
+                if (current !== decoded) current.recycle()
             }
+            return out
         } finally {
             decoded.recycle()
         }
     }
+
+    private const val JPEG_QUALITY = 88
 
     private fun shrink(source: Bitmap, targetWidth: Int, targetHeight: Int): Bitmap {
         var current = source

@@ -96,4 +96,6 @@ internal class ControllerSystemBridge(private val core: ControllerBridge) : Syst
             onResult(err == null && ok == true)
         }
     }
+
+    override fun copyText(text: String, toastMessage: String) = core.act { c.copyText(text, toastMessage) }
 }

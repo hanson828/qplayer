@@ -20,8 +20,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.unit.dp
@@ -44,7 +44,7 @@ fun SearchModePill(text: String, selected: Boolean, onClick: () -> Unit, modifie
         tween(Ui.motionBase, easing = Ui.easeEnter),
         label = "pillFill",
     )
-    val washAlpha by animateFloatAsState(
+    val washAlphaState = animateFloatAsState(
         if (!selected && (hovered || pressed)) 1f else 0f,
         tween(Ui.motionFast, easing = Ui.easeEnter),
         label = "pillWash",
@@ -59,7 +59,12 @@ fun SearchModePill(text: String, selected: Boolean, onClick: () -> Unit, modifie
             .clickable(source, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.matchParentSize().alpha(washAlpha).background(if (pressed) colors.surfacePressed else colors.surfaceHover, CircleShape))
+        Box(
+            Modifier
+                .matchParentSize()
+                .graphicsLayer { alpha = washAlphaState.value }
+                .background(if (pressed) colors.surfacePressed else colors.surfaceHover, CircleShape),
+        )
         BasicText(
             text,
             Modifier.padding(horizontal = Ui.space4),

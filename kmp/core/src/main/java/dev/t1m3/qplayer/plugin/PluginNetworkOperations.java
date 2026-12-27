@@ -29,20 +29,36 @@ final class PluginNetworkOperations {
     private final ThreadLocal<Operation> current = new ThreadLocal<>();
     private final CompletableFuture<Void> terminated = new CompletableFuture<>();
     private final ExecutorService workers;
-    private final OkHttpClient http = new OkHttpClient.Builder()
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .writeTimeout(0, TimeUnit.MILLISECONDS)
-            .build();
-    private boolean stopped;
+    private final OkHttpClient http;
+    private final boolean ownsHttpPool;
+    private volatile boolean stopped;
 
     PluginNetworkOperations(int concurrency, String threadName) {
+        this(concurrency, threadName, null);
+    }
+
+    PluginNetworkOperations(int concurrency, String threadName, OkHttpClient sharedClient) {
         java.util.Objects.requireNonNull(threadName);
+        if (sharedClient != null) {
+            this.http = sharedClient;
+            this.ownsHttpPool = false;
+        } else {
+            this.http = new OkHttpClient.Builder()
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .writeTimeout(30, TimeUnit.SECONDS)
+                    .build();
+            this.ownsHttpPool = true;
+        }
         workers = Executors.newFixedThreadPool(concurrency, runnable -> {
             Thread thread = new Thread(runnable, threadName);
             thread.setDaemon(true);
             return thread;
         });
+    }
+
+    OkHttpClient httpClient() {
+        return http;
     }
 
     <T> CompletableFuture<T> submit(IoSupplier<T> supplier) {
@@ -117,12 +133,10 @@ final class PluginNetworkOperations {
     }
 
     void checkCancelled() throws InterruptedIOException {
-        synchronized (lock) {
-            Operation operation = current.get();
-            if (stopped || (operation != null && operation.cancelled)
-                    || Thread.currentThread().isInterrupted()) {
-                throw new InterruptedIOException("network operation was stopped");
-            }
+        Operation operation = current.get();
+        if (stopped || (operation != null && operation.cancelled)
+                || Thread.currentThread().isInterrupted()) {
+            throw new InterruptedIOException("network operation was stopped");
         }
     }
 
@@ -206,7 +220,7 @@ final class PluginNetworkOperations {
         boolean complete;
         synchronized (lock) { complete = stopped && active.isEmpty(); }
         if (complete) {
-            http.connectionPool().evictAll();
+            if (ownsHttpPool) http.connectionPool().evictAll();
             terminated.complete(null);
         }
     }
@@ -220,7 +234,7 @@ final class PluginNetworkOperations {
         Thread runner;
         boolean started;
         boolean finished;
-        boolean cancelled;
+        volatile boolean cancelled;
     }
 
     final class Scope implements AutoCloseable {

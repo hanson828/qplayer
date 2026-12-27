@@ -137,4 +137,26 @@ public class LyricScrollControllerTest {
         line.syllables.add(new Syllable(text, startMs, 500L));
         return line;
     }
+
+    @Test
+    public void wheelDuringReturnContinuesFromRenderedOffsetAndHoldsWhenPaused() {
+        LyricScrollController controller = new LyricScrollController();
+        controller.setViewport(100f, 0f, 5000f);
+        controller.setLastRenderedOffset(100f);
+        // Enter active scroll at 100f, then let idle timeout trigger returning=true
+        controller.pointerDown(200f, 0L);
+        controller.pointerUp(10_000_000L);
+        controller.step(0f, 0L, 1);
+        controller.step(0f, 5_000_000_000L, 2);
+
+        // Returning frame rendered at 420f; wheel should start from 420f, not stale 100f
+        controller.setLastRenderedOffset(420f);
+        controller.wheel(1f); // 420 - 48 = 372
+        long baseNs = 6_000_000_000L;
+        assertEquals(372f, controller.step(0f, baseNs, 3), 0.001f);
+
+        // Staying paused at anchorIndex=3 beyond IDLE_RETURN_NS (4s) must NOT snap back
+        assertEquals(372f, controller.step(0f, baseNs + 10_000_000_000L, 3), 0.001f);
+        assertTrue(controller.isActive());
+    }
 }

@@ -47,6 +47,8 @@ import dev.t1m3.qplayer.app.JsonSettingsStore
 import dev.t1m3.qplayer.app.LocalLyricFontFamily
 import dev.t1m3.qplayer.app.QPlayerApp
 import dev.t1m3.qplayer.app.QPlayerTheme
+import dev.t1m3.qplayer.app.configureDesktopCoilImageLoader
+import dev.t1m3.qplayer.app.trimDesktopCoilMemoryCache
 import dev.t1m3.qplayer.app.bridge.Insets
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.components.LocalMiuixMenuVisibility
@@ -121,6 +123,7 @@ fun main(args: Array<String>) {
     if (windows) configureWindowsAppIdentity()
     // Library scans downscale covers with Compose's Skia binding.
     CoverScaler.install(SkikoCoverScaler)
+    configureDesktopCoilImageLoader()
     DesktopCredentialProtection.install()
     val version = appVersion()
     // Plugins are version-checked while the controller starts them.
@@ -140,7 +143,10 @@ fun main(args: Array<String>) {
 
     // Closing the window keeps playback in the tray; quit lives in the tray menu.
     var windowVisible by mutableStateOf(true)
-    val hideToTray = { windowVisible = false }
+    val hideToTray = {
+        windowVisible = false
+        trimDesktopCoilMemoryCache()
+    }
     val hostServices = DesktopHostServices(hideToTray)
     val hostWindow = DesktopHostWindow(hideToTray)
     hostServices.installControllerHooks(controller, settings)

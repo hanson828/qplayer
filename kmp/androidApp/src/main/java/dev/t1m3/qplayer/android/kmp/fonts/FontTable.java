@@ -32,7 +32,24 @@ final class FontTable {
             row = new ArrayList<>();
             faces.put(key, row);
         }
+        String abs = file.getAbsolutePath();
+        for (int i = 0; i < row.size(); i++) {
+            if (row.get(i).file.getAbsolutePath().equals(abs)) {
+                row.set(i, new Face(file, face.weight));
+                return;
+            }
+        }
         row.add(new Face(file, face.weight));
+    }
+
+    FontTable copyWith(File file, OpenTypeFace face) {
+        FontTable copy = new FontTable();
+        copy.displayNames.putAll(displayNames);
+        for (Map.Entry<String, List<Face>> entry : faces.entrySet()) {
+            copy.faces.put(entry.getKey(), new ArrayList<>(entry.getValue()));
+        }
+        copy.add(file, face);
+        return copy;
     }
 
     String[] families() {

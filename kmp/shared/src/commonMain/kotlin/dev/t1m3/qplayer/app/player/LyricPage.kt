@@ -99,38 +99,49 @@ fun LyricPage(
     modifier: Modifier = Modifier,
     panelBackdrop: Backdrop? = null,
     onPanelBackdropNeededChanged: (Boolean) -> Unit = {},
+    onSleepTimerRequested: () -> Unit = {},
 ) {
     val playback by bridge.playback.state.collectDerived { it.copy(positionMs = 0L) }
-    val lyrics by bridge.lyrics.state.collectAsState()
+    val lyricsOpen by bridge.lyrics.state.collectDerived { it.lyricsOpen }
+    val temperaOpen by bridge.lyrics.state.collectDerived { it.temperaOpen }
     val settings by bridge.settings.state.collectAsState()
     val system by bridge.system.state.collectAsState()
 
     KeepScreenOn(
-        (lyrics.lyricsOpen || lyrics.temperaOpen) && playback.playing && settings.bool(KeepAwakeKey),
+        (lyricsOpen || temperaOpen) && playback.playing && settings.bool(KeepAwakeKey),
     )
 
     val dragState = remember { mutableStateOf(false) }
+    var dismissPending by remember { mutableStateOf(false) }
     var slideVelocity by remember(motion) { mutableFloatStateOf(0f) }
     var overlayPanelOpen by remember { mutableStateOf(false) }
-    LaunchedEffect(lyrics.lyricsOpen) {
-        if (!lyrics.lyricsOpen) {
+    LaunchedEffect(lyricsOpen) {
+        if (!lyricsOpen) {
             dragState.value = false
+            dismissPending = false
             overlayPanelOpen = false
         }
     }
-    LaunchedEffect(lyrics.lyricsOpen, motion) {
-        val target = if (lyrics.lyricsOpen) 1f else 0f
+    LaunchedEffect(dismissPending) {
+        if (dismissPending) {
+            delay(500L)
+            dismissPending = false
+        }
+    }
+    val openTarget = lyricsOpen && !dismissPending
+    LaunchedEffect(openTarget, motion) {
+        val target = if (openTarget) 1f else 0f
         val durationScale = coroutineContext[MotionDurationScale]
         val stiffness = 380f
         val damping = 2f * 0.90f * sqrt(stiffness)
         while (true) {
-            if (dragState.value && lyrics.lyricsOpen) {
+            if (dragState.value && openTarget) {
                 snapshotFlow { dragState.value }.first { !it }
                 continue
             }
             if (motion.slide == target && abs(slideVelocity) < 0.01f) {
                 slideVelocity = 0f
-                if (!lyrics.lyricsOpen) break
+                if (!openTarget) break
                 snapshotFlow { dragState.value }.first { it }
                 continue
             }
@@ -140,9 +151,9 @@ fun LyricPage(
                 continue
             }
             var previous = 0L
-            while ((motion.slide != target || abs(slideVelocity) >= 0.01f) && !(dragState.value && lyrics.lyricsOpen)) {
+            while ((motion.slide != target || abs(slideVelocity) >= 0.01f) && !(dragState.value && openTarget)) {
                 withFrameNanos { now ->
-                    if (dragState.value && lyrics.lyricsOpen) return@withFrameNanos
+                    if (dragState.value && openTarget) return@withFrameNanos
                     val scale = durationScale?.scaleFactor ?: 1f
                     val rawDt = if (previous == 0L) (1f / 120f) else ((now - previous) / 1_000_000_000f).coerceIn(0.001f, 0.032f)
                     previous = now
@@ -177,16 +188,18 @@ fun LyricPage(
             }
         }
     }
+    val shown by remember(motion) { derivedStateOf { motion.slide > 0.001f } }
+    val overlayVisible = shown || lyricsOpen
     if (!scene.interpolatesProgress) {
-        val positionMs by bridge.playback.state.collectDerived { it.positionMs }
-        SideEffect {
-            motion.progress = if (playback.durationMs > 0) {
-                (positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f)
-            } else 0f
+        LaunchedEffect(bridge, motion, overlayVisible) {
+            if (!overlayVisible) return@LaunchedEffect
+            bridge.playback.state.collect { state ->
+                motion.progress = if (state.durationMs > 0L) {
+                    (state.positionMs.toFloat() / state.durationMs).coerceIn(0f, 1f)
+                } else 0f
+            }
         }
     }
-    val shown by remember(motion) { derivedStateOf { motion.slide > 0.001f } }
-    val overlayVisible = shown || lyrics.lyricsOpen
     val viewport = remember { LyricAnchor() }
     var overlayWarm by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
@@ -198,7 +211,7 @@ fun LyricPage(
 
     val density = LocalDensity.current
     val viewConfig = LocalViewConfiguration.current
-    val canDismissDrag by rememberUpdatedState(lyrics.lyricsOpen && !overlayPanelOpen)
+    val canDismissDrag by rememberUpdatedState(lyricsOpen && !dismissPending && !overlayPanelOpen)
     val latestClose by rememberUpdatedState(onCloseRequested)
     // Safe-zone margins keep swipe-down out of system pull-down / edge-back / nav-bar regions
     // even when immersive mode drops system.insets.top to 0.
@@ -212,7 +225,7 @@ fun LyricPage(
     val minFlingVelPx = with(density) { 650.dp.toPx() }
     val minFlingDistPx = with(density) { 24.dp.toPx() }
 
-    val dismissGesture = if (lyrics.lyricsOpen && !overlayPanelOpen) {
+    val dismissGesture = if (lyricsOpen && !overlayPanelOpen) {
         Modifier.pointerInput(motion, dismissSlopPx) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = true)
@@ -271,8 +284,11 @@ fun LyricPage(
                         }
                     }
                 } finally {
+                    if (dismissed) {
+                        dismissPending = true
+                        latestClose()
+                    }
                     dragState.value = false
-                    if (dismissed) latestClose()
                 }
             }
         }
@@ -281,7 +297,7 @@ fun LyricPage(
     }
 
     val input = when {
-        lyrics.lyricsOpen -> Modifier.blockPointerInputBelow()
+        lyricsOpen -> Modifier.blockPointerInputBelow()
         shown -> LyricExitInput
         else -> Modifier
     }
@@ -298,7 +314,7 @@ fun LyricPage(
                 .then(dismissGesture),
         ) {
             // Keep the shared scene composed so it can prepare cover/text before opening.
-            if (scene.interpolatesProgress || shown || lyrics.lyricsOpen) {
+            if (scene.interpolatesProgress || shown || lyricsOpen) {
                 Box(
                     Modifier
                         .fillMaxSize()
@@ -308,12 +324,12 @@ fun LyricPage(
                             scaleY = s
                         },
                 ) {
-                    scene.content(playback, lyrics, bridge, motion)
+                    LyricSceneHost(scene, playback, bridge, motion)
                 }
             }
             if (shown) LyricCoverFlight(viewport, Modifier.matchParentSize())
             if (overlayWarm || overlayVisible) {
-                CompositionLocalProvider(LocalLyricInteractive provides lyrics.lyricsOpen) {
+                CompositionLocalProvider(LocalLyricInteractive provides lyricsOpen) {
                     LyricOverlay(
                         bridge = bridge,
                         motion = motion,
@@ -323,6 +339,7 @@ fun LyricPage(
                         onPanelOpenChanged = { overlayPanelOpen = it },
                         panelBackdrop = panelBackdrop,
                         onPanelBackdropNeededChanged = onPanelBackdropNeededChanged,
+                        onSleepTimerRequested = onSleepTimerRequested,
                         modifier = Modifier
                             .padding(start = insets.left.dp, end = insets.right.dp)
                             .layout { measurable, constraints ->
@@ -338,6 +355,19 @@ fun LyricPage(
             }
         }
     }
+}
+
+// Isolates full LyricsState collection to the scene box so LyricPage itself does not
+// recompose on every lyric line advance while closed or open.
+@Composable
+private fun LyricSceneHost(
+    scene: LyricScene,
+    playback: dev.t1m3.qplayer.app.bridge.PlaybackState,
+    bridge: PlayerBridge,
+    motion: LyricMotion,
+) {
+    val lyrics by bridge.lyrics.state.collectAsState()
+    scene.content(playback, lyrics, bridge, motion)
 }
 
 // The exiting player remains visible but no longer owns input. In particular,

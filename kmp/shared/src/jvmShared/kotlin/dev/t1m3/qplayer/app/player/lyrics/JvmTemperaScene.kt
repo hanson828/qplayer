@@ -55,6 +55,8 @@ class JvmTemperaScene<G : TemperaGraphics>(
         val latestPlaying by rememberUpdatedState(playing)
         val staticBg by bridge.settings.state.collectDerived { it.int(SettingsCatalog.BG_MODE_KEY, 0) == 1 }
         val latestStatic by rememberUpdatedState(staticBg)
+        val layerImages by bridge.settings.state.collectDerived { it.bool("temperaImages") }
+        val latestImages by rememberUpdatedState(layerImages)
         val seedRev = motion.temperaSeedRevision
         val latestSeedRev by rememberUpdatedState(seedRev)
         LaunchedEffect(seedRev) {
@@ -67,13 +69,22 @@ class JvmTemperaScene<G : TemperaGraphics>(
             if (!started) return@LaunchedEffect
             // The exit still completes while playback is paused; active playback runs at native VSync.
             var seenSeedRev = latestSeedRev
+            var seenFrame = bridge.temperaFrame.value
             while (hostActive && (open || page.opacity() > 0f)) {
-                if (latestStatic && open && page.opacity() >= 1f && !latestPlaying && latestSeedRev == seenSeedRev) {
-                    snapshotFlow { latestPlaying || !latestStatic || !hostActive || latestSeedRev != seenSeedRev }.first { it }
+                val curFrame = bridge.temperaFrame.value
+                if ((latestStatic || !latestImages) && open && page.opacity() >= 1f &&
+                    !latestPlaying && latestSeedRev == seenSeedRev && curFrame === seenFrame
+                ) {
+                    snapshotFlow {
+                        latestPlaying || (!latestStatic && latestImages) || !hostActive ||
+                            latestSeedRev != seenSeedRev || bridge.temperaFrame.value !== seenFrame
+                    }.first { it }
                     seenSeedRev = latestSeedRev
+                    seenFrame = bridge.temperaFrame.value
                     continue
                 }
                 seenSeedRev = latestSeedRev
+                seenFrame = curFrame
                 withFrameNanos {
                     if (hostActive) {
                         page.advanceFade(open, it)

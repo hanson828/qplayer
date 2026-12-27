@@ -17,7 +17,9 @@ import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -25,13 +27,22 @@ import java.util.stream.Stream;
 
 /** Stage audio and sidecars together before publishing them to a pinned destination. */
 public final class SongDownload {
-    private static final Executor IO = Executors.newCachedThreadPool(task -> {
-        Thread thread = new Thread(task, "qplayer-song-save");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private static final Executor IO = createIoExecutor();
     private static final String[] COMPOUND_SUFFIXES = {
             ".wordtime.lrc", ".translation.lrc", ".romaji.lrc", ".romaji.lys"};
+
+    private static Executor createIoExecutor() {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                4, 4, 30L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                task -> {
+                    Thread thread = new Thread(task, "qplayer-song-save");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
 
     private SongDownload() {}
 

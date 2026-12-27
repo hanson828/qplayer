@@ -20,28 +20,39 @@ object SkikoCoverScaler : CoverScaler {
             val height = full.height
             if (width <= 0 || height <= 0) return null
             val longest = max(width, height)
-            Array(maxEdges.size) { i ->
-                encodeScaled(full, width, height, min(1f, maxEdges[i].toFloat() / longest))
+            val order = maxEdges.indices.sortedByDescending { maxEdges[it] }
+            val out = arrayOfNulls<ByteArray>(maxEdges.size)
+            var source: Image = full
+            try {
+                for (idx in order) {
+                    val factor = min(1f, maxEdges[idx].toFloat() / longest)
+                    val targetWidth = max(1, Math.round(width * factor))
+                    val targetHeight = max(1, Math.round(height * factor))
+                    val scaled = scaleImage(source, targetWidth, targetHeight)
+                    if (source !== full) source.close()
+                    source = scaled
+                    out[idx] = scaled.encodeToData(EncodedImageFormat.JPEG, JPEG_QUALITY)?.use { it.bytes }
+                }
+            } finally {
+                if (source !== full) source.close()
             }
+            out
         }
 
-    private fun encodeScaled(full: Image, width: Int, height: Int, factor: Float): ByteArray? {
-        val targetWidth = max(1, Math.round(width * factor))
-        val targetHeight = max(1, Math.round(height * factor))
-        return Surface.makeRasterN32Premul(targetWidth, targetHeight).use { surface ->
+    private fun scaleImage(source: Image, targetWidth: Int, targetHeight: Int): Image =
+        Surface.makeRasterN32Premul(targetWidth, targetHeight).use { surface ->
             // Trilinear: box-averaged mip levels antialias the one-time shrink where a
             // single bilinear pass would skip source pixels.
             surface.canvas.drawImageRect(
-                full,
-                Rect.makeXYWH(0f, 0f, width.toFloat(), height.toFloat()),
+                source,
+                Rect.makeXYWH(0f, 0f, source.width.toFloat(), source.height.toFloat()),
                 Rect.makeXYWH(0f, 0f, targetWidth.toFloat(), targetHeight.toFloat()),
                 FilterMipmap(FilterMode.LINEAR, MipmapMode.LINEAR),
                 null,
                 true,
             )
-            surface.makeImageSnapshot().use { scaled ->
-                scaled.encodeToData(EncodedImageFormat.JPEG)?.use { it.bytes }
-            }
+            surface.makeImageSnapshot()
         }
-    }
+
+    private const val JPEG_QUALITY = 88
 }

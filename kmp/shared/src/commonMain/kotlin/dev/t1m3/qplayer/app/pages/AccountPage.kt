@@ -107,7 +107,6 @@ fun AccountPage(host: PageHost, modifier: Modifier = Modifier) {
         val heroHeight = with(density) { heroHeightPx.toDp() }
         val infoHeight = with(density) { infoHeightPx.toDp() }
         val infoY = if (compact) avatarSize + Ui.space4 else ((avatarSize - infoHeight) / 2).coerceAtLeast(0.dp)
-        val contentY = with(density) { scroll.value.toDp() }
         val colors = Ui.colors
 
         ScrollBarBox(
@@ -181,8 +180,8 @@ fun AccountPage(host: PageHost, modifier: Modifier = Modifier) {
             title = bridge.text("account.title"),
             onBack = host::popPage,
             modifier = Modifier.align(Alignment.TopStart),
-            titleOpacity = ((contentY - heroY - infoY) / 40.dp).coerceIn(0f, 1f),
-            elevated = contentY > heroY + heroHeight - Ui.headerHeight,
+            titleOpacityProvider = { ((with(density) { scroll.value.toDp() } - heroY - infoY) / 40.dp).coerceIn(0f, 1f) },
+            elevatedProvider = { with(density) { scroll.value.toDp() } > heroY + heroHeight - Ui.headerHeight },
         )
     }
 

@@ -77,8 +77,19 @@ internal class FluidGlesRenderer(window: Surface) {
         val next = current
         val old = previous
         val scaled = !frame.staticMode && (next != null || old != null)
-        val renderWidth = if (scaled) (width + 1) / 2 else width
-        val renderHeight = if (scaled) (height + 1) / 2 else height
+        val (renderWidth, renderHeight) = if (scaled) {
+            val halfW = (width + 1) / 2
+            val halfH = (height + 1) / 2
+            val maxDim = maxOf(halfW, halfH)
+            if (maxDim > MAX_OFFSCREEN_DIM) {
+                val factor = MAX_OFFSCREEN_DIM.toFloat() / maxDim
+                (halfW * factor).toInt().coerceAtLeast(1) to (halfH * factor).toInt().coerceAtLeast(1)
+            } else {
+                halfW to halfH
+            }
+        } else {
+            width to height
+        }
         if (scaled) bindTarget(renderWidth, renderHeight)
         else glBindFramebuffer(GL_FRAMEBUFFER, 0)
         glViewport(0, 0, renderWidth, renderHeight)
@@ -144,11 +155,12 @@ internal class FluidGlesRenderer(window: Surface) {
         glUniform1f(shader.alpha, alpha)
         glUniform1f(shader.time, frame.time)
         glUniform1f(shader.saturation, frame.saturation)
-        bindTexture(if (style == FLUID_PIXI) cover.raw else cover.adjusted, shader.source)
+        bindTexture(if (style == FLUID_PIXI) cover.rawTexture() else cover.adjustedTexture(), shader.source)
         if (style == FLUID_MESH) {
             // Same aspect fit as the Skia mesh, but positions are already GL clip coords.
             val aspect = width.toFloat() / height
             glUniform2f(shader.fit, maxOf(1f, 1f / aspect), maxOf(1f, aspect))
+            cover.ensureMeshUploaded()
             vertexAttribute(POSITION, cover.positions)
             glEnableVertexAttribArray(UV)
             vertexAttribute(UV, cover.uv)
@@ -163,7 +175,7 @@ internal class FluidGlesRenderer(window: Surface) {
             }
             if (old != null) {
                 glActiveTexture(GL_TEXTURE1)
-                glBindTexture(GL_TEXTURE_2D, if (style == FLUID_PIXI) old.raw else old.adjusted)
+                glBindTexture(GL_TEXTURE_2D, if (style == FLUID_PIXI) old.rawTexture() else old.adjustedTexture())
                 glUniform1i(shader.previous, 1)
                 glActiveTexture(GL_TEXTURE0)
                 glUniform1f(shader.fade, frame.fraction)
@@ -246,28 +258,66 @@ internal class FluidGlesRenderer(window: Surface) {
     }
 
     private inner class GpuCover(val cover: FluidCover) {
-        val raw = uploadTexture(cover.raw)
-        val adjusted = uploadTexture(cover.adjusted)
-        val positions = uploadFloats(cover.mesh.normalizedPoints)
-        val uv = uploadFloats(cover.mesh.textureCoordinates)
-        val indexCount = cover.mesh.indices.size
-        val indices = uploadBuffer(GL_ELEMENT_ARRAY_BUFFER, java.nio.ShortBuffer.wrap(cover.mesh.indices),
-            indexCount * Short.SIZE_BYTES)
+        private var raw = 0
+        private var adjusted = 0
+        var positions = 0
+            private set
+        var uv = 0
+            private set
+        var indexCount = 0
+            private set
+        var indices = 0
+            private set
+
+        fun rawTexture(): Int {
+            if (raw == 0) raw = uploadTexture(cover.raw)
+            return raw
+        }
+
+        fun adjustedTexture(): Int {
+            if (adjusted == 0) adjusted = uploadTexture(cover.adjusted)
+            return adjusted
+        }
+
+        fun ensureMeshUploaded() {
+            if (positions != 0) return
+            val mesh = cover.mesh
+            positions = uploadFloats(mesh.normalizedPoints)
+            uv = uploadFloats(mesh.textureCoordinates)
+            indexCount = mesh.indices.size
+            indices = uploadBuffer(GL_ELEMENT_ARRAY_BUFFER, java.nio.ShortBuffer.wrap(mesh.indices),
+                indexCount * Short.SIZE_BYTES)
+        }
 
         private fun uploadFloats(data: FloatArray): Int =
             uploadBuffer(GL_ARRAY_BUFFER, java.nio.FloatBuffer.wrap(data), data.size * Float.SIZE_BYTES)
 
         fun close() {
-            names[0] = raw
-            glDeleteTextures(1, names, 0)
-            names[0] = adjusted
-            glDeleteTextures(1, names, 0)
-            names[0] = positions
-            glDeleteBuffers(1, names, 0)
-            names[0] = uv
-            glDeleteBuffers(1, names, 0)
-            names[0] = indices
-            glDeleteBuffers(1, names, 0)
+            if (raw != 0) {
+                names[0] = raw
+                glDeleteTextures(1, names, 0)
+                raw = 0
+            }
+            if (adjusted != 0) {
+                names[0] = adjusted
+                glDeleteTextures(1, names, 0)
+                adjusted = 0
+            }
+            if (positions != 0) {
+                names[0] = positions
+                glDeleteBuffers(1, names, 0)
+                positions = 0
+            }
+            if (uv != 0) {
+                names[0] = uv
+                glDeleteBuffers(1, names, 0)
+                uv = 0
+            }
+            if (indices != 0) {
+                names[0] = indices
+                glDeleteBuffers(1, names, 0)
+                indices = 0
+            }
         }
     }
 
@@ -304,6 +354,7 @@ internal class FluidGlesRenderer(window: Surface) {
     private companion object {
         const val POSITION = 0
         const val UV = 1
+        const val MAX_OFFSCREEN_DIM = 512
 
         fun directBytes(size: Int): ByteBuffer = ByteBuffer.allocateDirect(size).order(ByteOrder.nativeOrder())
 

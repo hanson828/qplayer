@@ -17,8 +17,9 @@ internal actual fun lyricTexture(image: ImageBitmap): Shader {
 }
 
 internal actual fun writeLyricHaloPixels(image: ImageBitmap, argb: IntArray) {
-    val premultiplied = ByteArray(argb.size * 4)
-    for (i in argb.indices) {
+    val count = image.width * image.height
+    val premultiplied = ByteArray(count * 4)
+    for (i in 0 until count) {
         val alpha = (argb[i] ushr 24).toByte()
         val p = i * 4
         premultiplied[p] = alpha

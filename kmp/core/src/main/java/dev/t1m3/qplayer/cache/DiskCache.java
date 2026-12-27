@@ -80,18 +80,46 @@ public final class DiskCache {
      *  deleting it out from under the still-open player mid-playback and
      *  surfacing as a spurious "track completed" / auto-skip. Transient, not
      *  persisted: only ever needs to protect whatever is playing right now. */
+    private static final char[] HEX = "0123456789abcdef".toCharArray();
+    private static final ThreadLocal<MessageDigest> SHA256 = ThreadLocal.withInitial(() -> {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (GeneralSecurityException e) {
+            throw new AssertionError(e);
+        }
+    });
+    private static final java.util.regex.Pattern POSITIVE_DIGITS =
+            java.util.regex.Pattern.compile("[1-9][0-9]*");
+    private static final java.util.regex.Pattern ACTIVELY_CACHED_LINE =
+            java.util.regex.Pattern.compile("[A-Za-z0-9._-]{1,128}");
+
     private volatile String currentlyPlayingKey;
-    private String currentlyPlayingLegacyKey;
+    private volatile String currentlyPlayingLegacyKey;
 
     /** Writers own both the destination and its staging sibling until promotion
      *  and any manual pin have completed. Eviction never owns a staging file. */
     private final Set<Path> activeWrites = new HashSet<>();
+    private static final long MAX_IMAGE_DOWNLOAD_BYTES = 32L * 1024L * 1024L;
+    private static final long MAX_AUDIO_DOWNLOAD_BYTES = 512L * 1024L * 1024L;
+    /** Running byte total across AUDIO, LYRIC and IMAGE; {@code -1} triggers a full scan. */
+    private long trackedMainBytes = -1L;
+    /** Running byte total of evictable (non-protected) files; {@code -1} triggers a scan when over limit. */
+    private long trackedEvictableBytes = -1L;
+    /** Running committed file count in THUMB64; {@code -1} triggers a full scan. */
+    private int trackedThumb64Count = -1;
+    private int evictScanCount = 0;
 
     public final class WriteLease implements AutoCloseable {
         private final Path target;
+        private final boolean tracksMainBudget;
+        private final long previousSize;
         private boolean closed;
 
-        private WriteLease(Path target) { this.target = target; }
+        private WriteLease(Path target, boolean tracksMainBudget, long previousSize) {
+            this.target = target;
+            this.tracksMainBudget = tracksMainBudget;
+            this.previousSize = previousSize;
+        }
 
         @Override public void close() {
             synchronized (DiskCache.this) {
@@ -99,7 +127,17 @@ public final class DiskCache {
                 closed = true;
                 activeWrites.remove(target);
                 activeWrites.remove(StorageFiles.pendingPath(target));
-                evictIfNeeded();
+                if (tracksMainBudget) {
+                    File file = target.toFile();
+                    long afterSize = file.isFile() ? file.length() : 0L;
+                    if (trackedMainBytes >= 0L) {
+                        trackedMainBytes = Math.max(0L, trackedMainBytes - previousSize + afterSize);
+                    }
+                    if (trackedEvictableBytes >= 0L && afterSize > previousSize) {
+                        trackedEvictableBytes += (afterSize - previousSize);
+                    }
+                    evictIfNeeded();
+                }
             }
         }
     }
@@ -108,7 +146,29 @@ public final class DiskCache {
         Path target = Paths.get(targetPath).toAbsolutePath().normalize();
         if (!activeWrites.add(target)) throw new IllegalStateException("Cache write already active: " + target);
         activeWrites.add(StorageFiles.pendingPath(target));
-        return new WriteLease(target);
+        boolean tracksMainBudget = isMainBudgetPath(target);
+        long previousSize = 0L;
+        if (tracksMainBudget) {
+            File file = target.toFile();
+            if (file.isFile()) previousSize = file.length();
+        }
+        return new WriteLease(target, tracksMainBudget, previousSize);
+    }
+
+    private boolean isMainBudgetPath(Path normalizedTarget) {
+        Path parent = normalizedTarget.getParent();
+        if (parent == null || parent.getFileName() == null) return true;
+        return !THUMB64.equals(parent.getFileName().toString());
+    }
+
+    private boolean isAudioPath(Path normalizedTarget) {
+        Path parent = normalizedTarget.getParent();
+        return parent != null && parent.getFileName() != null
+                && AUDIO.equals(parent.getFileName().toString());
+    }
+
+    synchronized int evictScanCountForTest() {
+        return evictScanCount;
     }
 
     private boolean isCommitted(File file) {
@@ -124,34 +184,56 @@ public final class DiskCache {
                 || stem.equals(currentlyPlayingLegacyKey);
     }
 
-    public synchronized void setCurrentlyPlaying(long neteaseId) {
-        currentlyPlayingKey = neteaseId > 0 ? Long.toString(neteaseId) : null;
+    public void setCurrentlyPlaying(long neteaseId) {
         currentlyPlayingLegacyKey = null;
+        currentlyPlayingKey = neteaseId > 0 ? Long.toString(neteaseId) : null;
     }
 
-    public synchronized void setCurrentlyPlaying(String mediaId) {
-        currentlyPlayingKey = mediaId != null && !mediaId.isEmpty() ? audioKey(mediaId) : null;
-        currentlyPlayingLegacyKey = null;
+    public void setCurrentlyPlaying(String mediaId) {
+        String key = mediaId != null && !mediaId.isEmpty() ? audioKey(mediaId) : null;
+        String legacy = null;
         try {
             dev.t1m3.qplayer.media.MediaId id = dev.t1m3.qplayer.media.MediaId.parse(mediaId);
-            if ("netease".equals(id.provider()) && id.nativeId().matches("[1-9][0-9]*")) {
-                currentlyPlayingLegacyKey = id.nativeId();
+            if ("netease".equals(id.provider()) && POSITIVE_DIGITS.matcher(id.nativeId()).matches()) {
+                legacy = id.nativeId();
             }
         } catch (IllegalArgumentException | NullPointerException ignored) {
         }
+        currentlyPlayingKey = key;
+        currentlyPlayingLegacyKey = legacy;
     }
 
-    public synchronized void clearCurrentlyPlaying() {
+    public void clearCurrentlyPlaying() {
         currentlyPlayingKey = null;
         currentlyPlayingLegacyKey = null;
+    }
+
+    /** Single directory listing of cached audio filename stems (without {@code .cache}). */
+    public Set<String> cachedAudioStems() {
+        File dir = new File(baseDir, AUDIO);
+        String[] names = dir.list();
+        if (names == null || names.length == 0) return Collections.emptySet();
+        Set<String> stems = new HashSet<>(names.length * 2);
+        for (String name : names) {
+            if (name.endsWith(".cache")) {
+                stems.add(name.substring(0, name.length() - 6));
+            }
+        }
+        return stems;
+    }
+
+    /** Audio cache key (stem) for a canonical media id. */
+    public static String audioCacheStem(String mediaId) {
+        return mediaId == null || mediaId.isEmpty() ? "" : hashedKey(mediaId);
     }
 
     public DiskCache(long maxSizeMB) {
         this.maxSizeBytes = maxSizeMB * 1024L * 1024L;
     }
 
-    public void setMaxSizeMB(long mb) {
+    public synchronized void setMaxSizeMB(long mb) {
         this.maxSizeBytes = mb * 1024L * 1024L;
+        this.trackedMainBytes = -1L;
         evictIfNeeded();
     }
 
@@ -162,9 +244,15 @@ public final class DiskCache {
     /** Repoint the cache root (e.g. the desktop "custom cache location" setting).
      *  Does not move existing files — the caller decides whether to migrate or
      *  just let the old location go stale. */
-    public void setBaseDir(String dir) {
+    public synchronized void setBaseDir(String dir) {
         if (dir == null || dir.trim().isEmpty()) return;
         this.baseDir = Paths.get(dir, "cache").toString();
+        this.trackedMainBytes = -1L;
+        this.trackedEvictableBytes = -1L;
+        this.trackedThumb64Count = -1;
+        this.activelyCachedIds.clear();
+        this.activelyCachedDirty = false;
+        loadActivelyCached();
     }
 
     public String baseDir() {
@@ -176,14 +264,14 @@ public final class DiskCache {
     /** Resolve cache file for an audio track keyed by netease song id. */
     public String audioPath(long neteaseId) {
         if (neteaseId <= 0) return null;
-        return baseDir + "/" + AUDIO + "/" + neteaseId + ".cache";
+        return Paths.get(baseDir, AUDIO, neteaseId + ".cache").toString();
     }
 
     /** Provider-neutral audio path. Canonical ids are hashed so percent-encoded
      * native ids can never become filesystem syntax and filenames stay bounded. */
     public String audioPath(String mediaId) {
         if (mediaId == null || mediaId.isEmpty()) return null;
-        return baseDir + "/" + AUDIO + "/" + audioKey(mediaId) + ".cache";
+        return Paths.get(baseDir, AUDIO, audioKey(mediaId) + ".cache").toString();
     }
 
     /** Sibling the downloader writes into before promoting to {@link #audioPath}.
@@ -216,19 +304,19 @@ public final class DiskCache {
     /** Resolve cache file for AMLL TTML lyrics keyed by song id. */
     public String lyricPath(long songId) {
         if (songId <= 0) return null;
-        return baseDir + "/" + LYRIC + "/" + songId + ".ttml";
+        return Paths.get(baseDir, LYRIC, songId + ".ttml").toString();
     }
 
     /** Resolve cache file for Netease's own lyric payload (serialized YRC/LRC). */
     public String neteaseLyricPath(long songId) {
         if (songId <= 0) return null;
-        return baseDir + "/" + LYRIC + "/" + songId + ".nlrc";
+        return Paths.get(baseDir, LYRIC, songId + ".nlrc").toString();
     }
 
     /** Resolve cache file for a cover image keyed by a digest of its url. */
     public String imagePath(String url) {
         if (url == null || url.isEmpty()) return null;
-        return baseDir + "/" + IMAGE + "/" + hashedKey(url) + ".img";
+        return Paths.get(baseDir, IMAGE, hashedKey(url) + ".img").toString();
     }
 
     /** Resolve cache file for a 64x64 offline-playlist thumbnail, keyed by a
@@ -236,7 +324,7 @@ public final class DiskCache {
      *  param, e.g. {@code ?param=64y64} — same convention as {@link #imagePath}). */
     public String thumb64Path(String url) {
         if (url == null || url.isEmpty()) return null;
-        return baseDir + "/" + THUMB64 + "/" + hashedKey(url) + ".img";
+        return Paths.get(baseDir, THUMB64, hashedKey(url) + ".img").toString();
     }
 
     /** Adopt a file still stored under the pre-digest 32-bit-hash filename, so an
@@ -245,7 +333,7 @@ public final class DiskCache {
      *  eviction). Best-effort — a failed move just costs one re-download. */
     private void adoptLegacyHashedImage(String sub, String url, String target) {
         if (target == null || new File(target).isFile()) return;
-        File legacy = new File(baseDir + "/" + sub + "/" + Math.abs(url.hashCode()) + ".img");
+        File legacy = Paths.get(baseDir, sub, Math.abs(url.hashCode()) + ".img").toFile();
         if (!legacy.isFile()) return;
         try {
             Path destination = Paths.get(target);
@@ -265,20 +353,29 @@ public final class DiskCache {
     public boolean hasAudio(String mediaId) { return getAudioWithoutTouch(mediaId) != null; }
 
     /** Delete a single cached audio file (cached-songs list right-click menu). */
-    public boolean deleteAudio(long neteaseId) {
+    public synchronized boolean deleteAudio(long neteaseId) {
         String p = audioPath(neteaseId);
         if (p == null) return false;
         File f = new File(p);
+        long size = f.isFile() ? f.length() : 0L;
         boolean deleted = f.exists() && f.delete();
-        if (deleted) unmarkActivelyCached(neteaseId);
+        if (deleted) {
+            if (trackedMainBytes >= 0L) trackedMainBytes = Math.max(0L, trackedMainBytes - size);
+            unmarkActivelyCached(neteaseId);
+        }
         return deleted;
     }
 
-    public boolean deleteAudio(String mediaId) {
+    public synchronized boolean deleteAudio(String mediaId) {
         String path = getAudioWithoutTouch(mediaId);
         if (path == null) return false;
-        boolean deleted = new File(path).delete();
-        if (deleted) unmarkActivelyCachedKey(fileStem(path));
+        File f = new File(path);
+        long size = f.isFile() ? f.length() : 0L;
+        boolean deleted = f.delete();
+        if (deleted) {
+            if (trackedMainBytes >= 0L) trackedMainBytes = Math.max(0L, trackedMainBytes - size);
+            unmarkActivelyCachedKey(fileStem(path));
+        }
         return deleted;
     }
 
@@ -291,7 +388,7 @@ public final class DiskCache {
     /** Load the actively-cached id set from disk. Call once at startup (mirrors
      *  {@code SongMetaIndex.load()}/{@code PlaylistCacheIndex.load()}) — cheap
      *  no-op if the marker file doesn't exist yet. */
-    public void loadActivelyCached() {
+    public synchronized void loadActivelyCached() {
         try {
             Path p = Paths.get(activelyCachedPath());
             if (!Files.isRegularFile(p)) return;
@@ -300,7 +397,7 @@ public final class DiskCache {
             for (String line : text.split("\\R")) {
                 line = line.trim();
                 if (line.isEmpty()) continue;
-                if (line.matches("[A-Za-z0-9._-]{1,128}")) ids.add(line);
+                if (ACTIVELY_CACHED_LINE.matcher(line).matches()) ids.add(line);
             }
             activelyCachedIds.addAll(ids);
         } catch (Throwable e) {
@@ -459,8 +556,15 @@ public final class DiskCache {
      *  three sub-caches share via {@link #evictIfNeeded}. */
     public void cacheThumb64(String url) {
         String path = thumb64Path(url);
+        if (path == null) return;
+        boolean existedBefore = new File(path).isFile();
         downloadToFile(url, path, true);
-        evictThumb64IfOverCount();
+        synchronized (this) {
+            if (!existedBefore && new File(path).isFile() && trackedThumb64Count >= 0) {
+                trackedThumb64Count++;
+            }
+            evictThumb64IfOverCount();
+        }
     }
 
     // ---- size & cleanup ---------------------------------------------------
@@ -474,16 +578,53 @@ public final class DiskCache {
         return total;
     }
 
-    /** Delete all cached files. */
-    public void clearAll() {
+    /** Delete all cached files and drop active-cache markers for removed audio files. */
+    public synchronized void clearAll() {
         for (String sub : new String[]{AUDIO, LYRIC, IMAGE, THUMB64}) {
             deleteRecursive(new File(baseDir, sub));
         }
+        pruneMissingActivelyCached();
+        trackedMainBytes = -1L;
+        trackedThumb64Count = -1;
     }
 
     /** Delete all cached files of one type. */
-    public void clearType(String type) {
+    public synchronized void clearType(String type) {
         deleteRecursive(new File(baseDir, type));
+        if (AUDIO.equals(type)) {
+            pruneMissingActivelyCached();
+        }
+        if (THUMB64.equals(type)) {
+            trackedThumb64Count = -1;
+        } else if (AUDIO.equals(type) || LYRIC.equals(type) || IMAGE.equals(type)) {
+            trackedMainBytes = -1L;
+        }
+    }
+
+    private synchronized void pruneMissingActivelyCached() {
+        File audioDir = new File(baseDir, AUDIO);
+        boolean changed = false;
+        synchronized (activelyCachedIds) {
+            java.util.Iterator<String> it = activelyCachedIds.iterator();
+            while (it.hasNext()) {
+                String stem = it.next();
+                File target = new File(audioDir, stem + ".cache");
+                Path normalized = target.toPath().toAbsolutePath().normalize();
+                if (!target.isFile() && !activeWrites.contains(normalized)) {
+                    it.remove();
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            activelyCachedDirty = true;
+            saveActivelyCached();
+        } else if (activelyCachedIds.isEmpty()) {
+            try {
+                Files.deleteIfExists(Paths.get(activelyCachedPath()));
+            } catch (IOException ignored) {
+            }
+        }
     }
 
     // ---- internals --------------------------------------------------------
@@ -526,15 +667,38 @@ public final class DiskCache {
         WriteLease lease = null;
         try {
             lease = beginExternalWrite(path);
+            Path normalizedTarget = target.toAbsolutePath().normalize();
+            long maxBytes = isAudioPath(normalizedTarget) ? MAX_AUDIO_DOWNLOAD_BYTES : MAX_IMAGE_DOWNLOAD_BYTES;
             c = (HttpURLConnection) new URL(url).openConnection();
             c.setConnectTimeout(15000);
             c.setReadTimeout(30000);
             c.setRequestProperty("User-Agent", "qplayer/1.0");
+            int status = c.getResponseCode();
+            if (status < 200 || status >= 300) {
+                throw new IOException("HTTP " + status);
+            }
+            long expectedLength = c.getContentLengthLong();
+            if (expectedLength > maxBytes) {
+                throw new IOException("cache download exceeds limit: " + expectedLength + " > " + maxBytes);
+            }
+            long written = 0L;
             try (InputStream in = c.getInputStream();
                  FileOutputStream out = new FileOutputStream(pending.toFile())) {
                 byte[] buf = new byte[16384];
                 int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                while ((n = in.read(buf)) > 0) {
+                    written += n;
+                    if (written > maxBytes) {
+                        throw new IOException("cache download exceeded limit: " + maxBytes);
+                    }
+                    out.write(buf, 0, n);
+                }
+            }
+            if (written <= 0L) {
+                throw new IOException("empty cache download body");
+            }
+            if (expectedLength >= 0L && written != expectedLength) {
+                throw new IOException("truncated cache download: expected " + expectedLength + ", got " + written);
             }
             StorageFiles.replace(pending, target);
             if (pinKey != null) {
@@ -546,7 +710,7 @@ public final class DiskCache {
                 }
             }
             if (!quiet) {
-                Logger.info("disk cache downloaded: {} ({} B)", fileName(path), new File(path).length());
+                Logger.info("disk cache downloaded: {} ({} B)", fileName(path), written);
             }
         } catch (Throwable e) {
             Logger.warn("disk cache download failed: {}", e.getMessage());
@@ -570,43 +734,66 @@ public final class DiskCache {
     private synchronized void evictIfNeeded() {
         long limit = maxSizeBytes;
         if (limit <= 0) return; // 0 = unlimited
-        long total = totalSize();
-        if (total <= limit) return;
+        if (trackedMainBytes >= 0L && (trackedMainBytes <= limit || trackedEvictableBytes == 0L)) return;
 
+        evictScanCount++;
         File audioDir = new File(baseDir, AUDIO);
         File[] dirs = {audioDir, new File(baseDir, LYRIC), new File(baseDir, IMAGE)};
-        java.util.List<File> files = new java.util.ArrayList<>();
+        long total = 0L;
+        long evictableTotal = 0L;
+        java.util.List<EvictEntry> candidates = null;
         for (File dir : dirs) {
             if (!dir.isDirectory()) continue;
             File[] children = dir.listFiles();
             if (children == null) continue;
+            boolean isAudio = dir == audioDir;
             for (File f : children) {
+                long sz = f.length();
+                total += sz;
                 if (!isCommitted(f)) continue;
-                if (dir == audioDir) {
-                    if (isProtectedAudio(f)) continue;
-                }
-                files.add(f);
+                if (isAudio && isProtectedAudio(f)) continue;
+                if (candidates == null) candidates = new java.util.ArrayList<>();
+                long lm = f.lastModified();
+                evictableTotal += sz;
+                candidates.add(new EvictEntry(f, sz, isAudio ? -lm : lm, isAudio));
             }
         }
+        if (total <= limit || candidates == null || candidates.isEmpty()) {
+            trackedMainBytes = total;
+            trackedEvictableBytes = evictableTotal;
+            return;
+        }
+
         // Ascending by eviction priority: an unprotected audio file's key is negated
         // (newest -> smallest -> evicted first); lyric/image keep oldest-first.
-        files.sort((a, b) -> Long.compare(evictionKey(a, audioDir), evictionKey(b, audioDir)));
+        candidates.sort((a, b) -> Long.compare(a.key, b.key));
 
-        for (File f : files) {
+        for (EvictEntry entry : candidates) {
             if (total <= limit) break;
-            if (!isCommitted(f)) continue;
-            if (f.getParentFile().equals(audioDir) && isProtectedAudio(f)) continue;
-            long sz = f.length();
-            if (f.delete()) {
-                total -= sz;
-                Logger.info("disk cache evicted: {}", f.getName());
+            if (!isCommitted(entry.file)) continue;
+            if (entry.isAudio && isProtectedAudio(entry.file)) continue;
+            if (entry.file.delete()) {
+                total -= entry.size;
+                evictableTotal -= entry.size;
+                Logger.info("disk cache evicted: {}", entry.file.getName());
             }
         }
+        trackedMainBytes = Math.max(0L, total);
+        trackedEvictableBytes = Math.max(0L, evictableTotal);
     }
 
-    private static long evictionKey(File f, File audioDir) {
-        long lm = f.lastModified();
-        return f.getParentFile() != null && f.getParentFile().equals(audioDir) ? -lm : lm;
+    private static final class EvictEntry {
+        final File file;
+        final long size;
+        final long key;
+        final boolean isAudio;
+
+        EvictEntry(File file, long size, long key, boolean isAudio) {
+            this.file = file;
+            this.size = size;
+            this.key = key;
+            this.isAudio = isAudio;
+        }
     }
 
     /** Parses the netease id back out of an audio cache filename ("{id}.cache"), or
@@ -620,7 +807,7 @@ public final class DiskCache {
         try {
             dev.t1m3.qplayer.media.MediaId id = dev.t1m3.qplayer.media.MediaId.parse(mediaId)
                     .requireKind(dev.t1m3.qplayer.media.MediaKind.SONG);
-            if ("netease".equals(id.provider()) && id.nativeId().matches("[1-9][0-9]*")) {
+            if ("netease".equals(id.provider()) && POSITIVE_DIGITS.matcher(id.nativeId()).matches()) {
                 String legacy = audioPath(Long.parseLong(id.nativeId()));
                 if (legacy != null && new File(legacy).isFile()) {
                     Path source = Paths.get(legacy);
@@ -654,15 +841,19 @@ public final class DiskCache {
      *  showing it, since every later read was served the wrong bytes from cache.
      *  A full digest puts that out of reach. */
     private static String hashedKey(String value) {
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256")
-                    .digest(value.getBytes(StandardCharsets.UTF_8));
-            StringBuilder out = new StringBuilder("v2-");
-            for (byte item : digest) out.append(String.format(java.util.Locale.ROOT, "%02x", item & 0xff));
-            return out.toString();
-        } catch (GeneralSecurityException e) {
-            throw new AssertionError(e);
+        MessageDigest md = SHA256.get();
+        md.reset();
+        byte[] digest = md.digest(value.getBytes(StandardCharsets.UTF_8));
+        char[] out = new char[3 + digest.length * 2];
+        out[0] = 'v';
+        out[1] = '2';
+        out[2] = '-';
+        for (int i = 0; i < digest.length; i++) {
+            int v = digest[i] & 0xff;
+            out[3 + i * 2] = HEX[v >>> 4];
+            out[4 + i * 2] = HEX[v & 0x0f];
         }
+        return new String(out);
     }
 
     private static String fileStem(String path) {
@@ -673,16 +864,30 @@ public final class DiskCache {
     /** Count (not byte-size) cap on {@link #THUMB64}: delete the oldest files
      *  once there are more than {@link #THUMB64_MAX_COUNT}. */
     private synchronized void evictThumb64IfOverCount() {
+        if (trackedThumb64Count >= 0 && trackedThumb64Count <= THUMB64_MAX_COUNT) return;
         File dir = new File(baseDir, THUMB64);
         File[] files = dir.listFiles(this::isCommitted);
-        if (files == null || files.length <= THUMB64_MAX_COUNT) return;
-        Arrays.sort(files, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
-        int overBy = files.length - THUMB64_MAX_COUNT;
+        if (files == null) {
+            trackedThumb64Count = 0;
+            return;
+        }
+        if (files.length <= THUMB64_MAX_COUNT) {
+            trackedThumb64Count = files.length;
+            return;
+        }
+        EvictEntry[] entries = new EvictEntry[files.length];
+        for (int i = 0; i < files.length; i++) {
+            entries[i] = new EvictEntry(files[i], 0L, files[i].lastModified(), false);
+        }
+        Arrays.sort(entries, (a, b) -> Long.compare(a.key, b.key));
+        int overBy = entries.length - THUMB64_MAX_COUNT;
+        int deleted = 0;
         // Unlogged: this runs after every warmed thumbnail, so once the cache is at
         // its cap it fires on each one -- a line here is pure noise, not a signal.
         for (int i = 0; i < overBy; i++) {
-            files[i].delete();
+            if (entries[i].file.delete()) deleted++;
         }
+        trackedThumb64Count = Math.max(0, entries.length - deleted);
     }
 
     private static void ensureParent(String path) {
@@ -705,14 +910,18 @@ public final class DiskCache {
         File[] children = dir.listFiles();
         if (children != null) {
             for (File f : children) {
-                if (!activeWrites.contains(f.toPath().toAbsolutePath().normalize())) f.delete();
+                Path p = f.toPath();
+                if (f.isDirectory() && !Files.isSymbolicLink(p)) {
+                    deleteRecursive(f);
+                } else if (!activeWrites.contains(p.toAbsolutePath().normalize())) {
+                    f.delete();
+                }
             }
         }
         dir.delete();
     }
 
     private static String fileName(String path) {
-        int i = path.lastIndexOf('/');
-        return i >= 0 ? path.substring(i + 1) : path;
+        return new File(path).getName();
     }
 }

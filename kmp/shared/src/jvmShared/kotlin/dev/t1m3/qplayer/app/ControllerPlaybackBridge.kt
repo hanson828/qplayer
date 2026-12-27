@@ -18,9 +18,11 @@ import dev.t1m3.qplayer.lyric.LyricTimeline
 import dev.t1m3.qplayer.media.SongComment
 import dev.t1m3.qplayer.model.Track
 import dev.t1m3.qplayer.lyric.tempera.TemperaFrame
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.future.await
 
 /** [PlaybackBridge] over the controller's now-playing, transport, queue and volume state. */
 internal class ControllerPlaybackBridge(private val core: ControllerBridge) : PlaybackBridge {
@@ -82,6 +84,10 @@ internal class ControllerPlaybackBridge(private val core: ControllerBridge) : Pl
     override fun removeFromQueue(position: Int) = core.act { c.removeFromQueue(position) }
     override fun moveQueueItem(from: Int, to: Int) = core.act { c.moveQueueItem(from, to) }
     override fun clearQueue() = core.act { c.clearQueue() }
+    override fun deduplicateQueue() = core.act { c.deduplicateQueue() }
+    override fun saveQueueAsLocalPlaylist(name: String) = core.act { c.saveQueueAsLocalPlaylist(name) }
+    override fun shuffleQueue() = core.act { c.shuffleQueue() }
+    override fun reverseQueue() = core.act { c.reverseQueue() }
 }
 
 /** A render snapshot of the same grouped, preprocessed lines used by the desktop renderer. */
@@ -137,6 +143,10 @@ internal class ControllerLyricsBridge(private val core: ControllerBridge) : Lyri
             lyricOffsetMs = c.lyricOffsetMs.peek() ?: 0,
             lyricOffsetPanelOpen = c.lyricOffsetPanelOpen.peek() == true,
             temperaOpen = temperaOpen,
+            translationVisible = c.lyricTranslationVisible.peek() != false,
+            translating = c.lyricTranslating.peek() == true,
+            hasTranslation = c.lyricHasTranslation.peek() == true,
+            translatedByEngine = c.lyricTranslatedByEngine.peek() == true,
             songCommentsSupported = c.songCommentsSupported.peek() == true,
             songCommentsPanelOpen = c.songCommentsPanelOpen.peek() == true,
             songCommentsLoading = c.songCommentsLoading.peek() == true,
@@ -149,6 +159,10 @@ internal class ControllerLyricsBridge(private val core: ControllerBridge) : Lyri
             songComments = comments.map(c.songComments.peek()),
             songCommentRepliesSupported = c.songCommentRepliesSupported.peek() == true,
             songCommentReplies = mapReplies(c.songCommentReplies.peek()),
+            songCommentPostSupported = c.songCommentPostSupported.peek() == true,
+            songCommentLikeSupported = c.songCommentLikeSupported.peek() == true,
+            songCommentSubmitting = c.songCommentSubmitting.peek() == true,
+            songCommentPostSeq = c.songCommentPostSeq.peek() ?: 0,
         )
     }
 
@@ -223,6 +237,8 @@ internal class ControllerLyricsBridge(private val core: ControllerBridge) : Lyri
     override fun setLyricOffset(valueMs: Int) = core.act { c.setLyricOffset(valueMs) }
     override fun resetLyricOffset() = core.act { c.resetLyricOffset() }
     override fun setCoverMode(on: Boolean) = core.act { c.setCoverMode(on) }
+    override fun toggleLyricTranslation() = core.act { c.toggleLyricTranslation() }
+    override fun retranslateCurrentLyrics() = core.act { c.retranslateCurrentLyrics() }
     override fun openPlayingArtist() = core.act { c.openPlayingArtist() }
     override fun setSongCommentsPanelOpen(open: Boolean) = core.act { c.setSongCommentsPanelOpen(open) }
     override fun setSongCommentsSort(sort: String) = core.act { c.setSongCommentsSort(sort) }
@@ -230,4 +246,35 @@ internal class ControllerLyricsBridge(private val core: ControllerBridge) : Lyri
     override fun loadMoreSongComments() = core.act { c.loadMoreSongComments() }
     override fun loadSongCommentReplies(commentId: String, append: Boolean) =
         core.act { c.loadSongCommentReplies(commentId, append) }
+
+    override suspend fun resolveCommentAvatar(mediaId: String, avatarUrl: String): String {
+        if (mediaId.isBlank() || avatarUrl.isBlank()) return ""
+        return try {
+            c.fetchSongCommentAvatar(mediaId, avatarUrl).await().orEmpty()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    override suspend fun resolveCommentImage(mediaId: String, imageUrl: String): String {
+        if (mediaId.isBlank() || imageUrl.isBlank()) return ""
+        return try {
+            c.fetchSongCommentImage(mediaId, imageUrl).await().orEmpty()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    override fun postSongComment(
+        content: String,
+        replyToCommentId: String,
+        rootCommentId: String,
+        replyToAuthor: String,
+    ) = core.act { c.postSongComment(content, replyToCommentId, rootCommentId, replyToAuthor) }
+    override fun toggleSongCommentLike(commentId: String, liked: Boolean, rootCommentId: String) =
+        core.act { c.toggleSongCommentLike(commentId, liked, rootCommentId) }
 }

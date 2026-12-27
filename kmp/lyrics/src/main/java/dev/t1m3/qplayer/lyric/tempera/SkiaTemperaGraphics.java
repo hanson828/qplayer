@@ -1,5 +1,8 @@
 package dev.t1m3.qplayer.lyric.tempera;
 
+import com.ibm.icu.text.BreakIterator;
+import com.ibm.icu.util.ULocale;
+import dev.t1m3.qplayer.lyric.skia.ShapedLine;
 import dev.t1m3.qplayer.lyric.skia.SkiaInterop;
 import dev.t1m3.qplayer.store.StorageFiles;
 import org.jetbrains.skia.Bitmap;
@@ -15,7 +18,8 @@ import org.jetbrains.skia.PathDirection;
 import org.jetbrains.skia.PathFillMode;
 import org.jetbrains.skia.Rect;
 import org.jetbrains.skia.Shader;
-import org.jetbrains.skia.TextLine;
+import org.jetbrains.skia.TextBlob;
+import org.jetbrains.skia.shaper.Shaper;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -34,6 +38,28 @@ public final class SkiaTemperaGraphics implements TemperaGraphics {
     private final ImageFilter inversionBackdrop = ImageFilter.Companion.makeColorFilter(invert, null, null);
     private final Canvas.SaveLayerRec inversionLayer = new Canvas.SaveLayerRec(
             null, null, inversionBackdrop, null, new Canvas.SaveLayerFlags(0));
+    private static final int RADIAL_CACHE_SIZE = 8;
+    private final RadialEntry[] radialCache = new RadialEntry[RADIAL_CACHE_SIZE];
+    private int radialCursor;
+    private Shaper shaper;
+    private BreakIterator graphemes;
+
+    private static final class RadialEntry {
+        final int[] colors;
+        final float[] stops;
+        final Shader shader;
+
+        RadialEntry(int[] colors, float[] stops, Shader shader) {
+            this.colors = colors.clone();
+            this.stops = stops != null ? stops.clone() : null;
+            this.shader = shader;
+        }
+
+        boolean matches(int[] colors, float[] stops) {
+            return java.util.Arrays.equals(this.colors, colors)
+                    && java.util.Arrays.equals(this.stops, stops);
+        }
+    }
 
     public SkiaTemperaGraphics() {
         paint.setAntiAlias(true);
@@ -90,8 +116,10 @@ public final class SkiaTemperaGraphics implements TemperaGraphics {
         @Override public void close() { shader.close(); }
     }
 
-    private record SkiaText(TextLine line, float width, float centeredBaseline) implements Text {
-        @Override public void close() { line.close(); }
+    private record SkiaText(TextBlob blob, float width, float centeredBaseline) implements Text {
+        @Override public void close() {
+            if (blob != null) blob.close();
+        }
     }
 
     private record SkiaImage(org.jetbrains.skia.Image image) implements Image {
@@ -132,13 +160,45 @@ public final class SkiaTemperaGraphics implements TemperaGraphics {
         canvas.drawRect(Rect.makeLTRB(left, top, right, bottom), setup(color, alpha, 0f));
     }
 
+    private Shader radialShader(int[] colors, float[] stops) {
+        for (int i = 0; i < RADIAL_CACHE_SIZE; i++) {
+            RadialEntry entry = radialCache[i];
+            if (entry != null && entry.matches(colors, stops)) return entry.shader;
+        }
+        Shader shader = SkiaInterop.radialGradient(0f, 0f, 1f, colors, stops);
+        RadialEntry evicted = radialCache[radialCursor];
+        if (evicted != null) evicted.shader.close();
+        radialCache[radialCursor] = new RadialEntry(colors, stops, shader);
+        radialCursor = (radialCursor + 1) % RADIAL_CACHE_SIZE;
+        return shader;
+    }
+
     @Override public void drawRadial(float w, float h, float cx, float cy, float radius,
                                      int[] colors, float[] stops, float alpha) {
-        try (Shader shader = SkiaInterop.radialGradient(cx, cy, radius, colors, stops)) {
-            paint.setShader(shader);
-            canvas.drawRect(Rect.makeWH(w, h), setup(0xFFFFFFFF, alpha, 0f));
+        if (radius <= 0f) return;
+        Shader shader = radialShader(colors, stops);
+        int save = canvas.save();
+        paint.setShader(shader);
+        try {
+            canvas.translate(cx, cy);
+            canvas.scale(radius, radius);
+            float left = -cx / radius;
+            float top = -cy / radius;
+            float right = (w - cx) / radius;
+            float bottom = (h - cy) / radius;
+            // Clamp to the unit circle when the outer stop is fully transparent,
+            // matching AndroidTemperaGraphics and cutting off-circle shading overdraw.
+            if (colors != null && colors.length > 0 && ((colors[colors.length - 1] >>> 24) & 0xFF) == 0) {
+                left = Math.max(left, -1f);
+                top = Math.max(top, -1f);
+                right = Math.min(right, 1f);
+                bottom = Math.min(bottom, 1f);
+                if (left >= right || top >= bottom) return;
+            }
+            canvas.drawRect(Rect.makeLTRB(left, top, right, bottom), setup(0xFFFFFFFF, alpha, 0f));
         } finally {
             paint.setShader(null);
+            canvas.restoreToCount(save);
         }
     }
 
@@ -159,12 +219,18 @@ public final class SkiaTemperaGraphics implements TemperaGraphics {
     @Override public Text shape(int weight, float size, String text) {
         Font font = TemperaFonts.forText(weight, size, text);
         if (font == null) return null;
-        TextLine line = TextLine.Companion.make(text, font);
-        return new SkiaText(line, line.getWidth(), -SkiaInterop.verticalCenter(font));
+        if (shaper == null) shaper = Shaper.Companion.make();
+        if (graphemes == null) graphemes = BreakIterator.getCharacterInstance(ULocale.ROOT);
+        try (ShapedLine shaped = ShapedLine.shape(shaper, text == null ? "" : text, font, graphemes)) {
+            return new SkiaText(shaped.takeBlob(), shaped.width, -SkiaInterop.verticalCenter(font));
+        }
     }
 
     @Override public void drawText(Text text, float x, float baseline, int color, float alpha) {
-        canvas.drawTextLine(((SkiaText) text).line, x, baseline, setup(color, alpha, 0f));
+        TextBlob blob = ((SkiaText) text).blob;
+        if (blob != null) {
+            canvas.drawTextBlob(blob, x, baseline, setup(color, alpha, 0f));
+        }
     }
 
     @Override public ImageDecoder imageDecoder() { return SkiaTemperaGraphics::decodeImage; }
@@ -181,6 +247,19 @@ public final class SkiaTemperaGraphics implements TemperaGraphics {
 
     @Override public void close() {
         canvas = null;
+        for (int i = 0; i < RADIAL_CACHE_SIZE; i++) {
+            RadialEntry entry = radialCache[i];
+            if (entry != null) {
+                entry.shader.close();
+                radialCache[i] = null;
+            }
+        }
+        radialCursor = 0;
+        if (shaper != null) {
+            shaper.close();
+            shaper = null;
+        }
+        graphemes = null;
         paint.close();
         layerPaint.close();
         inversionMask.close();

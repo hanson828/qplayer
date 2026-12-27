@@ -14,8 +14,12 @@ internal class FluidCover private constructor(
     val raw: ByteArray,
     val adjusted: ByteArray,
     val angles: FloatArray,
-    val mesh: AMLLMeshGradient.Data,
 ) {
+    /** Built lazily on first Mesh-style render so Classic/Pixi styles skip 14,400 patch evaluations. */
+    val mesh: AMLLMeshGradient.Data by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        AMLLMeshGradient.create()
+    }
+
     companion object {
         fun decode(encoded: ByteArray, trackKey: String): FluidCover? {
             val pixels = decodeFluidThumbnail(encoded) ?: return null
@@ -41,10 +45,8 @@ internal class FluidCover private constructor(
                 seed = seed xor (seed ushr 32)
             }
             val random = Random(seed)
-            val mesh = AMLLMeshGradient.create()
             return FluidCover(
                 rawTexture, adjustedTexture, FloatArray(4) { random.nextFloat() * (2 * PI).toFloat() },
-                mesh,
             )
         }
 

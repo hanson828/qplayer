@@ -17,8 +17,8 @@ import java.util.regex.Pattern;
  * another provider.
  */
 public final class MediaId {
-    private static final Pattern PROVIDER = Pattern.compile("[a-z0-9][a-z0-9._-]{0,63}");
     private static final int MAX_NATIVE_ID_BYTES = 2048;
+    private static final char[] HEX = "0123456789ABCDEF".toCharArray();
 
     private final String provider;
     private final MediaKind kind;
@@ -36,7 +36,8 @@ public final class MediaId {
         if (nativeId == null || nativeId.isEmpty()) {
             throw new IllegalArgumentException("native id is empty");
         }
-        if (nativeId.getBytes(StandardCharsets.UTF_8).length > MAX_NATIVE_ID_BYTES) {
+        if (nativeId.length() * 3 > MAX_NATIVE_ID_BYTES
+                && nativeId.getBytes(StandardCharsets.UTF_8).length > MAX_NATIVE_ID_BYTES) {
             throw new IllegalArgumentException("native id is too long");
         }
         for (int i = 0; i < nativeId.length(); i++) {
@@ -62,7 +63,18 @@ public final class MediaId {
     }
 
     public static boolean isValidProvider(String provider) {
-        return provider != null && PROVIDER.matcher(provider).matches();
+        if (provider == null) return false;
+        int len = provider.length();
+        if (len == 0 || len > 64) return false;
+        char first = provider.charAt(0);
+        if (!((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9'))) return false;
+        for (int i = 1; i < len; i++) {
+            char c = provider.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static void validateProvider(String provider) {
@@ -99,27 +111,49 @@ public final class MediaId {
     }
 
     static String encode(String value) {
+        boolean allUnreserved = true;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c > 0x7f || !isUnreserved(c)) {
+                allUnreserved = false;
+                break;
+            }
+        }
+        if (allUnreserved) return value;
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-        StringBuilder out = new StringBuilder(bytes.length);
-        final char[] hex = "0123456789ABCDEF".toCharArray();
+        StringBuilder out = new StringBuilder(bytes.length + 8);
         for (byte raw : bytes) {
             int b = raw & 0xff;
             if ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
                     || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~') {
                 out.append((char) b);
             } else {
-                out.append('%').append(hex[b >>> 4]).append(hex[b & 0xf]);
+                out.append('%').append(HEX[b >>> 4]).append(HEX[b & 0xf]);
             }
         }
         return out.toString();
     }
 
     static String decode(String value) {
-        ByteArrayOutputStream out = new ByteArrayOutputStream(value.length());
-        for (int i = 0; i < value.length();) {
+        int len = value.length();
+        if (len == 0) throw new IllegalArgumentException("native id is empty");
+        boolean fastPlain = true;
+        for (int i = 0; i < len; i++) {
             char c = value.charAt(i);
             if (c == '%') {
-                if (i + 2 >= value.length()) throw new IllegalArgumentException("truncated escape");
+                fastPlain = false;
+                break;
+            }
+            if (c > 0x7f || !isUnreserved(c)) {
+                throw new IllegalArgumentException("native id must be percent encoded");
+            }
+        }
+        if (fastPlain) return value;
+        ByteArrayOutputStream out = new ByteArrayOutputStream(len);
+        for (int i = 0; i < len;) {
+            char c = value.charAt(i);
+            if (c == '%') {
+                if (i + 2 >= len) throw new IllegalArgumentException("truncated escape");
                 int hi = Character.digit(value.charAt(i + 1), 16);
                 int lo = Character.digit(value.charAt(i + 2), 16);
                 if (hi < 0 || lo < 0) throw new IllegalArgumentException("invalid escape");

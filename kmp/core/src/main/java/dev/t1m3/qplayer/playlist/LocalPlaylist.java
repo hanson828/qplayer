@@ -55,6 +55,8 @@ public final class LocalPlaylist {
 
     private static final List<String> SORT_FIELDS = Arrays.asList(
             SORT_CUSTOM, SORT_TITLE, SORT_ARTIST, SORT_DURATION, SORT_ADDED, SORT_SOURCE);
+    private static final java.util.regex.Pattern ARTIST_SPLIT =
+            java.util.regex.Pattern.compile("[/、,&]");
 
     public static boolean isSortField(String value) {
         return value != null && SORT_FIELDS.contains(value);
@@ -107,6 +109,22 @@ public final class LocalPlaylist {
         if (track == null || !track.valid() || contains(track.mediaId)) return false;
         tracks.add(track);
         return true;
+    }
+
+    /** Append multiple songs in O(N) time, skipping duplicates and invalid entries. */
+    public int addAll(Collection<PlaylistTrack> incoming) {
+        if (incoming == null || incoming.isEmpty()) return 0;
+        Set<String> seen = new HashSet<>(Math.max(16, (tracks.size() + incoming.size()) * 2));
+        for (PlaylistTrack existing : tracks) seen.add(existing.mediaId);
+        int added = 0;
+        for (PlaylistTrack track : incoming) {
+            if (track == null || !track.valid()) continue;
+            if (seen.add(track.mediaId)) {
+                tracks.add(track);
+                added++;
+            }
+        }
+        return added;
     }
 
     public boolean removeAt(int index) {
@@ -175,7 +193,7 @@ public final class LocalPlaylist {
 
     private static String normalizeArtists(String artist) {
         if (artist == null || artist.trim().isEmpty()) return "";
-        String[] parts = artist.split("[/、,&]");
+        String[] parts = ARTIST_SPLIT.split(artist);
         List<String> tokens = new ArrayList<>(parts.length);
         for (String part : parts) {
             String normalized = normalizeText(part);
@@ -325,54 +343,58 @@ public final class LocalPlaylist {
      * around between openings.
      */
     public List<PlaylistTrack> sortedTracks() {
-        if (!isSortField(sortField) || SORT_CUSTOM.equals(sortField)) {
+        int n = tracks.size();
+        if (n <= 1 || !isSortField(sortField) || SORT_CUSTOM.equals(sortField)) {
             return new ArrayList<>(tracks);
         }
-        List<PlaylistTrack> out = new ArrayList<>(tracks);
-        final java.util.IdentityHashMap<PlaylistTrack, Integer> storedIndex =
-                new java.util.IdentityHashMap<>();
-        for (int i = 0; i < tracks.size(); i++) storedIndex.put(tracks.get(i), i);
-
-        final java.text.Collator collator = java.text.Collator.getInstance();
-        // TERTIARY would order "a" before "A"; for a song list case is noise.
-        collator.setStrength(java.text.Collator.SECONDARY);
         final String field = sortField;
-        Comparator<PlaylistTrack> comparator = new Comparator<PlaylistTrack>() {
-            @Override public int compare(PlaylistTrack left, PlaylistTrack right) {
-                switch (field) {
-                    case SORT_DURATION:
-                        return Long.compare(left.durationMs, right.durationMs);
-                    case SORT_ADDED:
-                        return Long.compare(left.addedAtMs, right.addedAtMs);
-                    case SORT_ARTIST:
-                        return compareText(collator, left.artist, right.artist);
-                    case SORT_SOURCE:
-                        return compareText(collator, left.provider, right.provider);
-                    default:
-                        return compareText(collator, left.title, right.title);
+        final boolean descending = sortDescending;
+        Integer[] order = new Integer[n];
+        for (int i = 0; i < n; i++) order[i] = i;
+
+        if (SORT_DURATION.equals(field) || SORT_ADDED.equals(field)) {
+            final long[] values = new long[n];
+            boolean byDuration = SORT_DURATION.equals(field);
+            for (int i = 0; i < n; i++) {
+                PlaylistTrack t = tracks.get(i);
+                values[i] = byDuration ? t.durationMs : t.addedAtMs;
+            }
+            Arrays.sort(order, (a, b) -> {
+                int cmp = Long.compare(values[a], values[b]);
+                if (descending) cmp = -cmp;
+                return cmp != 0 ? cmp : Integer.compare(a, b);
+            });
+        } else {
+            java.text.Collator collator = java.text.Collator.getInstance();
+            // TERTIARY would order "a" before "A"; for a song list case is noise.
+            collator.setStrength(java.text.Collator.SECONDARY);
+            final java.text.CollationKey[] keys = new java.text.CollationKey[n];
+            for (int i = 0; i < n; i++) {
+                PlaylistTrack t = tracks.get(i);
+                String text = SORT_ARTIST.equals(field) ? t.artist
+                        : SORT_SOURCE.equals(field) ? t.provider
+                        : t.title;
+                if (text != null && !text.isEmpty()) {
+                    keys[i] = collator.getCollationKey(text);
                 }
             }
-        };
-        // Reverse the field comparison for descending, then break ties by stored
-        // position -- NOT by reversing the whole result, which would also flip
-        // equal rows and make two same-titled songs swap places between openings.
-        final Comparator<PlaylistTrack> primary =
-                sortDescending ? comparator.reversed() : comparator;
-        out.sort((left, right) -> {
-            int decided = primary.compare(left, right);
-            if (decided != 0) return decided;
-            return Integer.compare(storedIndex.get(left), storedIndex.get(right));
-        });
+            Arrays.sort(order, (a, b) -> {
+                int cmp = compareKeys(keys[a], keys[b]);
+                if (descending) cmp = -cmp;
+                return cmp != 0 ? cmp : Integer.compare(a, b);
+            });
+        }
+
+        List<PlaylistTrack> out = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) out.add(tracks.get(order[i]));
         return out;
     }
 
     /** Empty values sort last in ascending order rather than clumping at the top,
      *  where a handful of untitled rows would push the real content down. */
-    private static int compareText(java.text.Collator collator, String left, String right) {
-        boolean leftEmpty = left == null || left.isEmpty();
-        boolean rightEmpty = right == null || right.isEmpty();
-        if (leftEmpty || rightEmpty) return leftEmpty == rightEmpty ? 0 : (leftEmpty ? 1 : -1);
-        return collator.compare(left, right);
+    private static int compareKeys(java.text.CollationKey left, java.text.CollationKey right) {
+        if (left == null || right == null) return left == right ? 0 : (left == null ? 1 : -1);
+        return left.compareTo(right);
     }
 
     /** Cover for the playlist card: the user's own choice if they made one, else

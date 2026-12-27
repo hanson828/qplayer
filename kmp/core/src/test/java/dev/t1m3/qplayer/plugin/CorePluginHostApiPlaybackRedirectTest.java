@@ -66,4 +66,34 @@ public class CorePluginHostApiPlaybackRedirectTest {
         manifest.networkDomains = Arrays.asList(domain);
         return manifest;
     }
+
+    @Test
+    public void dnsScreenCacheEvictsLeastRecentlyUsedAndExpiresStaleEntries() {
+        CorePluginHostApi.clearDnsScreenCache();
+        try {
+            long now = System.nanoTime();
+            // Fill beyond capacity while touching entry 0 so entry 0 stays LRU-fresh
+            for (int i = 0; i < CorePluginHostApi.MAX_DNS_SCREEN_ENTRIES; i++) {
+                CorePluginHostApi.putDnsScreenEntry(
+                        "host-" + i + ".example",
+                        new CorePluginHostApi.DnsScreenEntry(true, now + 60_000_000_000L));
+            }
+            // Promote host-0 via access
+            org.junit.Assert.assertNotNull(CorePluginHostApi.getDnsScreenEntry("host-0.example", now));
+            // Insert one more entry -> host-1 should be evicted, host-0 kept
+            CorePluginHostApi.putDnsScreenEntry(
+                    "host-extra.example",
+                    new CorePluginHostApi.DnsScreenEntry(true, now + 60_000_000_000L));
+            org.junit.Assert.assertNotNull(CorePluginHostApi.getDnsScreenEntry("host-0.example", now));
+            assertEquals(null, CorePluginHostApi.getDnsScreenEntry("host-1.example", now));
+
+            // Expired entry returns null and is removed
+            CorePluginHostApi.putDnsScreenEntry(
+                    "expired.example",
+                    new CorePluginHostApi.DnsScreenEntry(true, now - 1L));
+            assertEquals(null, CorePluginHostApi.getDnsScreenEntry("expired.example", now));
+        } finally {
+            CorePluginHostApi.clearDnsScreenCache();
+        }
+    }
 }

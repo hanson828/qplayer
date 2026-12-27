@@ -71,8 +71,7 @@ internal fun CompactTrackRoute(
         val compact = maxWidth < Ui.compactMax
         val listInset = max(0.dp, Ui.gutter(maxWidth) - 12.dp)
         val blockHeight = if (compact) 76.dp else 88.dp
-        val contentY = with(density) { state.contentY.toDp() }
-        val blockProgress = ((contentY - 16.dp) / 28.dp).coerceIn(0f, 1f)
+        val elevThresholdPx = with(density) { 1.dp.toPx() }
 
         VirtualSongList(
             bridge = bridge,
@@ -121,8 +120,10 @@ internal fun CompactTrackRoute(
             RouteHeader(
                 title = title,
                 onBack = host::popPage,
-                titleOpacity = if (empty) 1f else blockProgress,
-                elevated = state.contentY > with(density) { 1.dp.toPx() },
+                titleOpacityProvider = {
+                    if (empty) 1f else ((with(density) { state.contentY.toDp() } - 16.dp) / 28.dp).coerceIn(0f, 1f)
+                },
+                elevatedProvider = { state.contentY > elevThresholdPx },
             )
         }
     }

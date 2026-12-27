@@ -37,7 +37,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * boundary at or before it, and boundaries inside one multi-grapheme glyph (a
  * ligature) are spread evenly across it.
  */
-final class ShapedLine implements AutoCloseable {
+public final class ShapedLine implements AutoCloseable {
 
     /** {@code UBIDI_DEFAULT_LTR}: paragraph direction from the text, LTR if none. */
     private static final int DEFAULT_LTR = 0xFE;
@@ -46,7 +46,7 @@ final class ShapedLine implements AutoCloseable {
     private static final ConcurrentHashMap<Integer, Object> FALLBACKS = new ConcurrentHashMap<>();
     private static final Object NO_FALLBACK = new Object();
 
-    final float width;
+    public final float width;
     private TextBlob blob;
     // Caret stops sorted by UTF-16 offset, with their x coordinate.
     private final int[] offsets;
@@ -63,13 +63,13 @@ final class ShapedLine implements AutoCloseable {
      * @param graphemes a character break iterator the caller owns; its text is
      *                  replaced and released again before this returns
      */
-    static ShapedLine shape(Shaper shaper, String text, Font font, BreakIterator graphemes) {
+    public static ShapedLine shape(Shaper shaper, String text, Font font, BreakIterator graphemes) {
         if (text.isEmpty()) return new ShapedLine(null, 0f, new int[0], new float[0]);
         ArrayList<Font> fallbackFonts = new ArrayList<>(0);
         graphemes.setText(text);
         try (IcuBidiRunIterator bidi = new IcuBidiRunIterator(text, DEFAULT_LTR);
-             HbIcuScriptRunIterator script = new HbIcuScriptRunIterator(text)) {
-            Handler handler = new Handler(graphemes);
+             HbIcuScriptRunIterator script = new HbIcuScriptRunIterator(text);
+             Handler handler = new Handler(graphemes)) {
             shaper.shape(text, fontRuns(text, font, fallbackFonts).iterator(), bidi, script,
                     new TrivialLanguageRunIterator(text, "und"), OPTIONS,
                     Float.POSITIVE_INFINITY, handler);
@@ -85,7 +85,7 @@ final class ShapedLine implements AutoCloseable {
     }
 
     /** Hands the blob to the caller, who then owns and closes it. */
-    TextBlob takeBlob() {
+    public TextBlob takeBlob() {
         TextBlob taken = blob;
         blob = null;
         return taken;
@@ -110,23 +110,24 @@ final class ShapedLine implements AutoCloseable {
 
     private static List<FontRun> fontRuns(String text, Font primary, List<Font> created) {
         ArrayList<FontRun> runs = new ArrayList<>(1);
-        Typeface primaryFace = primary.getTypeface();
-        Font current = primary;
-        Typeface currentFace = primaryFace;
-        int previous = -1;
-        for (int i = 0; i < text.length(); ) {
-            int codePoint = text.codePointAt(i);
-            Typeface face = attachesToPrevious(codePoint, previous) ? currentFace
-                    : faceFor(codePoint, primaryFace, currentFace);
-            if (face != currentFace) {
-                if (i > 0) runs.add(new FontRun(i, current));
-                current = face == primaryFace ? primary : derive(primary, face, created);
-                currentFace = face;
+        try (Typeface primaryFace = primary.getTypeface()) {
+            Font current = primary;
+            Typeface currentFace = primaryFace;
+            int previous = -1;
+            for (int i = 0; i < text.length(); ) {
+                int codePoint = text.codePointAt(i);
+                Typeface face = attachesToPrevious(codePoint, previous) ? currentFace
+                        : faceFor(codePoint, primaryFace, currentFace);
+                if (face != currentFace) {
+                    if (i > 0) runs.add(new FontRun(i, current));
+                    current = face == primaryFace ? primary : derive(primary, face, created);
+                    currentFace = face;
+                }
+                previous = codePoint;
+                i += Character.charCount(codePoint);
             }
-            previous = codePoint;
-            i += Character.charCount(codePoint);
+            runs.add(new FontRun(text.length(), current));
         }
-        runs.add(new FontRun(text.length(), current));
         return runs;
     }
 
@@ -142,7 +143,11 @@ final class ShapedLine implements AutoCloseable {
         if (current != primary && covers(current, codePoint)) return current;
         Object cached = FALLBACKS.computeIfAbsent(codePoint, cp -> {
             Typeface match = SkiaInterop.matchCharacterLike(FontMgr.Companion.getDefault(), primary, cp);
-            return match != null && covers(match, cp) ? match : NO_FALLBACK;
+            if (match != null) {
+                if (covers(match, cp)) return match;
+                match.close();
+            }
+            return NO_FALLBACK;
         });
         return cached instanceof Typeface fallback ? fallback : primary;
     }
@@ -179,9 +184,9 @@ final class ShapedLine implements AutoCloseable {
 
     // ---- run handler --------------------------------------------------------
 
-    private static final class Handler implements RunHandler {
+    private static final class Handler implements RunHandler, AutoCloseable {
         private final BreakIterator graphemes;
-        private final TextBlobBuilder builder = new TextBlobBuilder();
+        private TextBlobBuilder builder = new TextBlobBuilder();
         private float width;
         private float cursor;
         private int stops;
@@ -311,23 +316,29 @@ final class ShapedLine implements AutoCloseable {
         }
 
         ShapedLine finish() {
-            // Runs arrive in visual order. Sort the stops by offset, keeping the
+            // Runs arrive in visual order. Insertion sort is stable, keeping the
             // first run's stop where two runs share a boundary, as TextLine does.
-            Integer[] order = new Integer[stops];
-            for (int i = 0; i < stops; i++) order[i] = i;
-            Arrays.sort(order, (a, b) -> Integer.compare(stopOffsets[a], stopOffsets[b]));
+            sortByOffset(stopOffsets, stopCoords, stops);
             int[] offsets = new int[stops];
             float[] coords = new float[stops];
             int size = 0;
-            for (int index : order) {
-                if (size > 0 && offsets[size - 1] == stopOffsets[index]) continue;
-                offsets[size] = stopOffsets[index];
-                coords[size++] = stopCoords[index];
+            for (int i = 0; i < stops; i++) {
+                if (size > 0 && offsets[size - 1] == stopOffsets[i]) continue;
+                offsets[size] = stopOffsets[i];
+                coords[size++] = stopCoords[i];
             }
             TextBlob blob = builder.build();
-            builder.close();
+            close();
             return new ShapedLine(blob, width,
                     Arrays.copyOf(offsets, size), Arrays.copyOf(coords, size));
+        }
+
+        @Override
+        public void close() {
+            if (builder != null) {
+                builder.close();
+                builder = null;
+            }
         }
     }
 }
