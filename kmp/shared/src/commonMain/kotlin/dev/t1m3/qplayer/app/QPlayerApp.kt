@@ -1,8 +1,12 @@
 package dev.t1m3.qplayer.app
 
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.WindowInsets
@@ -42,9 +46,12 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.max
 import androidx.compose.ui.unit.min
+import kotlinx.coroutines.delay
+import androidx.compose.ui.graphics.Color
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.components.collectDerived
 import dev.t1m3.qplayer.app.design.Ui
+import dev.t1m3.qplayer.app.shell.AppDialog
 import dev.t1m3.qplayer.app.shell.blockInput
 import dev.t1m3.qplayer.app.dialogs.AppDialogs
 import dev.t1m3.qplayer.app.pages.AccountPage
@@ -72,11 +79,11 @@ import dev.t1m3.qplayer.app.player.lyricEase
 import dev.t1m3.qplayer.app.player.miniPlayerHeight
 import dev.t1m3.qplayer.app.settings.PluginSettingsPage
 import dev.t1m3.qplayer.app.settings.SettingsPage
-import dev.t1m3.qplayer.app.shell.AppDialog
 import dev.t1m3.qplayer.app.shell.AppNavigationRail
 import dev.t1m3.qplayer.app.shell.BottomNav
 import dev.t1m3.qplayer.app.shell.DebugLogOverlay
 import dev.t1m3.qplayer.app.shell.FullscreenExitIndicator
+import dev.t1m3.qplayer.app.shell.LocalAiConfigDialog
 import dev.t1m3.qplayer.app.shell.LocalShellBack
 import dev.t1m3.qplayer.app.shell.ManagedPageLoader
 import dev.t1m3.qplayer.app.shell.NavItem
@@ -90,6 +97,8 @@ import dev.t1m3.qplayer.app.shell.ShellInsets
 import dev.t1m3.qplayer.app.shell.ShellNavigator
 import dev.t1m3.qplayer.app.shell.SourceSetupPrompt
 import dev.t1m3.qplayer.app.shell.UpdateProgressPill
+import dev.t1m3.qplayer.app.shell.DownloadQueuePill
+import dev.t1m3.qplayer.app.components.collectDerived
 import dev.t1m3.qplayer.app.shell.bottomNavBarHeight
 import dev.t1m3.qplayer.app.shell.rememberAppActions
 import top.yukonga.miuix.kmp.basic.Scaffold
@@ -97,6 +106,12 @@ import top.yukonga.miuix.kmp.blur.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import kotlin.math.abs
+
+@Composable
+fun rememberShellNavigator(bridge: PlayerBridge): ShellNavigator {
+    val scope = rememberCoroutineScope()
+    return remember(bridge, scope) { ShellNavigator(bridge, scope, bridge.settings.state.value.bool("showLocalTab")) }
+}
 
 /**
  * Root of the Compose UI shared by every platform: the `Main.qml` shell. Root tabs,
@@ -117,16 +132,16 @@ fun QPlayerApp(
     lyricScene: LyricScene = ComposeLyricScene,
     lyricMotion: LyricMotion = remember { LyricMotion() },
     modifier: Modifier = Modifier,
+    nav: ShellNavigator = rememberShellNavigator(bridge),
+    desktopBackdrop: Boolean = false,
     temperaScene: (@Composable (Boolean, LyricMotion) -> Unit)? = null,
 ) {
-    val scope = rememberCoroutineScope()
     val settings by bridge.settings.state.collectAsState()
     val system by bridge.system.state.collectAsState()
     val lyricsOpen by bridge.lyrics.state.collectDerived { it.lyricsOpen }
     val temperaOpen by bridge.lyrics.state.collectDerived { it.temperaOpen }
     val navigation by bridge.navigation.state.collectAsState()
     val plugins by bridge.plugins.state.collectAsState()
-    val nav = remember(bridge) { ShellNavigator(bridge, scope, settings.bool("showLocalTab")) }
     val registry = remember { ShellBackRegistry() }
     val miniCoverLayer = rememberGraphicsLayer()
     val lyricTransition = remember(lyricMotion, miniCoverLayer) { LyricTransition(lyricMotion, miniCoverLayer) }
@@ -151,12 +166,20 @@ fun QPlayerApp(
     LaunchedEffect(preset) { nav.updatePreset(preset) }
     // Liquid glass needs runtime shaders (Android API 33+); without them the ordinary chrome draws.
     val liquidGlass = settings.bool("liquidGlassNavigation") && isRuntimeShaderSupported()
-    val compactMiniPlayer = liquidGlass && settings.bool("compactMiniPlayer")
+    val liquidGlassEffectsStyle = settings.int("liquidGlassEffectsStyle")
+    val compactGlass = liquidGlass && !system.isDesktop && settings.bool("compactMiniPlayer")
 
     // ---- UI -> core pushes ---------------------------------------------------------------
     LaunchedEffect(nav.queueSheetOpen) { bridge.system.setQueueOpen(nav.queueSheetOpen) }
     LaunchedEffect(nav.showLog) { bridge.system.setLogVisible(nav.showLog) }
-    LaunchedEffect(nav) { nav.runPrewarm() }
+    // A host request (the launcher widget's queue button) opens the queue sheet.
+    LaunchedEffect(nav) {
+        val requests = dev.t1m3.qplayer.app.shell.ShellRequests
+        requests.openQueuePending.collect { pending ->
+            if (pending && requests.consumeOpenQueue()) nav.openQueue()
+        }
+    }
+    if (!system.isDesktop) LaunchedEffect(nav) { nav.runPrewarm() }
     LaunchedEffect(nav, lyricMotion) {
         snapshotFlow { lyricMotion.slide > 0.001f }.collect { nav.lyricPageShown = it }
     }
@@ -193,10 +216,11 @@ fun QPlayerApp(
         if (progress == -2) nav.showToast(bridge.text("update.downloadFailed"))
     }
 
-    val navItems = remember(nav.rootTabs, settings.values) {
+    val iosHome = system.isDesktop && settings.int("desktopInterfaceMode") == 1
+    val navItems = remember(nav.rootTabs, settings.values, iosHome) {
         nav.rootTabs.map { tab ->
             when (tab) {
-                RootTab.Home -> NavItem(tab, "recommend", bridge.text("nav.home"))
+                RootTab.Home -> NavItem(tab, "recommend", bridge.text(if (iosHome) "ios.discover" else "nav.home"))
                 RootTab.Search -> NavItem(tab, "search", bridge.text("nav.search"))
                 RootTab.Local -> NavItem(tab, "folder", bridge.text("nav.local"))
                 RootTab.Library -> NavItem(tab, "library_music", bridge.text("nav.library"))
@@ -206,8 +230,8 @@ fun QPlayerApp(
 
     val colors = Ui.colors
     CompositionLocalProvider(LocalShellBack provides registry, LocalLyricTransition provides lyricTransition) {
-        Scaffold(modifier = modifier, contentWindowInsets = WindowInsets(0, 0, 0, 0)) { _ ->
-            BoxWithConstraints(Modifier.fillMaxSize().background(colors.background)) {
+        Scaffold(modifier = modifier, containerColor = if (desktopBackdrop) Color.Transparent else colors.background, contentWindowInsets = WindowInsets(0, 0, 0, 0)) { _ ->
+            BoxWithConstraints(Modifier.fillMaxSize()) {
                 val width = maxWidth
                 val height = maxHeight
                 // Responsive breakpoints: compact < 600, medium 600-839, expanded >= 840.
@@ -215,24 +239,63 @@ fun QPlayerApp(
                 val expanded = width >= Ui.expandedMin
                 LaunchedEffect(wide) { bridge.system.setWideLayout(wide) }
 
-                val railTarget = if (!wide) 0.dp else if (expanded) Ui.sidebarWide else Ui.sidebarNarrow
-                val railWidth by animateDpAsState(
-                    railTarget,
-                    Ui.springSpatial(visibilityThreshold = 0.5.dp),
-                    label = "railWidth",
+                // 桌面端（全模式通用）：侧边栏默认收缩，通过顶部按钮手动切换。
+                // 未最大化且左侧有屏幕空间时把窗口左缘向左推开（主页面在屏幕上的位置与宽度保持不变）；
+                // 最大化或左侧空间不足时，改为停靠式顺滑挤压右侧主页面，不遮挡卡片内容。
+                val density = androidx.compose.ui.platform.LocalDensity.current
+                val sidebarExpander = dev.t1m3.qplayer.app.shell.LocalSidebarWindowExpander.current
+                val sidebarRightReporter = dev.t1m3.qplayer.app.shell.LocalSidebarRightReporter.current
+                var desktopRailExpanded by remember { mutableStateOf(false) }
+                val setDesktopRailExpanded: (Boolean) -> Unit = { next ->
+                    if (next != desktopRailExpanded) {
+                        val deltaPx = with(density) { (Ui.sidebarWide - Ui.sidebarNarrow).toPx() }.toInt()
+                        if (system.isDesktop && wide) {
+                            sidebarExpander?.begin?.invoke(next, deltaPx)
+                        }
+                        desktopRailExpanded = next
+                    }
+                }
+                LaunchedEffect(system.isDesktop, wide) {
+                    if (!system.isDesktop || !wide) {
+                        setDesktopRailExpanded(false)
+                    }
+                }
+                val railExpanded = if (system.isDesktop) desktopRailExpanded else expanded
+                val railEase = remember { androidx.compose.animation.core.CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }
+                val railExpandProgress by animateFloatAsState(
+                    targetValue = if (railExpanded) 1f else 0f,
+                    animationSpec = tween(260, easing = railEase),
                 )
-                val railRight = insets.left + railWidth
+                val railWidth = if (!wide) {
+                    0.dp
+                } else {
+                    Ui.sidebarNarrow + (Ui.sidebarWide - Ui.sidebarNarrow) * railExpandProgress
+                }
+                val contentRailWidth = if (!wide) 0.dp else railWidth
+                val railOverlaid = false
+                val railRight = insets.left + contentRailWidth
+                SideEffect {
+                    if (system.isDesktop && wide) {
+                        sidebarExpander?.step?.invoke(railExpandProgress)
+                    }
+                    sidebarRightReporter?.invoke(railRight)
+                }
+
+                val overlay = nav.currentOverlay
+                val hideMiniPlayer = overlay == RouteType.AiDj
 
                 // MiniPlayer geometry, anchored to the bottom bar's top.
                 val bottomNavHeight = if (wide) insets.bottom else bottomNavBarHeight(insets.bottom, liquidGlass)
-                val miniSide = if (liquidGlass) (if (compactMiniPlayer) 14.dp else 24.dp) else 12.dp
-                val miniX = railRight + miniSide
-                val miniWidth = max(0.dp, width - miniX - insets.right - miniSide)
-                val miniHeight = miniPlayerHeight(miniWidth, liquidGlass, compactMiniPlayer)
-                val miniGap = if (wide) miniSide else 8.dp
+                val miniSide = if (liquidGlass) (if (compactGlass) 14.dp else 24.dp) else 12.dp
+                val contentWidth = max(0.dp, width - railRight - insets.right)
+                val availableWidth = max(0.dp, contentWidth - miniSide * 2)
+                val miniWidth = if (system.isDesktop) min(668.dp, availableWidth) else availableWidth
+                val miniX = railRight + (contentWidth - miniWidth) / 2
+                val miniHeight = miniPlayerHeight(miniWidth, liquidGlass, system.isDesktop, compactGlass)
+                val miniGap = if (wide && system.isDesktop) 18.dp else if (wide) miniSide else 8.dp
                 val miniY = height - bottomNavHeight - miniGap - miniHeight
-                // Every page extends behind the player and pads its scroll by this.
-                val bottomContentInset = max(0.dp, height - miniY + 8.dp)
+                // Every page extends behind the player and pads its scroll by this (AI chat hides MiniPlayer).
+                val bottomContentInset = if (hideMiniPlayer) insets.bottom else max(0.dp, height - miniY + 8.dp)
                 SideEffect {
                     nav.bottomContentInset = bottomContentInset
                     nav.topInset = insets.top
@@ -240,9 +303,8 @@ fun QPlayerApp(
                     nav.wide = wide
                 }
 
-                val overlay = nav.currentOverlay
                 val rootEnabled = overlay == null && !lyricsOpen
-                val backdrop = if (liquidGlass) rememberLayerBackdrop() else null
+                val backdrop = if (liquidGlass || system.isDesktop) rememberLayerBackdrop() else null
                 var lyricPanelBackdropNeeded by remember { mutableStateOf(false) }
                 LaunchedEffect(lyricsOpen) {
                     if (!lyricsOpen) lyricPanelBackdropNeeded = false
@@ -252,10 +314,12 @@ fun QPlayerApp(
                 } else {
                     null
                 }
+                val lyricFullyOpen by remember(lyricMotion) { derivedStateOf { lyricMotion.slide >= 0.999f } }
 
                 // ---- the page layer (recorded for the glass chrome when it is on) -------
                 Box(
                     Modifier.fillMaxSize()
+                        .keepAlive(!lyricFullyOpen)
                         .drawWithContent {
                             val slide = lyricMotion.slide
                             if (slide >= 0.999f || lyricMotion.temperaOpacity >= 0.999f) return@drawWithContent
@@ -280,17 +344,8 @@ fun QPlayerApp(
                         .then(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier.sinkWhenLyricOpen(lyricMotion))
                         .background(colors.background),
                 ) {
-                    if (wide) {
-                        AppNavigationRail(
-                            nav = nav,
-                            actions = actions,
-                            items = navItems,
-                            expanded = expanded,
-                            topInset = insets.top,
-                            bottomInset = insets.bottom,
-                            modifier = Modifier.offset(x = insets.left).width(railWidth).fillMaxHeight(),
-                        )
-                    }
+                    Box(Modifier.fillMaxSize().padding(start = if (desktopBackdrop) railRight else 0.dp)
+                        .background(colors.background))
 
                     // Root-page chrome shares the root motion; outside the page wrap so
                     // incoming routes use the full viewport.
@@ -349,12 +404,15 @@ fun QPlayerApp(
                         ManagedPageLoader(nav, RouteType.Account) { AccountPage(nav) }
                         ManagedPageLoader(nav, RouteType.PluginSettings) { PluginSettingsPage(nav) }
                         ManagedPageLoader(nav, RouteType.CachedSongs) { CachedSongsPage(nav) }
+                        ManagedPageLoader(nav, RouteType.AiDj) {
+                            dev.t1m3.qplayer.app.shell.LocalAiDjPage.current?.invoke(nav)
+                        }
                     }
 
                     // Online destinations share one setup affordance. Sized from the final
                     // navigation footprint, not the animated rail width.
                     val showSourceSetupPrompt = plugins.sourceSetupRequired && when (overlay) {
-                        null -> nav.page == 0 || nav.page == 1 || nav.page == nav.libraryPageIndex
+                        null -> nav.page == 0 || nav.page == 1
                         RouteType.Detail, RouteType.Artist, RouteType.Album, RouteType.Account -> true
                         else -> false
                     }
@@ -363,25 +421,48 @@ fun QPlayerApp(
                         SourceSetupPrompt(
                             bridge = bridge,
                             modifier = Modifier
-                                .offset(x = insets.left + railTarget, y = promptY)
+                                .offset(x = railRight, y = promptY)
                                 .size(
-                                    max(0.dp, width - insets.left - insets.right - railTarget),
+                                    max(0.dp, width - railRight - insets.right),
                                     max(0.dp, miniY - promptY),
                                 ),
                         )
                     }
                 }
 
+                if (wide) {
+                    AppNavigationRail(
+                        nav = nav,
+                        actions = actions,
+                        items = navItems,
+                        expanded = railExpanded,
+                        expandProgress = railExpandProgress,
+                        overlayDrawer = railOverlaid,
+                        onToggleExpand = if (system.isDesktop) {
+                            { setDesktopRailExpanded(!desktopRailExpanded) }
+                        } else null,
+                        topInset = insets.top,
+                        bottomInset = insets.bottom,
+                        desktopBackdrop = desktopBackdrop,
+                        glass = if (liquidGlass && !system.isDesktop) backdrop else null,
+                        modifier = Modifier.keepAlive(!lyricFullyOpen)
+                            .offset(x = insets.left)
+                            .width(railWidth)
+                            .fillMaxHeight(),
+                    )
+                }
+
                 val miniBounds = Modifier.offset(x = miniX, y = miniY).width(miniWidth)
                 MiniPlayerSurface(
                     liquidGlass = liquidGlass,
                     backdrop = backdrop,
-                    modifier = miniBounds.height(miniHeight),
+                    modifier = miniBounds.height(miniHeight).keepAlive(!lyricFullyOpen && !hideMiniPlayer),
                     fadeAlpha = {
                         val p = lyricEase(lyricMotion.slide)
                         if (lyricMotion.slide >= 0.999f || lyricMotion.temperaOpacity >= 0.999f || p >= 0.16f) 0f
                         else 1f - (p / 0.16f).coerceIn(0f, 1f)
                     },
+                    glassEffectStyle = liquidGlassEffectsStyle,
                 )
 
                 if (!wide) {
@@ -395,6 +476,7 @@ fun QPlayerApp(
                         modifier = Modifier.align(Alignment.BottomStart)
                             .padding(start = railRight, end = insets.right)
                             .hideWhenLyricFull(lyricMotion),
+                        glassEffectStyle = liquidGlassEffectsStyle,
                     )
                 }
 
@@ -405,14 +487,16 @@ fun QPlayerApp(
                     motion = lyricMotion,
                     panelBackdrop = lyricPanelBackdrop,
                 )
-                MiniPlayer(
-                    host = nav,
-                    liquidGlass = liquidGlass,
-                    onLyricsRequested = { nav.pushPage(RouteType.Lyrics) },
-                    onQueueRequested = nav::openQueue,
-                    modifier = miniBounds.hideWhenLyricFull(lyricMotion),
-                    compactGlass = compactMiniPlayer,
-                )
+                if (!hideMiniPlayer) {
+                    MiniPlayer(
+                        host = nav,
+                        liquidGlass = liquidGlass,
+                        onLyricsRequested = { nav.pushPage(RouteType.Lyrics) },
+                        onQueueRequested = nav::openQueue,
+                        modifier = miniBounds.hideWhenLyricFull(lyricMotion),
+                        compactGlass = compactGlass,
+                    )
+                }
 
                 // Now playing grows from the placed MiniPlayer, independently of the page preset.
                 LyricPage(
@@ -421,10 +505,10 @@ fun QPlayerApp(
                     motion = lyricMotion,
                     toasts = nav.lyricNotices,
                     onCloseRequested = nav::popPage,
+                    onSleepTimerRequested = { nav.openDialog(AppDialog.SleepTimer) },
                     modifier = Modifier.fillMaxSize(),
                     panelBackdrop = lyricPanelBackdrop,
                     onPanelBackdropNeededChanged = { lyricPanelBackdropNeeded = it },
-                    onSleepTimerRequested = { nav.openDialog(AppDialog.SleepTimer) },
                 )
 
                 temperaScene?.invoke(temperaOpen, lyricMotion)
@@ -442,16 +526,32 @@ fun QPlayerApp(
                 )
 
                 AppDialogs(host = nav, open = nav.dialog, onDismiss = { nav.dialog = null })
+                LocalAiConfigDialog.current?.invoke()
 
                 // In-app update download progress (-1 idle, 0..100, -2 failed).
                 val updateProgress = system.update.progress
-                if (updateProgress in 0..99) {
+                val updatePillShown = updateProgress in 0..99
+                if (updatePillShown) {
                     val pillWidth = min(320.dp, miniWidth)
                     UpdateProgressPill(
                         bridge = bridge,
                         progress = updateProgress,
                         width = pillWidth,
                         modifier = Modifier.offset(x = miniX + (miniWidth - pillWidth) / 2, y = miniY - 54.dp),
+                    )
+                }
+                // Song download queue, stacked above the update pill when both show.
+                val downloadQueue by bridge.songActions.state.collectDerived { it.downloadQueue }
+                if (downloadQueue.active && !nav.lyricPageShown) {
+                    val pillWidth = min(360.dp, miniWidth)
+                    DownloadQueuePill(
+                        bridge = bridge,
+                        queue = downloadQueue,
+                        width = pillWidth,
+                        modifier = Modifier.offset(
+                            x = miniX + (miniWidth - pillWidth) / 2,
+                            y = miniY - 58.dp - if (updatePillShown) 54.dp else 0.dp,
+                        ),
                     )
                 }
 

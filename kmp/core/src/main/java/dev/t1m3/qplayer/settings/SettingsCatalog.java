@@ -40,7 +40,14 @@ public final class SettingsCatalog {
      *  is desktop-only. A category with no rows on the running host is dropped —
      *  see {@link SettingsCore#categories()} — so Android never shows this. */
     public static final String DESKTOP_LYRIC = "desktopLyric";
+    public static final String LIQUID_GLASS_EFFECTS_STYLE_KEY = "liquidGlassEffectsStyle";
+    /** Android: reduce the liquid-glass mini player height and cover size for more title room. */
+    public static final String COMPACT_MINI_PLAYER_KEY = "compactMiniPlayer";
     public static final String LOCAL = "local";
+    /** Embed the cover into downloaded songs. */
+    public static final String DOWNLOAD_COVER_KEY = "downloadCover";
+    /** Save lyrics next to downloaded songs and embed them. */
+    public static final String DOWNLOAD_LYRICS_KEY = "downloadLyrics";
     public static final String PLUGINS = "plugins";
     public static final String ABOUT = "about";
 
@@ -94,9 +101,9 @@ public final class SettingsCatalog {
     public static final int MODE_LIGHT = 1;
     public static final int MODE_DARK = 2;
 
-    /** Shared full-page transition presets. QML and the host-drawn lyric page
-     *  both read this index so navigation never changes motion language when it
-     *  crosses the QML/Skia rendering boundary. */
+    public static final String FADE_DURATION_KEY = "fadeDuration";
+
+    /** Shared full-page transition presets. */
     public static final String PAGE_TRANSITION_KEY = "pageTransitionPreset";
     public static final int PAGE_TRANSITION_ZOOM = 0;
     public static final int PAGE_TRANSITION_FADE = 1;
@@ -153,9 +160,13 @@ public final class SettingsCatalog {
     public static final String LIBRARY_CARD_SIZE_KEY = "libraryCardSize";
     /** Grid of cover cards (false, default) vs. a compact row list. */
     public static final String LIBRARY_LIST_VIEW_KEY = "libraryListView";
+    /** Newline/comma-separated online playlist IDs hidden by the user in 我的. */
+    public static final String HIDDEN_PLAYLIST_IDS_KEY = "hiddenPlaylistIds";
+    private static final String LIBRARY_DISPLAY_SORT_KEY = "libraryPlaylistDisplaySort";
 
-    /** Compact sizing for the liquid-glass mini player bar (smaller height/cover, wider title). */
-    public static final String COMPACT_MINI_PLAYER_KEY = "compactMiniPlayer";
+    /** Android: allow mixing playback with other apps instead of pausing on audio focus loss. */
+    public static final String ALLOW_MIX_AUDIO_KEY = "allowMixWithOtherApps";
+
     /** Prefer word-by-word timed lyrics (YRC/QRC/TTML/LYS) over plain LRC across sources. */
     public static final String LYRIC_PREFER_WORD_TIMING_KEY = "lyricPreferWordTiming";
     /** Show lyric translations across the lyric page and floating/desktop lyrics. */
@@ -174,23 +185,12 @@ public final class SettingsCatalog {
     public static final String LYRIC_TRANSLATE_AI_BASE_URL_KEY = "lyricTranslateAiBaseUrl";
     public static final String LYRIC_TRANSLATE_AI_API_KEY = "lyricTranslateAiApiKey";
     public static final String LYRIC_TRANSLATE_AI_MODEL_KEY = "lyricTranslateAiModel";
-    /** Newline/comma-separated online playlist IDs hidden by the user in 我的. */
-    public static final String HIDDEN_PLAYLIST_IDS_KEY = "hiddenPlaylistIds";
-    /** Android: allow mixing playback with other apps instead of pausing on audio focus loss. */
-    public static final String ALLOW_MIX_AUDIO_KEY = "allowMixWithOtherApps";
     /** Android: hold the screen awake while the lyric (now-playing) page is
      *  open, the one surface people leave up for a whole song. */
     public static final String KEEP_SCREEN_ON_KEY = "keepScreenOnPlayerPage";
 
     /** Android: trim idle image/lyric/UI caches 15s after entering background. */
     public static final String BACKGROUND_MEMORY_TRIM_KEY = "backgroundMemoryTrim";
-
-    /** Crossfade ramp duration preset index (150ms / 300ms / 600ms / 1000ms). */
-    public static final String FADE_DURATION_MS_KEY = "fadeDurationMs";
-    public static final int FADE_DURATION_150 = 0;
-    public static final int FADE_DURATION_300 = 1;
-    public static final int FADE_DURATION_600 = 2;
-    public static final int FADE_DURATION_1000 = 3;
 
     /** Android playback speed preset index (0.5x / 0.75x / 1.0x / 1.25x / 1.5x / 2.0x). */
     public static final String PLAYBACK_SPEED_KEY = "playbackSpeed";
@@ -232,6 +232,21 @@ public final class SettingsCatalog {
                         "settings.darkMode.dark")
                 .group("interface")
                 .build());
+        out.add(SettingSpec.toggle("aiFeatures", APPEARANCE, "settings.aiFeatures.title", false)
+                .desc("settings.aiFeatures.desc")
+                .onlyOn(DESKTOP).group("interface").build());
+        out.add(SettingSpec.action("aiConnection", APPEARANCE, "ai.connection", "")
+                .dependsOn("aiFeatures")
+                .onlyOn(DESKTOP).group("interface").build());
+        out.add(SettingSpec.segmented("desktopInterfaceMode", APPEARANCE, "settings.desktopInterfaceMode.title", 0,
+                        "settings.interface.md3", "settings.interface.ios", "settings.interface.anthropic")
+                .onlyOn(DESKTOP).group("interface").build());
+        out.add(SettingSpec.dropdown("claudeLyricBg", APPEARANCE, "settings.claudeLyricBg.title", 0,
+                        "settings.claudeLyricBg.green", "settings.claudeLyricBg.parchment",
+                        "settings.claudeLyricBg.charcoal", "settings.claudeLyricBg.ivory",
+                        "settings.claudeLyricBg.mirrorCover", "settings.claudeLyricBg.fluid")
+                .desc("settings.claudeLyricBg.desc")
+                .onlyOn(DESKTOP).group("interface").build());
         out.add(SettingSpec.slider(UI_SCALE_KEY, APPEARANCE, "settings.uiScale.title",
                         UI_SCALE_DEFAULT, UI_SCALE_MIN, UI_SCALE_MAX, 5)
                 .desc("settings.uiScale.desc")
@@ -256,9 +271,17 @@ public final class SettingsCatalog {
                 .desc("settings.liquidGlassEffects.desc")
                 .group("interface")
                 .build());
+        out.add(SettingSpec.segmented(LIQUID_GLASS_EFFECTS_STYLE_KEY, APPEARANCE,
+                        "settings.liquidGlassEffectsStyle.title", 0,
+                        "settings.liquidGlassEffectsStyle.style1", "settings.liquidGlassEffectsStyle.style2")
+                .desc("settings.liquidGlassEffectsStyle.desc")
+                .dependsOn("liquidGlassNavigation")
+                .group("interface")
+                .build());
         out.add(SettingSpec.toggle(COMPACT_MINI_PLAYER_KEY, APPEARANCE,
                         "settings.compactMiniPlayer.title", false)
                 .desc("settings.compactMiniPlayer.desc")
+                .onlyOn(ANDROID)
                 .dependsOn("liquidGlassNavigation")
                 .group("interface")
                 .build());
@@ -307,16 +330,20 @@ public final class SettingsCatalog {
                 .group("library")
                 .build());
         out.add(SettingSpec.hidden(HIDDEN_PLAYLIST_IDS_KEY, SettingSpec.TEXT, "").build());
+        out.add(SettingSpec.hidden(LIBRARY_DISPLAY_SORT_KEY, SettingSpec.TEXT, "").build());
 
         // ---- 播放 -----------------------------------------------------------
         out.add(SettingSpec.toggle("fade", PLAYBACK, "settings.fade.title", false)
                 .desc("settings.fade.desc")
                 .group("audio")
                 .build());
-        out.add(SettingSpec.segmented(FADE_DURATION_MS_KEY, PLAYBACK,
-                        "settings.fadeDuration.title", FADE_DURATION_600,
-                        "settings.fadeDuration.150", "settings.fadeDuration.300",
-                        "settings.fadeDuration.600", "settings.fadeDuration.1000")
+        out.add(SettingSpec.dropdown(FADE_DURATION_KEY, PLAYBACK,
+                        "settings.fadeDuration.title", 0,
+                        "settings.fadeDuration.default",
+                        "settings.fadeDuration.150",
+                        "settings.fadeDuration.300",
+                        "settings.fadeDuration.600",
+                        "settings.fadeDuration.1000")
                 .desc("settings.fadeDuration.desc")
                 .dependsOn("fade")
                 .group("audio")
@@ -392,6 +419,12 @@ public final class SettingsCatalog {
                         "settings.lyricCoverStyle.original",
                         "settings.lyricCoverStyle.vinyl")
                 .desc("settings.lyricCoverStyle.desc")
+                .group("lyricDisplay")
+                .build());
+        // Opt-in: looks up the artist/album being viewed on Apple's public pages.
+        out.add(SettingSpec.toggle("desktopAppleEditorial", LYRIC, "settings.desktopAppleEditorial.title", false)
+                .desc("settings.desktopAppleEditorial.desc")
+                .onlyOn(DESKTOP)
                 .group("lyricDisplay")
                 .build());
         out.add(SettingSpec.segmented("lyricProgressStyle", LYRIC,
@@ -594,7 +627,6 @@ public final class SettingsCatalog {
                 .build());
         out.add(SettingSpec.action("centerOverlayLyric", OVERLAY_LYRIC,
                         "settings.overlayLyricCenter.title", "settings.overlayLyricCenter.button")
-                .desc("settings.overlayLyricCenter.desc")
                 .onlyOn(ANDROID)
                 .dependsOn(OVERLAY_LYRIC_KEY)
                 .group("overlayLyricLook")
@@ -785,6 +817,14 @@ public final class SettingsCatalog {
                         "settings.downloadFolder.choose")
                 .provider("downloadFolder")
                 .onlyOn(ANDROID)
+                .group("folders")
+                .build());
+        out.add(SettingSpec.toggle(DOWNLOAD_COVER_KEY, LOCAL, "settings.downloadCover.title", true)
+                .desc("settings.downloadCover.desc")
+                .group("folders")
+                .build());
+        out.add(SettingSpec.toggle(DOWNLOAD_LYRICS_KEY, LOCAL, "settings.downloadLyrics.title", true)
+                .desc("settings.downloadLyrics.desc")
                 .group("folders")
                 .build());
         for (String platform : new String[] { DESKTOP, ANDROID }) {

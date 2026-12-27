@@ -33,8 +33,8 @@ public class AudioDspSettingsTest {
         Set<String> androidKeys = keysFor(SettingsCatalog.ANDROID);
         Set<String> desktopKeys = keysFor(SettingsCatalog.DESKTOP);
 
-        assertTrue(androidKeys.contains(SettingsCatalog.FADE_DURATION_MS_KEY));
-        assertTrue(desktopKeys.contains(SettingsCatalog.FADE_DURATION_MS_KEY));
+        assertTrue(androidKeys.contains(SettingsCatalog.FADE_DURATION_KEY));
+        assertTrue(desktopKeys.contains(SettingsCatalog.FADE_DURATION_KEY));
 
         assertTrue(androidKeys.contains(SettingsCatalog.PLAYBACK_SPEED_KEY));
         assertTrue(androidKeys.contains(SettingsCatalog.EQ_PRESET_KEY));
@@ -67,7 +67,8 @@ public class AudioDspSettingsTest {
             assertEquals(1.0f, backend.speed, 0.0001f);
             assertEquals(0, backend.eqPreset);
             assertEquals(0, backend.loudnessGainMb);
-            assertEquals(600L, controller.fadeDurationMs());
+            assertEquals(700, controller.fadeInMs());
+            assertEquals(900, controller.fadeOutMs());
 
             float[] expectedSpeeds = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
             for (int i = 0; i < expectedSpeeds.length; i++) {
@@ -93,11 +94,21 @@ public class AudioDspSettingsTest {
             settings.setValue(SettingsCatalog.LOUDNESS_NORMALIZATION_KEY, false);
             assertEquals(0, backend.loudnessGainMb);
 
-            int[] expectedFades = {150, 300, 600, 1000};
+            int[][] expectedFades = {{700, 900}, {150, 150}, {300, 300}, {600, 600}, {1000, 1000}};
             for (int i = 0; i < expectedFades.length; i++) {
-                settings.setValue(SettingsCatalog.FADE_DURATION_MS_KEY, i);
-                assertEquals(expectedFades[i], controller.fadeDurationMs());
+                settings.setValue(SettingsCatalog.FADE_DURATION_KEY, i);
+                assertEquals(expectedFades[i][0], controller.fadeInMs());
+                assertEquals(expectedFades[i][1], controller.fadeOutMs());
             }
+
+            // Legacy fadeDurationMs (0..3) migrates cleanly to fadeDuration (1..4)
+            MemoryStore legacyStore = new MemoryStore();
+            legacyStore.putInt("fadeDurationMs", 0);
+            SettingsCore migrated = new SettingsCore();
+            migrated.attach(controller);
+            migrated.load(legacyStore, SettingsCatalog.ANDROID);
+            assertEquals(150, controller.fadeInMs());
+            assertEquals(150, controller.fadeOutMs());
         } finally {
             if (controller != null) {
                 controller.shutdownAsync().get(10, TimeUnit.SECONDS);

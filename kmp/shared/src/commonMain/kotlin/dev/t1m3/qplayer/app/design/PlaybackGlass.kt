@@ -45,6 +45,7 @@ import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
@@ -69,18 +70,53 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ThemeController
 
 private val GlassShadow = Shadow(radius = 8.dp, color = Color.Black.copy(alpha = 0.22f))
+private val GaussianBlurShadow = Shadow(radius = 8.dp, color = Color.Black.copy(alpha = 0.12f))
+
+/** Sample the page into the capsule and blur only that layer, below the transport controls. */
+@Composable
+internal fun Modifier.playbackBlur(backdrop: Backdrop, shape: Shape): Modifier {
+    val colors = Ui.colors
+    val tint = colors.surfaceRaised.copy(alpha = if (colors.dark) 0.62f else 0.72f)
+    return drawBackdrop(
+        backdrop = backdrop,
+        shape = { shape },
+        effects = { blur(18.dp.toPx()) },
+        highlight = { null },
+        onDrawSurface = { drawRect(tint) },
+    )
+}
 
 @Composable
 internal fun Modifier.playbackGlass(
     backdrop: Backdrop?,
     shape: Shape,
     layerBlock: (GraphicsLayerScope.() -> Unit)? = null,
+    glassEffectStyle: Int = 0,
+    corner: androidx.compose.ui.unit.Dp? = null,
 ): Modifier {
     val surface = MiuixTheme.colorScheme.surfaceContainer
     if (backdrop == null || !isRuntimeShaderSupported()) return background(surface, shape)
-    val tint = surface.copy(alpha = 0.4f)
-    val rim = if (Ui.colors.dark) Highlight.GlassStrokeSmallDark else Highlight.GlassStrokeSmallLight
-    return dropShadow(shape, GlassShadow).drawBackdrop(
+
+    val gaussianBlur = glassEffectStyle == 1
+    val tint = if (gaussianBlur) {
+        val base = when {
+            Ui.colors.monet && Ui.colors.dark -> lerp(MiuixTheme.colorScheme.primaryContainer, Color.Black, 0.1f)
+            Ui.colors.monet -> MiuixTheme.colorScheme.surface
+            Ui.colors.dark -> Color(0xFF323232)
+            else -> Color.White
+        }
+        base.copy(alpha = 0.7f)
+    } else {
+        surface.copy(alpha = 0.4f)
+    }
+
+    val rim = if (!gaussianBlur) {
+        if (Ui.colors.dark) Highlight.GlassStrokeSmallDark else Highlight.GlassStrokeSmallLight
+    } else null
+
+    val shadow = if (gaussianBlur) GaussianBlurShadow else GlassShadow
+
+    return dropShadow(shape, shadow).drawBackdrop(
         backdrop = backdrop,
         shape = { shape },
         effects = effects@{
@@ -88,11 +124,15 @@ internal fun Modifier.playbackGlass(
             val refraction = 24.dp.toPx()
             padding = maxOf(padding, refraction)
             colorControls(brightness = 0f, contrast = 1f, saturation = 1.5f)
-            blur(4.dp.toPx())
-            capsuleLens(refraction)
+            if (gaussianBlur) {
+                blur(48.dp.toPx())
+            } else {
+                blur(4.dp.toPx())
+                capsuleLens(refraction, cornerRadius = corner?.toPx())
+            }
         },
         layerBlock = layerBlock,
-        highlight = { rim },
+        highlight = rim?.let { { it } },
         onDrawSurface = { drawRect(tint) },
     )
 }
@@ -128,7 +168,7 @@ internal fun PlaybackPanelTheme(
         ThemeController(colorSchemeMode = mode, keyColor = Color(seed))
     }
     MiuixTheme(controller = controller) {
-        val base = uiColors(dark = dark)
+        val base = uiColors(dark = dark, monet = appearance.monet)
         val panelColors = remember(base, dark) {
             if (dark) {
                 base.copy(
@@ -468,6 +508,7 @@ internal fun BackdropEffectScope.capsuleLens(
     amount: Float = height,
     depth: Boolean = false,
     dispersion: Float = 0f,
+    cornerRadius: Float? = null,
 ) {
     if (size.isEmpty() || height <= 0f || amount <= 0f) return
     padding = maxOf(padding, amount)
@@ -475,7 +516,7 @@ internal fun BackdropEffectScope.capsuleLens(
     runtimeShaderEffect("QPlayerCapsuleLens", CapsuleLens, "content") {
         setFloatUniform("halfSize", size.width * 0.5f / scale, size.height * 0.5f / scale)
         setFloatUniform("padding", padding / scale)
-        setFloatUniform("radius", size.minDimension * 0.5f / scale)
+        setFloatUniform("radius", (cornerRadius ?: (size.minDimension * .5f)) / scale)
         setFloatUniform("refractionHeight", height / scale)
         setFloatUniform("refractionAmount", amount / scale)
         setFloatUniform("depthEffect", if (depth) 1f else 0f)

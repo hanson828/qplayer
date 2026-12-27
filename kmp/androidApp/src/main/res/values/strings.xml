@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="widget_name">QPlayer</string>
-    <string name="widget_description">Control playback and view the current track</string>
-    <string name="widget_idle_subtitle">Tap to open QPlayer</string>
-    <string name="widget_prev">Previous track</string>
-    <string name="widget_play_pause">Play or pause</string>
-    <string name="widget_next">Next track</string>
-</resources>

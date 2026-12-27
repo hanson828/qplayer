@@ -29,7 +29,7 @@ public final class PluginSongCommentsTest {
     public TemporaryFolder temp = new TemporaryFolder();
 
     private SongCommentPage parseCommentPage(Object raw) throws Exception {
-        return parseCommentPage(raw, null);
+        return parseCommentPage(raw, Collections.emptyList());
     }
 
     private SongCommentPage parseCommentPage(Object raw, List<String> allowedDomains) throws Exception {
@@ -45,7 +45,7 @@ public final class PluginSongCommentsTest {
             manifest.apiVersion = "1.0";
             manifest.capabilities = Collections.singletonList("songComments");
             manifest.permissions = List.of("network", "clearTextNetwork", "localNetwork");
-            manifest.networkDomains = allowedDomains;
+            manifest.networkDomains = new ArrayList<>(allowedDomains);
             hostApi.register(manifest);
         }
         PluginProviderService service = new PluginProviderService(null, hostApi);

@@ -90,7 +90,7 @@ fun SeekBar(
         label = "seekBarGrip",
     )
     val trackColor = if (Ui.colors.dark) Color(0x26FFFFFF) else Color(0x17000000)
-    val accent = Ui.colors.accent
+    val accent = Ui.colors.brandAccent
     val latestSeek by rememberUpdatedState(onSeek)
     val latestScrub by rememberUpdatedState(onScrub)
 

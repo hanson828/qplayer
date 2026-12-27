@@ -35,6 +35,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -200,12 +202,14 @@ fun PlaylistCard(
                 }
                 Box(Modifier.matchParentSize().then(gestures))
                 if (showOverflow) {
+                    val actionsLabel = bridge.text("library.playlistActions")
                     Box(
                         Modifier
                             .align(Alignment.TopEnd)
                             .padding(top = Ui.space2, end = Ui.space2)
                             .size(32.dp)
                             .background(colors.scrim, CircleShape)
+                            .semantics { contentDescription = actionsLabel }
                             .clickable(remember { MutableInteractionSource() }, indication = null) {
                                 menuOffset = DpOffset(tile - 32.dp - Ui.space2, Ui.space2 + 32.dp)
                                 menuOpen = true

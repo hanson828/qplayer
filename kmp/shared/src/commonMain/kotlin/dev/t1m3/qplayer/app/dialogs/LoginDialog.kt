@@ -9,15 +9,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import dev.t1m3.qplayer.app.design.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -25,6 +22,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
@@ -35,12 +36,10 @@ import dev.t1m3.qplayer.app.components.ButtonType
 import dev.t1m3.qplayer.app.components.MiuixButton
 import dev.t1m3.qplayer.app.components.collectDerived
 import dev.t1m3.qplayer.app.components.coverModel
+import dev.t1m3.qplayer.app.design.BasicText
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
 import dev.t1m3.qplayer.app.shell.PageHost
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
 import top.yukonga.miuix.kmp.basic.TabRowDefaults
 import top.yukonga.miuix.kmp.basic.TabRowWithContour
@@ -63,114 +62,42 @@ private fun availableModes(login: LoginState): List<Int> {
     }
 }
 
-/**
- * `LoginDialog.qml`: sign-in for the provider chosen by `beginSourceLogin` ([active]).
- * Once the provider's methods arrive it selects the first mode (app, QR, website, cookie)
- * and starts it; QR and app modes poll every 800 ms. It closes on a successful web/cookie
- * login or QR status 803, and cannot be dismissed while a web login is busy.
- */
+/** Sign-in for the selected source. The controller owns the active challenge and polling. */
 @Composable
 internal fun LoginDialog(host: PageHost, active: Boolean, onDismiss: () -> Unit) {
     val bridge = host.bridge
     val account = bridge.account
     val login by account.state.collectDerived { it.login }
-    val scope = rememberCoroutineScope()
-    val isActive by rememberUpdatedState(active)
-    val dismiss by rememberUpdatedState(onDismiss)
-
     var loginMode by remember { mutableIntStateOf(-1) }
-    var selectedQrMethodId by remember { mutableStateOf("") }
-    var ready by remember { mutableStateOf(false) }
     var cookieText by remember { mutableStateOf("") }
-    val jobs = remember { arrayOfNulls<Job>(2) } // [0] mode selection, [1] QR reveal
     val modes = availableModes(login)
-    val qrMethods = remember(login.methods) { login.methods.filter { it.type == "qr" } }
 
-    fun launchQr(methodId: String = selectedQrMethodId) {
-        val liveQrMethods = account.state.value.login.methods.filter { it.type == "qr" }
-        val targetId = methodId.takeIf { id -> liveQrMethods.any { it.id == id } }
-            ?: liveQrMethods.firstOrNull()?.id.orEmpty()
-        selectedQrMethodId = targetId
-        ready = false
-        account.startQrLogin(targetId)
-        jobs[1]?.cancel()
-        jobs[1] = scope.launch {
-            delay(280)
-            ready = true
-        }
-    }
-
-    fun startCurrentMode() {
-        val state = account.state.value.login
-        if (!isActive || !state.methodsReady || loginMode !in availableModes(state)) return
-        if (loginMode == ModeQr) {
-            launchQr()
-        } else if (loginMode == ModeApp) {
-            account.startAppLogin()
-        }
-    }
-
-    // `onLoginModeChanged`: a different mode cancels the running web login and starts.
     fun setMode(mode: Int) {
         if (mode == loginMode) return
         loginMode = mode
-        if (isActive) {
-            account.cancelWebLogin()
-            account.clearWebLoginError()
-            startCurrentMode()
+        when (mode) {
+            ModeQr -> account.startQrLogin(login.qrMethodId)
+            ModeApp -> account.startAppLogin()
+            ModeWeb, ModeCookie -> account.cancelSourceLogin()
         }
     }
 
-    fun selectCurrentMode() {
-        if (!isActive) return
-        val next = availableModes(account.state.value.login).firstOrNull() ?: -1
-        if (loginMode == next) startCurrentMode() else setMode(next)
-    }
-
-    // Metadata and availability can settle after opening: select 1 ms later.
-    fun restartModeSelection() {
-        jobs[0]?.cancel()
-        jobs[0] = scope.launch {
-            delay(1)
-            selectCurrentMode()
-        }
-    }
-
-    OnChange(active) { nowActive ->
-        if (nowActive) {
-            account.clearWebLoginError()
-            setMode(-1)
-            selectedQrMethodId = ""
+    LaunchedEffect(active, modes) {
+        if (!active) {
+            loginMode = -1
             cookieText = ""
-            ready = false
-            restartModeSelection()
-        } else {
-            jobs[0]?.cancel()
+        } else if (loginMode !in modes) {
+            setMode(modes.firstOrNull() ?: -1)
         }
     }
-    OnChange(modes) { if (isActive) restartModeSelection() }
-    OnChange(qrMethods) { methods ->
-        if (isActive && loginMode == ModeQr && methods.isNotEmpty()
-            && methods.none { it.id == selectedQrMethodId }
-        ) {
-            launchQr(methods.first().id)
-        }
-    }
-    OnEvent(login.successRevision) { if (isActive) dismiss() }
-    OnChange(login.qrStatus) { if (it == QrStatus.DONE && isActive) dismiss() }
-
-    val polling = active && login.methodsReady && (loginMode == ModeQr || loginMode == ModeApp)
-    LaunchedEffect(polling) {
-        if (!polling) return@LaunchedEffect
-        while (true) {
-            delay(800)
-            account.pollQrLogin()
-        }
-    }
+    OnEvent(login.successRevision) { if (active) onDismiss() }
 
     MiuixDialog(
         show = active,
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            account.cancelSourceLogin()
+            onDismiss()
+        },
         icon = "account_circle",
         title = bridge.text("login.title", login.providerName),
         showAcceptButton = false,
@@ -178,8 +105,7 @@ internal fun LoginDialog(host: PageHost, active: Boolean, onDismiss: () -> Unit)
         rejectText = bridge.text("common.cancel"),
         closeOnScrim = false,
         closeOnEscape = !login.webBusy,
-        maxHeightFraction = 0.90f,
-        onClosed = { account.cancelWebLogin() },
+        maxHeightFraction = 0.9f,
     ) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Ui.space3)) {
             if (!login.pluginLoginActive || (!login.methodsReady && login.webError.isNotEmpty())) {
@@ -189,38 +115,15 @@ internal fun LoginDialog(host: PageHost, active: Boolean, onDismiss: () -> Unit)
                 CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally), size = 48.dp)
             }
             if (login.methodsReady && modes.size > 1) {
-                val colors = Ui.colors
                 val appLabel = login.appLabel.ifEmpty { bridge.text("login.mode.app") }
                 val labels = listOf(bridge.text("login.mode.qr"), bridge.text("login.mode.web"), "Cookie", appLabel)
-                TabRowWithContour(
-                    tabs = modes.map { labels[it] },
-                    selectedTabIndex = modes.indexOf(loginMode).coerceAtLeast(0),
-                    onTabSelected = { setMode(modes[it]) },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = TabRowDefaults.tabRowColors(
-                        backgroundColor = colors.surfaceSunken,
-                        contentColor = colors.textSecondary,
-                        selectedBackgroundColor = colors.accentSoft,
-                        selectedContentColor = colors.accent,
-                    ),
-                    height = 40.dp,
-                    cornerRadius = Ui.radiusSm,
-                )
+                LoginTabs(modes.map { labels[it] }, modes.indexOf(loginMode).coerceAtLeast(0)) {
+                    if (active && !login.webBusy) setMode(modes[it])
+                }
             }
             if (login.methodsReady) {
                 when (loginMode) {
-                    ModeQr -> QrMode(
-                        bridge = bridge,
-                        login = login,
-                        active = active,
-                        ready = ready,
-                        qrMethods = qrMethods,
-                        selectedQrMethodId = selectedQrMethodId,
-                        onSelectQrMethod = { id ->
-                            if (id != selectedQrMethodId) launchQr(id)
-                        },
-                        onRetry = { launchQr() },
-                    )
+                    ModeQr -> QrMode(bridge, login, active)
                     ModeApp -> AppMode(bridge, login)
                     ModeWeb -> WebMode(bridge, login)
                     ModeCookie -> CookieMode(bridge, login, cookieText, onCookieChange = { cookieText = it })
@@ -228,6 +131,25 @@ internal fun LoginDialog(host: PageHost, active: Boolean, onDismiss: () -> Unit)
             }
         }
     }
+}
+
+@Composable
+private fun LoginTabs(labels: List<String>, selected: Int, onSelect: (Int) -> Unit) {
+    val colors = Ui.colors
+    TabRowWithContour(
+        tabs = labels,
+        selectedTabIndex = selected,
+        onTabSelected = onSelect,
+        modifier = Modifier.fillMaxWidth(),
+        colors = TabRowDefaults.tabRowColors(
+            backgroundColor = colors.surfaceSunken,
+            contentColor = colors.textSecondary,
+            selectedBackgroundColor = colors.accentSoft,
+            selectedContentColor = colors.accent,
+        ),
+        height = 48.dp,
+        cornerRadius = Ui.radiusSm,
+    )
 }
 
 @Composable
@@ -239,127 +161,112 @@ private fun SecondaryText(text: String, modifier: Modifier = Modifier, align: Te
     )
 }
 
-/** `statusText(code)` of the QML. */
-private fun statusText(bridge: PlayerBridge, login: LoginState, appMode: Boolean): String = when (login.qrStatus) {
-    QrStatus.LOADING -> bridge.text("login.qr.loading")
-    QrStatus.CONFIRM -> bridge.text(if (appMode) "login.app.confirm" else "login.qr.confirm")
-    QrStatus.DONE -> bridge.text("login.qr.done")
-    QrStatus.EXPIRED -> login.webError.ifEmpty { bridge.text("login.qr.expired") }
-    else -> if (appMode) bridge.text("login.app.waiting") else bridge.text("login.qr.scan", login.providerName)
-}
-
 @Composable
-private fun StatusText(bridge: PlayerBridge, login: LoginState, appMode: Boolean) {
-    val failed = login.qrStatus == QrStatus.EXPIRED && login.webError.isNotEmpty()
+private fun StatusText(bridge: PlayerBridge, login: LoginState, appMode: Boolean, qrInstructions: String = "") {
+    val text = login.webError.ifEmpty {
+        when (login.qrStatus) {
+            QrStatus.LOADING -> bridge.text("login.qr.loading")
+            QrStatus.CONFIRM -> login.progressMessage.ifEmpty {
+                bridge.text(if (appMode) "login.app.confirm" else "login.qr.confirm")
+            }
+            QrStatus.DONE -> bridge.text("login.qr.done")
+            QrStatus.EXPIRED -> bridge.text("login.qr.expired")
+            else -> login.progressMessage.ifEmpty {
+                if (appMode) bridge.text("login.app.waiting")
+                else qrInstructions.ifEmpty { bridge.text("login.qr.scan", login.providerName) }
+            }
+        }
+    }
     BasicText(
-        statusText(bridge, login, appMode),
-        Modifier.fillMaxWidth(),
-        style = uiText(Ui.textCallout, color = if (failed) Ui.colors.danger else Ui.colors.textSecondary)
+        text,
+        Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+        style = uiText(Ui.textCallout, color = if (login.webError.isNotEmpty()) Ui.colors.danger else Ui.colors.textSecondary)
             .copy(textAlign = TextAlign.Center),
     )
 }
 
 @Composable
-private fun QrMode(
-    bridge: PlayerBridge,
-    login: LoginState,
-    active: Boolean,
-    ready: Boolean,
-    qrMethods: List<dev.t1m3.qplayer.app.bridge.LoginMethod>,
-    selectedQrMethodId: String,
-    onSelectQrMethod: (String) -> Unit,
-    onRetry: () -> Unit,
-) {
+private fun QrMode(bridge: PlayerBridge, login: LoginState, active: Boolean) {
     val account = bridge.account
-    val colors = Ui.colors
-    val selectedIdx = qrMethods.indexOfFirst { it.id == selectedQrMethodId }.coerceAtLeast(0)
-    val selectedMethod = qrMethods.getOrNull(selectedIdx)
-    val activeMethodId = selectedMethod?.id.orEmpty()
+    val methods = remember(login.methods) { login.methods.filter { it.type == "qr" } }
+    val selectedIndex = methods.indexOfFirst { it.id == login.qrMethodId }
+    val selected = methods.getOrNull(selectedIndex) ?: return
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Ui.space3)) {
-        if (qrMethods.size > 1) {
-            TabRowWithContour(
-                tabs = qrMethods.map { it.label.ifEmpty { it.id } },
-                selectedTabIndex = selectedIdx,
-                onTabSelected = { idx ->
-                    qrMethods.getOrNull(idx)?.let { method ->
-                        if (method.id != activeMethodId) onSelectQrMethod(method.id)
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-                colors = TabRowDefaults.tabRowColors(
-                    backgroundColor = colors.surfaceSunken,
-                    contentColor = colors.textSecondary,
-                    selectedBackgroundColor = colors.accentSoft,
-                    selectedContentColor = colors.accent,
-                ),
-                height = 36.dp,
-                cornerRadius = Ui.radiusSm,
-            )
-        }
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val side = minOf(200.dp, maxWidth)
-            // White in both themes: scanners need the light quiet zone.
-            Box(
-                Modifier
-                    .align(Alignment.Center)
-                    .size(side)
-                    .background(Color.White, RoundedCornerShape(Ui.radiusMd)),
-                contentAlignment = Alignment.Center,
-            ) {
-                val codeSide = (side - 20.dp).coerceAtLeast(0.dp)
-                val imageVisible = login.qrImagePath.isNotEmpty() && codeSide > 0.dp
-                val canvasVisible = !imageVisible && ready && login.qrImage.isNotEmpty() && codeSide > 0.dp
-                if (imageVisible) {
-                    AsyncImage(
-                        model = remember(login.qrImagePath) { coverModel(login.qrImagePath) },
-                        contentDescription = null,
-                        modifier = Modifier.size(codeSide),
-                        contentScale = ContentScale.Fit,
-                    )
-                } else if (canvasVisible) {
-                    val matrix = login.qrImage
-                    Canvas(Modifier.size(codeSide)) {
-                        drawRect(Color.White)
-                        val count = matrix.size
-                        val cell = size.width / count
-                        val cellSize = Size(ceil(cell), ceil(cell))
-                        for (y in 0 until count) {
-                            val row = matrix[y]
-                            for (x in row.indices) {
-                                if (row[x]) {
-                                    drawRect(Color.Black, Offset(floor(x * cell), floor(y * cell)), cellSize)
-                                }
-                            }
-                        }
-                    }
-                }
-                if (active && !imageVisible && !canvasVisible) {
-                    CircularProgressIndicator(size = 48.dp)
-                }
+        if (methods.size > 1) {
+            val labels = remember(methods) { methods.map { it.label.ifEmpty { it.id } } }
+            LoginTabs(labels, selectedIndex) { index ->
+                if (active && index != selectedIndex) account.startQrLogin(methods[index].id)
             }
         }
-        StatusText(bridge, login, appMode = false)
-        if (selectedMethod != null && selectedMethod.instructions.isNotEmpty() && qrMethods.size > 1) {
-            SecondaryText(selectedMethod.instructions)
+        if (login.qrStatus != QrStatus.EXPIRED &&
+            (login.qrStatus == QrStatus.LOADING || login.qrImagePath.isNotEmpty() || login.qrImage.isNotEmpty())
+        ) {
+            QrImage(bridge, login)
         }
-        if (login.appOpenAvailable) {
-            MiuixButton(
-                text = login.appButtonLabel,
-                onClick = { account.openLoginApp() },
-                modifier = Modifier.fillMaxWidth(),
-                icon = "open_in_new",
-                cornerRadius = Ui.radiusFull,
-            )
-        }
+        StatusText(bridge, login, appMode = false, qrInstructions = selected.instructions)
         if (login.qrStatus == QrStatus.EXPIRED) {
             MiuixButton(
                 text = bridge.text("login.qr.retry"),
-                onClick = onRetry,
+                onClick = { account.startQrLogin(selected.id) },
+                enabled = active,
                 modifier = Modifier.fillMaxWidth(),
                 icon = "refresh",
                 type = ButtonType.FilledTonal,
                 cornerRadius = Ui.radiusFull,
             )
+        } else if (login.appOpenAvailable) {
+            MiuixButton(
+                text = login.appButtonLabel,
+                onClick = { account.openLoginApp() },
+                enabled = active,
+                modifier = Modifier.fillMaxWidth(),
+                icon = "open_in_new",
+                cornerRadius = Ui.radiusFull,
+            )
+        }
+    }
+}
+
+@Composable
+private fun QrImage(bridge: PlayerBridge, login: LoginState) {
+    val description = bridge.text("login.mode.qr")
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val side = minOf(200.dp, maxWidth)
+        // Scanners need a light border around the code in both themes.
+        Box(
+            Modifier
+                .align(Alignment.Center)
+                .size(side)
+                .background(Color.White, RoundedCornerShape(Ui.radiusMd)),
+            contentAlignment = Alignment.Center,
+        ) {
+            val codeSide = (side - 20.dp).coerceAtLeast(0.dp)
+            if (login.qrImagePath.isNotEmpty() && codeSide > 0.dp) {
+                AsyncImage(
+                    model = remember(login.qrImagePath) { coverModel(login.qrImagePath) },
+                    contentDescription = description,
+                    modifier = Modifier.size(codeSide),
+                    contentScale = ContentScale.Fit,
+                )
+            } else if (login.qrImage.isNotEmpty() && codeSide > 0.dp) {
+                val matrix = login.qrImage
+                Canvas(Modifier.size(codeSide).semantics { contentDescription = description }) {
+                    drawRect(Color.White)
+                    val count = matrix.size
+                    val cell = size.width / count
+                    val cellSize = Size(ceil(cell), ceil(cell))
+                    for (y in 0 until count) {
+                        val row = matrix[y]
+                        for (x in row.indices) {
+                            if (row[x]) {
+                                drawRect(Color.Black, Offset(floor(x * cell), floor(y * cell)), cellSize)
+                            }
+                        }
+                    }
+                }
+            } else if (login.qrStatus == QrStatus.LOADING) {
+                CircularProgressIndicator(size = 48.dp)
+            }
         }
     }
 }

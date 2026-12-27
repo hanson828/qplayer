@@ -19,6 +19,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
@@ -34,8 +35,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import dev.t1m3.qplayer.app.LocalClaudeDesign
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.components.collectDerived
+import dev.t1m3.qplayer.app.design.LocalClaudeSerif
+import dev.t1m3.qplayer.app.design.LocalUiFontFamily
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.shell.NoticeStackState
 import kotlinx.coroutines.delay
@@ -43,9 +47,18 @@ import kotlinx.coroutines.flow.first
 import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import kotlin.math.abs
 import kotlin.math.sqrt
 import kotlin.coroutines.coroutineContext
+
+/** Host-provided toggle between the standard playback page and the immersive kinetic lyric stage. */
+data class ImmersiveLyricsController(
+    val active: Boolean,
+    val onToggle: () -> Unit,
+)
+
+val LocalImmersiveLyrics = staticCompositionLocalOf<ImmersiveLyricsController?> { null }
 
 @Composable
 internal fun LyricBackdrop(
@@ -66,7 +79,7 @@ internal fun LyricBackdrop(
     Box(
         modifier
             .fillMaxSize()
-            .lyricContainer(motion, viewport)
+            .lyricContainer(motion, viewport, paintShell = true)
             .then(if (panelBackdrop != null) Modifier.layerBackdrop(panelBackdrop) else Modifier),
     ) {
         scene.backdrop(playback, bridge, lyricsOpen || shown, frozen)
@@ -115,6 +128,9 @@ fun LyricPage(
     var dismissPending by remember { mutableStateOf(false) }
     var slideVelocity by remember(motion) { mutableFloatStateOf(0f) }
     var overlayPanelOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(scene.captionStage) {
+        if (!scene.captionStage) motion.lightChrome = false
+    }
     LaunchedEffect(lyricsOpen) {
         if (!lyricsOpen) {
             dragState.value = false
@@ -313,6 +329,7 @@ fun LyricPage(
                 .lyricContainer(motion, viewport)
                 .then(dismissGesture),
         ) {
+            val stageBackdrop = if (scene.captionStage) rememberLayerBackdrop() else null
             // Keep the shared scene composed so it can prepare cover/text before opening.
             if (scene.interpolatesProgress || shown || lyricsOpen) {
                 Box(
@@ -322,14 +339,21 @@ fun LyricPage(
                             val s = panelDepthScale.value
                             scaleX = s
                             scaleY = s
-                        },
+                        }
+                        .then(if (stageBackdrop != null) Modifier.layerBackdrop(stageBackdrop) else Modifier),
                 ) {
                     LyricSceneHost(scene, playback, bridge, motion)
                 }
             }
-            if (shown) LyricCoverFlight(viewport, Modifier.matchParentSize())
+            if (shown && !scene.captionStage) LyricCoverFlight(viewport, Modifier.matchParentSize())
             if (overlayWarm || overlayVisible) {
-                CompositionLocalProvider(LocalLyricInteractive provides lyricsOpen) {
+                val insets = system.insets
+                val claudePlaybackSans = !scene.captionStage && LocalClaudeDesign.current
+                val overlaySerif = if (claudePlaybackSans) LocalUiFontFamily.current else LocalClaudeSerif.current
+                CompositionLocalProvider(
+                    LocalLyricInteractive provides lyricsOpen,
+                    LocalClaudeSerif provides overlaySerif,
+                ) {
                     LyricOverlay(
                         bridge = bridge,
                         motion = motion,
@@ -339,6 +363,8 @@ fun LyricPage(
                         onPanelOpenChanged = { overlayPanelOpen = it },
                         panelBackdrop = panelBackdrop,
                         onPanelBackdropNeededChanged = onPanelBackdropNeededChanged,
+                        captionStage = scene.captionStage,
+                        stageBackdrop = stageBackdrop,
                         onSleepTimerRequested = onSleepTimerRequested,
                         modifier = Modifier
                             .padding(start = insets.left.dp, end = insets.right.dp)

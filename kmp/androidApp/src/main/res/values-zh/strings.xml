@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="widget_name">QPlayer 播放器</string>
-    <string name="widget_description">控制播放并查看当前歌曲</string>
-    <string name="widget_idle_subtitle">轻触打开 QPlayer</string>
-    <string name="widget_prev">上一曲</string>
-    <string name="widget_play_pause">播放/暂停</string>
-    <string name="widget_next">下一曲</string>
-</resources>

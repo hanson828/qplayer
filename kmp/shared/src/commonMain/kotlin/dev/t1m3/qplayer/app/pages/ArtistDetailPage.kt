@@ -17,6 +17,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.size
+import dev.t1m3.qplayer.app.components.CoverImage
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -44,6 +47,8 @@ import androidx.compose.ui.unit.dp
 import dev.t1m3.qplayer.app.bridge.SongItem
 import dev.t1m3.qplayer.app.components.AlbumCard
 import dev.t1m3.qplayer.app.components.ButtonType
+import dev.t1m3.qplayer.app.components.EmptyState
+import dev.t1m3.qplayer.app.components.GlyphIconButton
 import dev.t1m3.qplayer.app.components.HeroHeader
 import dev.t1m3.qplayer.app.components.MiuixButton
 import dev.t1m3.qplayer.app.components.SectionHeader
@@ -78,6 +83,17 @@ private val SectionH = 44.dp
  */
 @Composable
 fun ArtistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
+    LocalIosDetailPages.current?.let { pages ->
+        pages.Artist(host, modifier)
+        return
+    }
+    val claude = dev.t1m3.qplayer.app.LocalClaudeDesign.current
+    if (claude) {
+        dev.t1m3.qplayer.app.shell.LocalClaudeArtistPage.current?.let { claudePage ->
+            claudePage(host, modifier)
+            return
+        }
+    }
     val bridge = host.bridge
     val artist by bridge.artistAlbum.state.collectDerived { it.artist }
     val currentMediaId by bridge.playback.state.collectDerived { it.currentMediaId }
@@ -154,7 +170,8 @@ fun ArtistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
         val compact = width < Ui.compactMax
         val gap = if (compact) 12.dp else 16.dp
         val minTile = if (compact) 132.dp else 160.dp
-        val cols = max(2, floor(((width - gutter * 2 + gap) / (minTile + gap))).toInt())
+        val cols = if (claude) ((width - gutter * 2 + gap) / (300.dp + gap)).toInt().coerceIn(1, 3)
+            else max(2, floor(((width - gutter * 2 + gap) / (minTile + gap))).toInt())
         val tile = (width - gutter * 2 - gap * (cols - 1)) / cols
         val bioWidth = minOf(Ui.readableMax, width - gutter * 2).coerceAtLeast(0.dp)
         val heroHeight = heroHeaderHeight(width, "", heroMeta)
@@ -186,10 +203,108 @@ fun ArtistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
                                 enabled = songCount > 0,
                                 cornerRadius = Ui.radiusFull,
                             )
+                            if (claude && songCount > 0)
+                                GlyphIconButton("shuffle", { bridge.artistAlbum.playArtistSong(artist.songs.indices.random()) })
+
                         }
                     }
                 }
-                if (allSongs.isNotEmpty() || songCount > 0 || artist.supportsAllSongs) {
+                fun biography() {
+                    if (artist.briefDesc.isEmpty()) return
+                    item(key = "bio", contentType = "bio") {
+                        Box(Modifier.fillMaxWidth().padding(start = gutter)) {
+                            Column(Modifier.width(bioWidth)) {
+                                SectionHeader(
+                                    title = bridge.text("detail.bio"),
+                                    modifier = Modifier.fillMaxWidth().height(SectionH),
+                                    actionText = if (bioOverflows) {
+                                        bridge.text(if (bioExpanded) "common.collapse" else "common.expand")
+                                    } else null,
+                                    onAction = { bioExpanded = !bioExpanded },
+                                )
+                                BasicText(
+                                    artist.briefDesc,
+                                    Modifier.fillMaxWidth().clickable(
+                                        remember { MutableInteractionSource() },
+                                        indication = null,
+                                        enabled = bioOverflows,
+                                    ) { bioExpanded = !bioExpanded },
+                                    style = uiText(Ui.textCallout, color = Ui.colors.textSecondary),
+                                    maxLines = if (bioExpanded) Int.MAX_VALUE else 3,
+                                    overflow = if (bioExpanded) TextOverflow.Clip else TextOverflow.Ellipsis,
+                                    onTextLayout = { if (!bioExpanded) bioOverflows = it.hasVisualOverflow },
+                                )
+                                Spacer(Modifier.height(24.dp))
+                            }
+                        }
+                    }
+                }
+                if (!claude) biography()
+                if (shownTopSongs > 0 && !claude) {
+                    item(key = "topSongsHeader", contentType = "section") {
+                        SectionHeader(
+                            title = bridge.text("artist.topSongs"),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = gutter).height(SectionH),
+                        )
+                    }
+                    items(shownTopSongs, key = { "topSong$it" }, contentType = { "song" }) { index ->
+                        val song = songs[index]
+                        SongRow(
+                            bridge = bridge,
+                            song = song,
+                            onClick = { bridge.artistAlbum.playArtistSong(index) },
+                            highlighted = currentMediaId.isNotEmpty() && song.key == currentMediaId,
+                            contentInset = gutter,
+                        )
+                    }
+                    item(key = "topSongsEnd") { Spacer(Modifier.height(20.dp)) }
+                }
+                if (artist.supportsAllSongs || songCount > 0 || albumCount > 0) {
+                    item(key = "tabs", contentType = "tabs") {
+                        FlowRow(
+                            Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (claude && artist.supportsAllSongs && shownTopSongs > 0) {
+                                MiuixButton(
+                                    text = bridge.text("artist.topSongs"),
+                                    onClick = { activeTab = 2 },
+                                    type = if (activeTab == 2) ButtonType.FilledTonal else ButtonType.Text,
+                                    cornerRadius = Ui.radiusFull,
+                                )
+                            }
+                            MiuixButton(
+                                text = when {
+                                    !artist.supportsAllSongs -> bridge.text("artist.topSongs")
+                                    totalSongCount > 0 -> bridge.text("artist.allSongsTab", totalSongCount)
+                                    else -> bridge.text("artist.allSongs")
+                                },
+                                onClick = { activeTab = 0 },
+                                type = if (activeTab == 0) ButtonType.FilledTonal else ButtonType.Text,
+                                cornerRadius = Ui.radiusFull,
+                            )
+                            MiuixButton(
+                                text = if (albumCount > 0) {
+                                    bridge.text("artist.albumsTab", albumCount)
+                                } else bridge.text("artist.albums"),
+                                onClick = { activeTab = 1 },
+                                type = if (activeTab == 1) ButtonType.FilledTonal else ButtonType.Text,
+                                cornerRadius = Ui.radiusFull,
+                            )
+                        }
+                    }
+                }
+                if (claude && activeTab == 2) {
+                    items(shownTopSongs, key = { "hit$it" }, contentType = { "song" }) { index ->
+                        val song = songs[index]
+                        SongRow(
+                            bridge = bridge, song = song, onClick = { bridge.artistAlbum.playArtistSong(index) },
+                            highlighted = currentMediaId.isNotEmpty() && song.key == currentMediaId, contentInset = gutter,
+                        )
+                    }
+                }
+                if (activeTab == 0 && (allSongs.isNotEmpty() || artist.supportsAllSongs)) {
                     item(key = "songsFilter", contentType = "filter") {
                         Box(Modifier.fillMaxWidth().padding(start = gutter, end = gutter, top = 4.dp, bottom = 12.dp)) {
                             FilterField(
@@ -266,82 +381,6 @@ fun ArtistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
                         item(key = "songsSearchEnd") { Spacer(Modifier.height(24.dp)) }
                     }
                 } else {
-                    if (artist.briefDesc.isNotEmpty()) {
-                        item(key = "bio", contentType = "bio") {
-                            Box(Modifier.fillMaxWidth().padding(start = gutter)) {
-                                Column(Modifier.width(bioWidth)) {
-                                    SectionHeader(
-                                        title = bridge.text("detail.bio"),
-                                        modifier = Modifier.fillMaxWidth().height(SectionH),
-                                        actionText = if (bioOverflows) {
-                                            bridge.text(if (bioExpanded) "common.collapse" else "common.expand")
-                                        } else null,
-                                        onAction = { bioExpanded = !bioExpanded },
-                                    )
-                                    BasicText(
-                                        artist.briefDesc,
-                                        Modifier.fillMaxWidth().clickable(
-                                            remember { MutableInteractionSource() },
-                                            indication = null,
-                                            enabled = bioOverflows,
-                                        ) { bioExpanded = !bioExpanded },
-                                        style = uiText(Ui.textCallout, color = Ui.colors.textSecondary),
-                                        maxLines = if (bioExpanded) Int.MAX_VALUE else 3,
-                                        overflow = if (bioExpanded) TextOverflow.Clip else TextOverflow.Ellipsis,
-                                        onTextLayout = { if (!bioExpanded) bioOverflows = it.hasVisualOverflow },
-                                    )
-                                    Spacer(Modifier.height(24.dp))
-                                }
-                            }
-                        }
-                    }
-                    if (shownTopSongs > 0) {
-                        item(key = "topSongsHeader", contentType = "section") {
-                            SectionHeader(
-                                title = bridge.text("artist.topSongs"),
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = gutter).height(SectionH),
-                            )
-                        }
-                        items(shownTopSongs, key = { "topSong$it" }, contentType = { "song" }) { index ->
-                            val song = songs[index]
-                            SongRow(
-                                bridge = bridge,
-                                song = song,
-                                onClick = { bridge.artistAlbum.playArtistSong(index) },
-                                highlighted = currentMediaId.isNotEmpty() && song.key == currentMediaId,
-                                contentInset = gutter,
-                            )
-                        }
-                        item(key = "topSongsEnd") { Spacer(Modifier.height(20.dp)) }
-                    }
-                    if (artist.supportsAllSongs || songCount > 0 || albumCount > 0) {
-                        item(key = "tabs", contentType = "tabs") {
-                            Row(
-                                Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                MiuixButton(
-                                    text = when {
-                                        !artist.supportsAllSongs -> bridge.text("artist.topSongs")
-                                        totalSongCount > 0 -> bridge.text("artist.allSongsTab", totalSongCount)
-                                        else -> bridge.text("artist.allSongs")
-                                    },
-                                    onClick = { activeTab = 0 },
-                                    type = if (activeTab == 0) ButtonType.FilledTonal else ButtonType.Text,
-                                    cornerRadius = Ui.radiusFull,
-                                )
-                                MiuixButton(
-                                    text = if (albumCount > 0) {
-                                        bridge.text("artist.albumsTab", albumCount)
-                                    } else bridge.text("artist.albums"),
-                                    onClick = { activeTab = 1 },
-                                    type = if (activeTab == 1) ButtonType.FilledTonal else ButtonType.Text,
-                                    cornerRadius = Ui.radiusFull,
-                                )
-                            }
-                        }
-                    }
                     if (activeTab == 0 && (allSongs.isNotEmpty() || artist.supportsAllSongs)) {
                         items(
                             count = pageSongCount,
@@ -448,6 +487,7 @@ fun ArtistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
                         }
                     }
                 }
+                if (claude) biography()
             }
         }
 

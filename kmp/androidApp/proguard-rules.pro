@@ -9,6 +9,7 @@
 -keep class dev.t1m3.qplayer.settings.** { *; }
 -keep class dev.t1m3.qplayer.store.** { *; }
 -keep class dev.t1m3.qplayer.bridge.** { *; }
+-keep class dev.t1m3.qplayer.ai.** { *; }
 -keep class dev.t1m3.qplayer.cache.** { <fields>; <init>(...); }
 -keep class dev.t1m3.qplayer.library.** { *; }
 

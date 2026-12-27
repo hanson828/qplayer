@@ -24,7 +24,6 @@ import dev.t1m3.qplayer.app.components.collectDerived
 import dev.t1m3.qplayer.app.components.rememberVirtualListState
 import dev.t1m3.qplayer.app.design.PlaybackDockedSheet
 import dev.t1m3.qplayer.app.design.Ui
-import dev.t1m3.qplayer.app.design.playbackPanelHairline
 import dev.t1m3.qplayer.app.dialogs.DialogTextField
 import dev.t1m3.qplayer.app.dialogs.MiuixDialog
 import dev.t1m3.qplayer.app.pages.detail.FilterField

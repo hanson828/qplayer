@@ -71,7 +71,7 @@
         android:usesCleartextTraffic="true">
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|uiMode|keyboard|keyboardHidden"
             android:exported="true"
             android:launchMode="singleTask">
             <intent-filter>
@@ -108,6 +108,30 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <receiver
+            android:name=".playback.PlaybackWidget"
+            android:exported="false"
+            android:label="@string/widget_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/playback_widget_info" />
+        </receiver>
+
+        <receiver
+            android:name=".playback.PlaybackWidgetLarge"
+            android:exported="false"
+            android:label="@string/widget_large_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/playback_widget_large_info" />
+        </receiver>
+
         <!-- Routes hardware / bluetooth media buttons to the session. -->
         <receiver
             android:name="androidx.media.session.MediaButtonReceiver"
@@ -115,22 +139,6 @@
             <intent-filter>
                 <action android:name="android.intent.action.MEDIA_BUTTON" />
             </intent-filter>
-        </receiver>
-
-        <!-- Home screen playback AppWidget. -->
-        <receiver
-            android:name=".playback.QPlayerWidgetProvider"
-            android:exported="true"
-            android:label="@string/widget_name">
-            <intent-filter>
-                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="dev.t1m3.qplayer.widget.ACTION_PLAY_PAUSE" />
-                <action android:name="dev.t1m3.qplayer.widget.ACTION_PREV" />
-                <action android:name="dev.t1m3.qplayer.widget.ACTION_NEXT" />
-            </intent-filter>
-            <meta-data
-                android:name="android.appwidget.provider"
-                android:resource="@xml/appwidget_info" />
         </receiver>
 
         <meta-data android:name="lyricon_module" android:value="true" />

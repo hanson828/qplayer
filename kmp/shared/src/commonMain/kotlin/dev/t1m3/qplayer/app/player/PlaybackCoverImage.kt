@@ -30,6 +30,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.draw.clip
+import dev.t1m3.qplayer.app.bridge.PlaybackState
 import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -46,6 +49,8 @@ import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.components.CoverImage
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+
+val LocalMotionArtwork = staticCompositionLocalOf<(@Composable (PlaybackState, Modifier) -> Unit)?> { null }
 
 /** AMLL pause curve: CSS cubic-bezier(0.4, 0.2, 0.1, 1.0). */
 private val PauseEasing = CubicBezierEasing(0.4f, 0.2f, 0.1f, 1.0f)
@@ -74,8 +79,7 @@ private val CoverShadow = Shadow(
  */
 @Composable
 internal fun PlaybackCoverImage(
-    source: String?,
-    playing: Boolean,
+    playback: PlaybackState,
     vinyl: Boolean,
     modifier: Modifier = Modifier,
     lyricMotion: LyricMotion,
@@ -92,6 +96,9 @@ internal fun PlaybackCoverImage(
     onDoubleTap: (() -> Unit)? = null,
     shadowAlpha: () -> Float,
 ) {
+    val source = playback.coverPath.ifEmpty { playback.coverUrl }
+    val playing = playback.playing
+    val artwork = if (animationActive) LocalMotionArtwork.current else null
     val playbackScale = remember { Animatable(if (vinyl || playing) 1f else 0.75f) }
     LaunchedEffect(playing, vinyl) {
         if (vinyl) {
@@ -276,6 +283,7 @@ internal fun PlaybackCoverImage(
                 fadeIn = fadeIn,
                 onReady = onReady,
             )
+            artwork?.invoke(playback, Modifier.fillMaxSize().clip(shape))
             return@BoxWithConstraints
         }
         // Soft circular drop under the disc.
@@ -312,6 +320,7 @@ internal fun PlaybackCoverImage(
                 fadeIn = fadeIn,
                 onReady = onReady,
             )
+            artwork?.invoke(playback, Modifier.size(label).clip(CircleShape))
             Box(Modifier.size(label + 2.dp).border(1.dp, Color(0x33FFFFFF), CircleShape))
             Box(
                 Modifier

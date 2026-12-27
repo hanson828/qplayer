@@ -1038,7 +1038,6 @@ public final class PluginProviderService {
         comment.replyCount = Math.max(comment.replyCount, comment.replies.size());
         return comment;
     }
-
     private static String extractCommentImageUrl(Object entry) {
         if (entry instanceof String) {
             return ((String) entry).trim();

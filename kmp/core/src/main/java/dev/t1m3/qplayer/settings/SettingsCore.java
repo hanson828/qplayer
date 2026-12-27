@@ -612,10 +612,18 @@ public final class SettingsCore implements LyricSettings {
         switch (key) {
             case "mirror": controller.setUpdateMirror(bool(key)); break;
             case "fade": controller.setFadeEnabled(bool(key)); break;
-            case SettingsCatalog.FADE_DURATION_MS_KEY:
-                controller.setFadeDurationMs(fadeDurationMsForOption(intOf(key)));
+            case SettingsCatalog.FADE_DURATION_KEY:
+                switch (intOf(key)) {
+                    case 1: controller.setFadeDurations(150, 150); break;
+                    case 2: controller.setFadeDurations(300, 300); break;
+                    case 3: controller.setFadeDurations(600, 600); break;
+                    case 4: controller.setFadeDurations(1000, 1000); break;
+                    default: controller.setFadeDurations(700, 900); break;
+                }
                 break;
             case "highQuality": controller.setHighQualityEnabled(bool(key)); break;
+            case SettingsCatalog.DOWNLOAD_COVER_KEY: controller.setDownloadCoverEnabled(bool(key)); break;
+            case SettingsCatalog.DOWNLOAD_LYRICS_KEY: controller.setDownloadLyricsEnabled(bool(key)); break;
             case SettingsCatalog.ALLOW_MIX_AUDIO_KEY:
                 controller.setAllowMixWithOtherApps(bool(key));
                 break;
@@ -659,15 +667,6 @@ public final class SettingsCore implements LyricSettings {
                 break;
             default: break;
         }
-    }
-
-    private static int fadeDurationMsForOption(int option) {
-        return switch (option) {
-            case SettingsCatalog.FADE_DURATION_150 -> 150;
-            case SettingsCatalog.FADE_DURATION_300 -> 300;
-            case SettingsCatalog.FADE_DURATION_1000 -> 1000;
-            default -> 600;
-        };
     }
 
     private static float playbackSpeedForOption(int option) {
@@ -830,9 +829,23 @@ public final class SettingsCore implements LyricSettings {
      *  type it was first written with, so a setting that changed shape needs a new
      *  key seeded from the old one. */
     private void migrateLegacyKeys() {
+        if (SettingsCatalog.DESKTOP.equals(platform) && !store.has("desktopInterfaceMode") && store.getBool("desktopIosMode", false)) {
+            store.putInt("desktopInterfaceMode", 1);
+        }
         // "lyricBgStatic" (bool) -> "lyricBgMode" (0 dynamic / 1 static).
         if (!store.has(SettingsCatalog.BG_MODE_KEY) && store.getBool("lyricBgStatic", false)) {
             store.putInt(SettingsCatalog.BG_MODE_KEY, 1);
+        }
+        if (!store.has(SettingsCatalog.LIQUID_GLASS_EFFECTS_STYLE_KEY)) {
+            if (store.has("gaussianBlurStyle")) {
+                store.putInt(SettingsCatalog.LIQUID_GLASS_EFFECTS_STYLE_KEY, store.getInt("gaussianBlurStyle", 0));
+            } else if (store.has("liquidGlassStyle")) {
+                store.putInt(SettingsCatalog.LIQUID_GLASS_EFFECTS_STYLE_KEY, store.getInt("liquidGlassStyle", 0));
+            }
+        }
+        if (!store.has(SettingsCatalog.FADE_DURATION_KEY) && store.has("fadeDurationMs")) {
+            int oldIdx = store.getInt("fadeDurationMs", 2);
+            store.putInt(SettingsCatalog.FADE_DURATION_KEY, Math.max(1, Math.min(4, oldIdx + 1)));
         }
     }
 

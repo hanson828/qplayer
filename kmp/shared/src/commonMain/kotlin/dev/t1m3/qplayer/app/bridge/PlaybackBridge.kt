@@ -45,6 +45,7 @@ data class PlaybackState(
     val playingArtistId: Long = 0L,
     val playingArtistIdsCsv: String = "",
     val playingArtistNamesCsv: String = "",
+    val playingAlbumMediaId: String = "",
     val coverPath: String = "",
     val coverUrl: String = "",
     val cover: ByteArray? = null,
@@ -83,13 +84,15 @@ interface PlaybackBridge {
 
     /** @param minutes 0 cancels */
     fun setSleepTimer(minutes: Int)
-    fun setSleepTimerFinishTrack(enabled: Boolean) = Unit
 
     fun switchCurrentQuality(level: String) = Unit
     fun switchCurrentSource(providerId: String) = Unit
 
     fun setAbLoop(startMs: Long, endMs: Long) = Unit
     fun clearAbLoop() = Unit
+
+    /** When enabled, sleep timer expiry waits until the current track finishes before pausing. */
+    fun setSleepTimerFinishTrack(enabled: Boolean) = Unit
 
     /** Plays [PlaybackState.queue] at [index]. */
     fun playQueueIndex(index: Int)

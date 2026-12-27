@@ -254,10 +254,9 @@ public final class PlayerController {
      *  indices: {@link #removeFromQueue} renumbers slots, and a replaced queue can
      *  drop entries; missing ids are skipped. Not persisted across sessions. */
     private final ArrayDeque<String> shuffleHistory = new ArrayDeque<>();
+    private final ArrayDeque<String> shuffleForward = new ArrayDeque<>();
     private static final int MAX_SHUFFLE_HISTORY = 100;
-    /** True while {@link #prev} is replaying a remembered track, so that
-     *  {@link #playAt} does not push the song we are leaving back onto the stack
-     *  (which would make the next prev() bounce between two tracks). */
+    /** True while moving between the history stacks rather than making a new selection. */
     private boolean consumingShuffleHistory;
 
     // Control remains available while the render pump is suspended. mainExec is
@@ -422,9 +421,11 @@ public final class PlayerController {
     // while audio keeps playing, and a frame-driven ramp would then remain stuck at a
     // small intermediate gain indefinitely.
     private volatile boolean fadeEnabled = false;
-    private static final long DEFAULT_FADE_MS = 600;
+    private static final long FADE_IN_MS = 700;
+    private static final long FADE_OUT_MS = 900;
+    private volatile long fadeInMs = FADE_IN_MS;
+    private volatile long fadeOutMs = FADE_OUT_MS;
     private static final long FADE_TICK_MS = 16;
-    private volatile long fadeDurationMs = DEFAULT_FADE_MS;
     private volatile float playbackSpeed = 1.0f;
     private final ScheduledExecutorService fadeWorker = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "qplayer-volume-fade");
@@ -441,7 +442,7 @@ public final class PlayerController {
     private long fadeGeneration;
     private boolean fadeRunning;
     private long fadeStartNs;
-    private long fadeDurationNs = TimeUnit.MILLISECONDS.toNanos(DEFAULT_FADE_MS);
+    private long fadeDurationNs = TimeUnit.MILLISECONDS.toNanos(FADE_IN_MS);
     private float fadeFromGain = 1f;
     private float fadeToGain = 1f;
     private float fadeCurrentGain = 1f;
@@ -484,6 +485,7 @@ public final class PlayerController {
     public final Property<Long> playingArtistId = new Property<>(0L);
     public final Property<String> playingArtistIdsCsv = new Property<>("");
     public final Property<String> playingArtistNamesCsv = new Property<>("");
+    public final Property<String> playingAlbumMediaId = new Property<>("");
     public final Property<String> album = new Property<>("");
     public final Property<String> coverUrl = new Property<>("");
     /** Absolute path to the current track's cover in the disk cache, or "" when not
@@ -643,9 +645,18 @@ public final class PlayerController {
     public final Property<List<PluginRow>> sourcePlugins =
             new Property<>(Collections.<PluginRow>emptyList());
     public final Property<String> primarySourcePlugin = new Property<>("");
-    /** True while the unlock-download helper is enabled. Playlist rows show a
-     *  download button and owned-playlist right-click keeps the song menu. */
-    public final Property<Boolean> downloadHelperEnabled = new Property<>(false);
+    // --- Song download queue (owner thread) -------------------------------
+    /** Songs in the current download run: finished, active and waiting. 0 when idle. */
+    public final Property<Integer> downloadQueueTotal = new Property<>(0);
+    /** Songs of the current run that already finished, failed ones included. */
+    public final Property<Integer> downloadQueueFinished = new Property<>(0);
+    public final Property<Integer> downloadQueueFailed = new Property<>(0);
+    /** Songs still waiting behind the active one. */
+    public final Property<Integer> downloadQueuePending = new Property<>(0);
+    /** Title of the song being transferred, "" between songs. */
+    public final Property<String> downloadQueueCurrent = new Property<>("");
+    /** Byte progress of the active song, 0..100, or -1 when the size is unknown. */
+    public final Property<Integer> downloadQueuePercent = new Property<>(-1);
     /** Every enabled source that can report an account, primary first. The header
      *  properties above stay bound to the primary source alone; this is what the
      *  account page lists so a second signed-in source is not invisible. */
@@ -822,6 +833,7 @@ public final class PlayerController {
     /** Guards the picker's background avatar fetch (below) against a newer
      *  "查看歌手" click superseding a slower, still-in-flight older one. */
     private volatile long songArtistPickerRevision;
+    private volatile long playingAlbumRevision;
     /** Mirrors Main.qml's `app.wide` (width >= 600) -- QML pushes this over on
      *  every change (and once at startup) since Java has no window-layout
      *  awareness of its own. Read by {@link #gridCoverSize()} to pick a
@@ -1272,8 +1284,13 @@ public final class PlayerController {
             rows.add(row);
         }
         sourcePlugins.set(rows);
-        downloadHelperEnabled.set(pluginManager.isEnabled("unlock"));
-        pluginUiContributions.set(pluginManager.uiContributions());
+        // Downloading is built in. The retired "unlock" helper only re-exposed it, so an
+        // old install must not add a second, duplicate download entry.
+        List<PluginUiContributionRow> contributions = new ArrayList<>();
+        for (PluginUiContributionRow row : pluginManager.uiContributions()) {
+            if (!RETIRED_DOWNLOAD_HELPER.equals(row.pluginId)) contributions.add(row);
+        }
+        pluginUiContributions.set(Collections.unmodifiableList(contributions));
         publishCatalogInstalledState();
         // Home content, the account header and the liked set all belong to whichever
         // source was primary until now. Drop them before the new source's own loads
@@ -1731,7 +1748,7 @@ public final class PlayerController {
             throw new IllegalArgumentException("target song is not in replacement queue");
         playbackSession.invalidate();
         playbackSession.queue.clear();
-        shuffleHistory.clear();
+        clearShuffleHistory();
         playbackSession.index = -1;
         playbackSession.queue.addAll(tracks);
 
@@ -1915,9 +1932,46 @@ public final class PlayerController {
                 });
     }
 
+    /** The retired plugin that only re-exposed the built-in download flow. */
+    static final String RETIRED_DOWNLOAD_HELPER = "unlock";
+
     public final Property<Boolean> downloadQualityOpen = new Property<>(false);
     public final Property<String> downloadQualityMediaId = new Property<>("");
     public final Property<String> downloadQualityTitle = new Property<>("");
+    /** Songs the open quality sheet applies to; 1 for a single song. */
+    public final Property<Integer> downloadQualityCount = new Property<>(0);
+    /** Download options: embed the cover, and save/embed lyrics. Settings seed both. */
+    public final Property<Boolean> downloadCoverEnabled = new Property<>(true);
+    public final Property<Boolean> downloadLyricsEnabled = new Property<>(true);
+
+    /** Canonical ids the open quality sheet will download (owner thread). */
+    private List<String> downloadQualityIds = Collections.emptyList();
+
+    /** Settings: embed the cover into downloaded songs. */
+    public void setDownloadCoverEnabled(boolean enabled) {
+        synchronized (ControllerLock.MONITOR) {
+            downloadCoverEnabled.set(enabled);
+        }
+    }
+
+    /** Settings: save lyrics next to downloaded songs and embed them. */
+    public void setDownloadLyricsEnabled(boolean enabled) {
+        synchronized (ControllerLock.MONITOR) {
+            downloadLyricsEnabled.set(enabled);
+        }
+    }
+
+    /** Download "the song now playing" (sidebar action, playerAction plugins). */
+    public void downloadCurrentSong() {
+        synchronized (ControllerLock.MONITOR) {
+            Track current = currentTrack();
+            if (current == null || current.canonicalId() == null || current.canonicalId().isEmpty()) {
+                showToast(I18n.tr("toast.download.noCurrent"));
+                return;
+            }
+            requestDownloadQuality(current.canonicalId());
+        }
+    }
 
     /**
      * Open the host quality sheet. The picker needs a per-song callback, which a static
@@ -1933,15 +1987,15 @@ public final class PlayerController {
             // Close it so the host quality sheet is not buried underneath.
             closePluginDialog();
             Track track = findTrackForMedia(mediaId);
-            boolean localTrack = track != null && track.source == Track.Source.LOCAL;
+            boolean localTrack = isLocalDownload(mediaId, track);
             if (localTrack ? fileSavePicker == null : songSave == null) {
                 completeDownloadChoice(CompletableFuture.completedFuture(Boolean.FALSE));
                 showToast(I18n.tr("toast.download.unsupported"));
                 return;
             }
             if (localTrack) {
-                String local =
-                        track.filePath != null && !track.filePath.isEmpty()
+                String local = track == null ? null
+                        : track.filePath != null && !track.filePath.isEmpty()
                                 ? track.filePath
                                 : track.contentUri;
                 if (local == null || local.isEmpty()) {
@@ -1956,27 +2010,103 @@ public final class PlayerController {
                     track != null && track.title != null && !track.title.isEmpty()
                             ? track.title
                             : mediaId;
-            downloadQualityMediaId.set(mediaId);
-            downloadQualityTitle.set(title);
-            downloadQualityOpen.set(true);
+            openDownloadQuality(Collections.singletonList(mediaId), title);
+        }
+    }
+
+    /**
+     * Multi-select download: one quality sheet for every selected online song. Local
+     * files are already on disk and are left out.
+     *
+     * @param idsText row keys joined by "\n"
+     */
+    public void requestDownloadQualityMany(String idsText) {
+        synchronized (ControllerLock.MONITOR) {
+            if (songSave == null) {
+                showToast(I18n.tr("toast.download.unsupported"));
+                return;
+            }
+            java.util.LinkedHashSet<String> ids = new java.util.LinkedHashSet<>();
+            if (idsText != null) {
+                for (String raw : idsText.split("\n")) {
+                    String id = raw.trim();
+                    if (id.isEmpty() || isLocalDownload(id, null)) continue;
+                    try {
+                        MediaId.parse(id).requireKind(dev.t1m3.qplayer.media.MediaKind.SONG);
+                    } catch (IllegalArgumentException notASong) {
+                        continue;
+                    }
+                    ids.add(id);
+                }
+            }
+            if (ids.isEmpty()) {
+                showToast(I18n.tr("toast.download.noneSelected"));
+                return;
+            }
+            closePluginDialog();
+            List<String> list = new ArrayList<>(ids);
+            String title = list.size() == 1
+                    ? titleForDownload(list.get(0))
+                    : I18n.tr("download.quality.many", String.valueOf(list.size()));
+            openDownloadQuality(list, title);
+        }
+    }
+
+    private void openDownloadQuality(List<String> ids, String title) {
+        downloadQualityIds = Collections.unmodifiableList(new ArrayList<>(ids));
+        downloadQualityMediaId.set(ids.get(0));
+        downloadQualityTitle.set(title);
+        downloadQualityCount.set(ids.size());
+        downloadQualityOpen.set(true);
+    }
+
+    private void closeDownloadQuality() {
+        downloadQualityOpen.set(false);
+        downloadQualityMediaId.set("");
+        downloadQualityTitle.set("");
+        downloadQualityCount.set(0);
+        downloadQualityIds = Collections.emptyList();
+    }
+
+    private String titleForDownload(String mediaId) {
+        Track track = findTrackForMedia(mediaId);
+        return track != null && track.title != null && !track.title.isEmpty() ? track.title : mediaId;
+    }
+
+    /** {@code local:} ids and LOCAL tracks are copied, not resolved through a plugin. */
+    private static boolean isLocalDownload(String mediaId, Track track) {
+        if (track != null && track.source == Track.Source.LOCAL) return true;
+        try {
+            return "local".equals(MediaId.parse(mediaId).provider());
+        } catch (IllegalArgumentException notCanonical) {
+            return false;
         }
     }
 
     public void confirmDownloadQuality(String quality) {
         synchronized (ControllerLock.MONITOR) {
-            String canonical = downloadQualityMediaId.peek();
-            downloadQualityOpen.set(false);
-            downloadQualityMediaId.set("");
-            downloadQualityTitle.set("");
-            completeDownloadChoice(downloadMediaSongAtQuality(canonical, quality));
+            List<String> ids = downloadQualityIds;
+            closeDownloadQuality();
+            if (ids.isEmpty()) {
+                completeDownloadChoice(CompletableFuture.completedFuture(Boolean.FALSE));
+                return;
+            }
+            DownloadOptions options = new DownloadOptions(
+                    sanitizeDownloadQuality(quality, playLevel),
+                    Boolean.TRUE.equals(downloadCoverEnabled.peek()),
+                    Boolean.TRUE.equals(downloadLyricsEnabled.peek()));
+            CompletableFuture<Boolean> first = null;
+            for (String id : ids) {
+                CompletableFuture<Boolean> queued = enqueueDownload(id, options);
+                if (first == null) first = queued;
+            }
+            completeDownloadChoice(first);
         }
     }
 
     public void cancelDownloadQuality() {
         synchronized (ControllerLock.MONITOR) {
-            downloadQualityOpen.set(false);
-            downloadQualityMediaId.set("");
-            downloadQualityTitle.set("");
+            closeDownloadQuality();
             completeDownloadChoice(CompletableFuture.completedFuture(Boolean.FALSE));
         }
     }
@@ -1993,40 +2123,203 @@ public final class PlayerController {
 
     /**
      * Distinct from {@link #downloadMediaSong(String)} so QML can pass a quality token without
-     * relying on Java overload resolution.
+     * relying on Java overload resolution. Uses the current cover/lyrics options.
      */
     public CompletableFuture<Boolean> downloadMediaSongAtQuality(String mediaId, String quality) {
         synchronized (ControllerLock.MONITOR) {
-            final MediaId id;
-            try {
-                id = MediaId.parse(mediaId).requireKind(dev.t1m3.qplayer.media.MediaKind.SONG);
-            } catch (IllegalArgumentException error) {
-                showToast(I18n.tr("toast.id.song"));
-                return CompletableFuture.completedFuture(Boolean.FALSE);
-            }
-            boolean localTrack = "local".equals(id.provider());
-            if (localTrack ? fileSavePicker == null : songSave == null) {
+            return enqueueDownload(mediaId, new DownloadOptions(
+                    sanitizeDownloadQuality(quality, playLevel),
+                    Boolean.TRUE.equals(downloadCoverEnabled.peek()),
+                    Boolean.TRUE.equals(downloadLyricsEnabled.peek())));
+        }
+    }
+
+    /** What one download writes besides the audio. Fixed when the song is queued. */
+    static final class DownloadOptions {
+        final String quality;
+        final boolean cover;
+        final boolean lyrics;
+
+        DownloadOptions(String quality, boolean cover, boolean lyrics) {
+            this.quality = quality;
+            this.cover = cover;
+            this.lyrics = lyrics;
+        }
+    }
+
+    /** One queued song. Owner thread only. */
+    private static final class QueuedDownload {
+        final MediaId id;
+        final Track track;
+        final DownloadOptions options;
+        final CompletableFuture<Boolean> done = new CompletableFuture<>();
+
+        QueuedDownload(MediaId id, Track track, DownloadOptions options) {
+            this.id = id;
+            this.track = track;
+            this.options = options;
+        }
+    }
+
+    // Owner thread, under ControllerLock.MONITOR.
+    private final java.util.ArrayDeque<QueuedDownload> downloadQueue = new java.util.ArrayDeque<>();
+    private QueuedDownload activeDownload;
+    private final java.util.Set<String> queuedDownloadIds = new java.util.HashSet<>();
+    private int downloadRunTotal;
+    private int downloadRunFinished;
+    private int downloadRunFailed;
+    private int downloadRunSaved;
+    private int downloadRunSkipped;
+    /** Bumped by {@link #cancelDownloads()} so callbacks of a cancelled run are ignored. */
+    private long downloadRunGeneration;
+
+    /**
+     * Queue one song. Songs download one after another; a failure only marks that song and
+     * the queue moves on. A song already queued is not added twice.
+     */
+    private CompletableFuture<Boolean> enqueueDownload(String mediaId, DownloadOptions options) {
+        final MediaId id;
+        try {
+            id = MediaId.parse(mediaId).requireKind(dev.t1m3.qplayer.media.MediaKind.SONG);
+        } catch (IllegalArgumentException error) {
+            showToast(I18n.tr("toast.id.song"));
+            return CompletableFuture.completedFuture(Boolean.FALSE);
+        }
+        Track known = findTrackForMedia(mediaId);
+        if (isLocalDownload(mediaId, known)) {
+            if (fileSavePicker == null) {
                 showToast(I18n.tr("toast.download.unsupported"));
                 return CompletableFuture.completedFuture(Boolean.FALSE);
             }
-            Track known = findTrackForMedia(mediaId);
-            if (localTrack) {
-                String local = known != null ? known.filePath : null;
-                if (local == null || local.isEmpty()) {
-                    showToast(I18n.tr("toast.download.staleSong"));
-                    return CompletableFuture.completedFuture(Boolean.FALSE);
-                }
-                return saveLocalAudioCopy(fileSavePicker, known, local);
+            String local = known != null ? known.filePath : null;
+            if (local == null || local.isEmpty()) {
+                showToast(I18n.tr("toast.download.staleSong"));
+                return CompletableFuture.completedFuture(Boolean.FALSE);
             }
-            showToast(I18n.tr("toast.download.started"));
-            Track track = trackForDownload(mediaId, known);
-            String level = sanitizeDownloadQuality(quality, playLevel);
-            return withSongDestination(destination -> downloadRemoteAudio(destination, id, track, level))
-                    .whenComplete((result, failure) -> {
-                        if (failure != null) showToast(I18n.tr("toast.download.failed", safeMessage(failure)));
-                    })
-                    .thenApply(result -> result != SongDownload.Result.FAILED);
+            return saveLocalAudioCopy(fileSavePicker, known, local);
         }
+        if (songSave == null) {
+            showToast(I18n.tr("toast.download.unsupported"));
+            return CompletableFuture.completedFuture(Boolean.FALSE);
+        }
+        String key = id.toString();
+        if (!queuedDownloadIds.add(key)) {
+            showToast(I18n.tr("toast.download.alreadyQueued"));
+            return CompletableFuture.completedFuture(Boolean.FALSE);
+        }
+        QueuedDownload item = new QueuedDownload(id, trackForDownload(mediaId, known), options);
+        boolean idle = activeDownload == null && downloadQueue.isEmpty();
+        if (idle) resetDownloadRun();
+        downloadQueue.addLast(item);
+        downloadRunTotal++;
+        if (idle) showToast(I18n.tr("toast.download.started"));
+        publishDownloadQueue();
+        startNextDownload();
+        return item.done;
+    }
+
+    /** Stop the queue: waiting songs are dropped, the active transfer finishes unrecorded. */
+    public void cancelDownloads() {
+        synchronized (ControllerLock.MONITOR) {
+            if (activeDownload == null && downloadQueue.isEmpty()) return;
+            downloadRunGeneration++;
+            for (QueuedDownload waiting : downloadQueue) waiting.done.complete(Boolean.FALSE);
+            downloadQueue.clear();
+            if (activeDownload != null) activeDownload.done.complete(Boolean.FALSE);
+            activeDownload = null;
+            queuedDownloadIds.clear();
+            resetDownloadRun();
+            publishDownloadQueue();
+            showToast(I18n.tr("toast.download.cancelled"));
+        }
+    }
+
+    private void resetDownloadRun() {
+        downloadRunTotal = 0;
+        downloadRunFinished = 0;
+        downloadRunFailed = 0;
+        downloadRunSaved = 0;
+        downloadRunSkipped = 0;
+        downloadQueueCurrent.set("");
+        downloadQueuePercent.set(-1);
+    }
+
+    private void publishDownloadQueue() {
+        downloadQueueTotal.set(downloadRunTotal);
+        downloadQueueFinished.set(downloadRunFinished);
+        downloadQueueFailed.set(downloadRunFailed);
+        downloadQueuePending.set(downloadQueue.size());
+    }
+
+    private void startNextDownload() {
+        if (activeDownload != null) return;
+        QueuedDownload next = downloadQueue.pollFirst();
+        if (next == null) return;
+        activeDownload = next;
+        final long generation = downloadRunGeneration;
+        String title = next.track.title != null && !next.track.title.isEmpty()
+                ? next.track.title : next.id.toString();
+        downloadQueueCurrent.set(title);
+        downloadQueuePercent.set(-1);
+        publishDownloadQueue();
+        CompletableFuture<SongDownload.Result> transfer;
+        try {
+            transfer = withSongDestination(destination -> downloadRemoteAudio(
+                    destination, next.id, next.track, next.options, generation));
+        } catch (RuntimeException error) {
+            transfer = new CompletableFuture<>();
+            transfer.completeExceptionally(error);
+        }
+        // handle(): an exception is this song's failure, never the end of the queue.
+        transfer.handle((result, failure) -> {
+            post(() -> finishDownload(next, generation, result, failure));
+            return null;
+        });
+    }
+
+    private void finishDownload(QueuedDownload item, long generation,
+                                SongDownload.Result result, Throwable failure) {
+        if (generation != downloadRunGeneration || activeDownload != item) return;
+        activeDownload = null;
+        queuedDownloadIds.remove(item.id.toString());
+        boolean failed = failure != null || result == null || result == SongDownload.Result.FAILED;
+        downloadRunFinished++;
+        if (failed) downloadRunFailed++;
+        else if (result == SongDownload.Result.SKIPPED) downloadRunSkipped++;
+        else downloadRunSaved++;
+        boolean single = downloadRunTotal == 1;
+        if (failure != null) {
+            showToast(I18n.tr("toast.download.failed", safeMessage(failure)));
+        } else if (single && result != null) {
+            showToast(I18n.tr(switch (result) {
+                case SAVED -> "toast.download.done";
+                case SKIPPED -> "toast.download.skipped";
+                case FAILED -> "toast.download.notSaved";
+            }));
+        }
+        item.done.complete(!failed);
+        if (downloadQueue.isEmpty()) {
+            if (!single) {
+                showToast(I18n.tr("toast.download.batchDone",
+                        String.valueOf(downloadRunSaved), String.valueOf(downloadRunSkipped),
+                        String.valueOf(downloadRunFailed)));
+            }
+            resetDownloadRun();
+            publishDownloadQueue();
+            return;
+        }
+        publishDownloadQueue();
+        startNextDownload();
+    }
+
+    /** Network-thread progress; coalesced onto the owner thread. */
+    private void reportDownloadProgress(long generation, long transferred, long expected) {
+        int percent = expected > 0
+                ? (int) Math.max(0L, Math.min(100L, transferred * 100L / expected)) : -1;
+        post(() -> {
+            if (generation != downloadRunGeneration || activeDownload == null) return;
+            downloadQueuePercent.set(percent);
+        });
     }
 
     private static Track trackForDownload(String mediaId, Track known) {
@@ -2057,27 +2350,23 @@ public final class PlayerController {
     }
 
     private CompletableFuture<SongDownload.Result> downloadRemoteAudio(
-            SongDownload.Session saver, MediaId id, Track track, String level) {
-        return pluginProviders.resolveStream(id, level).handle((stream, error) -> {
+            SongDownload.Session saver, MediaId id, Track track, DownloadOptions options,
+            long generation) {
+        return pluginProviders.resolveStream(id, options.quality).handle((stream, error) -> {
             if (error != null || stream == null || stream.url == null || stream.url.isEmpty()) {
-                showToast(I18n.tr("toast.download.failed", error != null
-                        ? safeMessage(error) : I18n.tr("toast.download.noStream")));
-                return CompletableFuture.completedFuture(SongDownload.Result.FAILED);
+                CompletableFuture<SongDownload.Result> failed = new CompletableFuture<>();
+                failed.completeExceptionally(error != null ? error
+                        : new IllegalStateException(I18n.tr("toast.download.noStream")));
+                return failed;
             }
             if (stream.trial) {
-                showToast(I18n.tr("toast.download.trialOnly"));
-                return CompletableFuture.completedFuture(SongDownload.Result.FAILED);
+                CompletableFuture<SongDownload.Result> failed = new CompletableFuture<>();
+                failed.completeExceptionally(
+                        new IllegalStateException(I18n.tr("toast.download.trialOnly")));
+                return failed;
             }
-            CompletableFuture<SongDownload.Result> saved =
-                    saveRemoteAudio(saver, id, track, stream.url, stream.headers, stream.mimeType);
-            saved.whenComplete((result, failure) -> {
-                if (failure == null) showToast(I18n.tr(switch (result) {
-                    case SAVED -> "toast.download.done";
-                    case SKIPPED -> "toast.download.skipped";
-                    case FAILED -> "toast.download.notSaved";
-                }));
-            });
-            return saved;
+            return saveRemoteAudio(saver, id, track, stream.url, stream.headers,
+                    stream.mimeType, options, generation);
         }).thenCompose(saved -> saved);
     }
 
@@ -2147,33 +2436,44 @@ public final class PlayerController {
             Track track,
             String url,
             Map<String, String> headers,
-            String mimeType) {
+            String mimeType,
+            DownloadOptions options,
+            long generation) {
         String suggested = suggestedAudioName(track.title, track.artist, url, mimeType);
         String mime = mimeType == null || mimeType.isEmpty() ? "audio/*" : mimeType;
         return saver.save(suggested, mime, (path, done) ->
                 pluginHostApi.downloadReturnedFile(
                                 id.provider(), url, headers, java.nio.file.Paths.get(path),
-                                1024L * 1024L * 1024L, 120_000, true)
+                                1024L * 1024L * 1024L, 120_000, true,
+                                (transferred, expected) ->
+                                        reportDownloadProgress(generation, transferred, expected))
                         .thenCompose(ok -> {
                             if (!Boolean.TRUE.equals(ok)) {
                                 return CompletableFuture.completedFuture(Boolean.FALSE);
                             }
-                            return saveDownloadedLyricsAndTagsAsync(id, track, path)
+                            return saveDownloadedLyricsAndTagsAsync(id, track, path, options)
                                     .thenApply(unused -> Boolean.TRUE);
                         })
                         .whenComplete((ok, error) -> done.accept(error == null && Boolean.TRUE.equals(ok))));
     }
 
-    private CompletableFuture<Void> saveDownloadedLyricsAndTagsAsync(MediaId id, Track track, String path) {
-        CompletableFuture<LyricsPayload> lyricsFuture = fetchLyricsForDownloadAsync(id);
-        CompletableFuture<byte[]> coverFuture = fetchCoverBytesForDownloadAsync(id, track);
+    private CompletableFuture<Void> saveDownloadedLyricsAndTagsAsync(
+            MediaId id, Track track, String path, DownloadOptions options) {
+        CompletableFuture<LyricsPayload> lyricsFuture = options.lyrics
+                ? fetchLyricsForDownloadAsync(id)
+                : CompletableFuture.completedFuture(null);
+        CompletableFuture<byte[]> coverFuture = options.cover
+                ? fetchCoverBytesForDownloadAsync(id, track)
+                : CompletableFuture.completedFuture(null);
         return CompletableFuture.allOf(lyricsFuture, coverFuture).thenRunAsync(() -> {
             LyricsPayload payload = lyricsFuture.getNow(null);
             byte[] cover = coverFuture.getNow(null);
-            try {
-                LyricExport.write(java.nio.file.Paths.get(path), payload);
-            } catch (RuntimeException error) {
-                Logger.warn("download lyrics failed for {}: {}", path, safeMessage(error));
+            if (payload != null) {
+                try {
+                    LyricExport.write(java.nio.file.Paths.get(path), payload);
+                } catch (RuntimeException error) {
+                    Logger.warn("download lyrics failed for {}: {}", path, safeMessage(error));
+                }
             }
             try {
                 metadataReader.writeTags(path,
@@ -2549,6 +2849,18 @@ public final class PlayerController {
         return provider != null && provider.capabilitySet().contains(capability) ? provider : null;
     }
 
+    /**
+     * The source that fills the home page: the primary one, or, when it has no home feed
+     * (a helper that became primary because it was installed first), the first enabled
+     * source that has one.
+     */
+    private PluginManifest homeProvider() {
+        PluginManifest primary = primaryProviderWith(ProviderCapability.HOME);
+        if (primary != null) return primary;
+        List<PluginManifest> fallback = providersWith(ProviderCapability.HOME);
+        return fallback.isEmpty() ? null : fallback.get(0);
+    }
+
     private List<PluginManifest> providersWith(ProviderCapability capability) {
         List<PluginManifest> out = new ArrayList<>();
         String primary = pluginRegistry.primaryProvider();
@@ -2670,7 +2982,7 @@ public final class PlayerController {
                 else if ("credential".equals(method.type) && credential == null) credential = method;
                 else if ("app".equals(method.type) && app == null) app = method;
             }
-            pluginQrMethodId = qr != null ? qr.id : "";
+            qrLoginMethodId.set(qr != null ? qr.id : "");
             pluginWebMethodId = web != null ? web.id : "";
             pluginAppMethodId = app != null ? app.id : "";
             pluginCredentialMethodId = credential != null ? credential.id : "";
@@ -2707,7 +3019,7 @@ public final class PlayerController {
     private void clearPluginLoginMethods() {
         pluginLoginMethodsReady.set(false);
         invalidatePluginLoginAttempt();
-        pluginQrMethodId = "";
+        qrLoginMethodId.set("");
         pluginWebMethodId = "";
         pluginAppMethodId = "";
         pluginCredentialMethodId = "";
@@ -2718,10 +3030,7 @@ public final class PlayerController {
         pluginCredentialLoginAvailable.set(false);
         webLoginAvailable.set(false);
         webLoginError.set("");
-        qrStatus.set(0);
-        qrImage.set(Collections.<List<Boolean>>emptyList());
-        qrImagePath.set("");
-        publishAppLink("", "");
+        resetLoginChallenge();
     }
 
     private void migrateLegacyCredentialsIfAvailable(String provider) {
@@ -2821,17 +3130,7 @@ public final class PlayerController {
     public void requestPluginUi(String pluginId, String contributionId) {
         synchronized (ControllerLock.MONITOR) {
             if (pluginId == null || contributionId == null) return;
-            if ("unlock".equals(pluginId) && "download".equals(contributionId)) {
-                Track current = currentTrack();
-                if (current == null
-                        || current.canonicalId() == null
-                        || current.canonicalId().isEmpty()) {
-                    showToast(I18n.tr("toast.download.noCurrent"));
-                    return;
-                }
-                requestDownloadQuality(current.canonicalId());
-                return;
-            }
+            if (RETIRED_DOWNLOAD_HELPER.equals(pluginId)) return;
             String label = contributionId;
             for (PluginUiContributionRow row : pluginUiContributions.peek()) {
                 if (row.pluginId.equals(pluginId) && row.id.equals(contributionId)) {
@@ -3313,7 +3612,7 @@ public final class PlayerController {
             cancelFadeAtGain(1f);
             return;
         }
-        startVolumeFade(0f, 1f, fadeDurationMs, null);
+        startVolumeFade(0f, 1f, fadeInMs, null);
     }
 
     /** Ramp toward silence over {@code durationMs} starting from wherever the
@@ -3516,7 +3815,7 @@ public final class PlayerController {
         if (dur <= 0) return;
         long remaining = dur - pos;
         float speed = Math.max(0.5f, playbackSpeed);
-        long triggerWindowMs = Math.round(fadeDurationMs * speed);
+        long triggerWindowMs = Math.round(fadeOutMs * speed);
         if (remaining >= 0 && remaining <= triggerWindowMs) {
             fadeOutDoneForTrack = true;
             long wallDurationMs = Math.max(1L, Math.round(remaining / speed));
@@ -4723,7 +5022,7 @@ public final class PlayerController {
         copy.replyToContent = src.replyToContent;
         copy.replyCount = src.replyCount;
         copy.replies = src.replies != null ? new ArrayList<>(src.replies) : new ArrayList<>();
-        copy.images = src.images != null ? new ArrayList<>(src.images) : new ArrayList<>();
+        if (src.images != null) copy.images.addAll(src.images);
         return copy;
     }
 
@@ -5152,7 +5451,7 @@ public final class PlayerController {
     private void insertNext(Track track) {
         if (playbackSession.queue.isEmpty() || playbackSession.index < 0) {
             playbackSession.queue.clear();
-            shuffleHistory.clear();
+            clearShuffleHistory();
             playbackSession.queue.add(track);
             queueTracks.set(new ArrayList<>(playbackSession.queue));
             saveQueue();
@@ -5193,6 +5492,7 @@ public final class PlayerController {
         t.artistIdsCsv = src.artistIdsCsv;
         t.artistNamesCsv = src.artistNamesCsv;
         t.album = src.album;
+        t.albumMediaId = src.albumMediaId;
         t.durationMs = src.durationMs;
         t.coverUrl = src.coverUrl;
         t.coverThumbPath = src.coverThumbPath;
@@ -5219,7 +5519,7 @@ public final class PlayerController {
                 backend.pause();
                 playing.set(false);
                 loading.set(false);
-                shuffleHistory.clear();
+                clearShuffleHistory();
                 index.set(-1);
                 currentFilePath.set("");
                 currentMediaId.set("");
@@ -5307,7 +5607,7 @@ public final class PlayerController {
             backend.pause();
             playing.set(false);
             loading.set(false);
-            shuffleHistory.clear();
+            clearShuffleHistory();
             index.set(-1);
             currentFilePath.set("");
             currentMediaId.set("");
@@ -5611,6 +5911,7 @@ public final class PlayerController {
         t.artistIdsCsv = src.artistIdsCsv;
         t.artistNamesCsv = src.artistNamesCsv;
         t.album = src.album;
+        t.albumMediaId = src.albumMediaId;
         t.coverUrl = src.coverUrl;
         t.coverThumbPath = src.coverThumbPath != null ? src.coverThumbPath
                 : NeteaseClient.thumbUrl(src.coverUrl);
@@ -5765,6 +6066,131 @@ public final class PlayerController {
             publishOpenLocalPlaylist();
         }
         return saveLocalPlaylists();
+    }
+
+    public List<Track> djCollectionSamples() {
+        List<Track> samples = new ArrayList<>();
+        for (LocalPlaylistStore.Summary summary : localPlaylistStore.summaries()) {
+            LocalPlaylist playlist = localPlaylistStore.get(summary.id);
+            if (playlist == null) continue;
+            for (int i = 0; i < Math.min(8, playlist.tracks.size()); i++) samples.add(playlist.tracks.get(i).toTrack());
+            if (samples.size() >= 64) break;
+        }
+        return samples;
+    }
+
+    /** Search without replacing the search page or its cursors. Called on the owner thread. */
+    public CompletableFuture<List<Track>> searchForDj(String query) {
+        List<CompletableFuture<List<Track>>> requests = new ArrayList<>();
+        for (PluginManifest manifest : pluginManager.enabledProviders()) {
+            if (!manifest.capabilitySet().contains(ProviderCapability.SEARCH_SONGS)) continue;
+            requests.add(pluginProviders.searchSongs(manifest.id, query, "", 8).thenApply(page -> {
+                List<Track> result = new ArrayList<>();
+                if (page != null && page.items != null) for (Song song : page.items) {
+                    if (song.playable && !song.restricted) result.add(toTrackPlugin(song));
+                }
+                return result;
+            }).exceptionally(error -> Collections.emptyList()));
+        }
+        return CompletableFuture.allOf(requests.toArray(new CompletableFuture<?>[0])).thenApply(done -> {
+            List<Track> result = new ArrayList<>();
+            for (CompletableFuture<List<Track>> request : requests) result.addAll(request.join());
+            return result;
+        });
+    }
+
+    public void playDjSelection(List<Track> songs, int index) {
+        playQueue(new ArrayList<>(songs), index);
+    }
+
+    /** Fetch a plugin playlist without mutating the currently open playlist page. */
+    public CompletableFuture<dev.t1m3.qplayer.media.Playlist> fetchPluginPlaylist(String mediaId) {
+        if (mediaId == null || mediaId.isEmpty() || mediaId.indexOf(':') < 0) {
+            return CompletableFuture.completedFuture(null);
+        }
+        try {
+            MediaId id = MediaId.parse(mediaId).requireKind(MediaKind.PLAYLIST);
+            return pluginProviders.playlist(id).exceptionally(err -> null);
+        } catch (IllegalArgumentException ignored) {
+            return CompletableFuture.completedFuture(null);
+        }
+    }
+
+    /** Fetch a plugin album without mutating the currently open album page. */
+    public CompletableFuture<dev.t1m3.qplayer.media.Album> fetchPluginAlbum(String mediaId) {
+        if (mediaId == null || mediaId.isEmpty() || mediaId.indexOf(':') < 0) {
+            return CompletableFuture.completedFuture(null);
+        }
+        try {
+            MediaId id = MediaId.parse(mediaId).requireKind(MediaKind.ALBUM);
+            return pluginProviders.album(id).exceptionally(err -> null);
+        } catch (IllegalArgumentException ignored) {
+            return CompletableFuture.completedFuture(null);
+        }
+    }
+
+    /** Fetch a plugin artist profile (including avatar URL) without changing navigation state. */
+    public CompletableFuture<dev.t1m3.qplayer.media.Artist> fetchPluginArtist(String mediaId) {
+        if (mediaId == null || mediaId.isEmpty() || mediaId.indexOf(':') < 0) {
+            return CompletableFuture.completedFuture(null);
+        }
+        try {
+            MediaId id = MediaId.parse(mediaId).requireKind(MediaKind.ARTIST);
+            return pluginProviders.artist(id).exceptionally(err -> null);
+        } catch (IllegalArgumentException ignored) {
+            return CompletableFuture.completedFuture(null);
+        }
+    }
+
+    /** Immediately load and start playing a plugin playlist from track 0, opening the playback page. */
+    public void playPluginPlaylistImmediate(String mediaId) {
+        synchronized (ControllerLock.MONITOR) {
+            if (mediaId == null || mediaId.isEmpty() || mediaId.indexOf(':') < 0) return;
+            final MediaId id;
+            try {
+                id = MediaId.parse(mediaId).requireKind(MediaKind.PLAYLIST);
+            } catch (IllegalArgumentException ignored) {
+                return;
+            }
+            pluginProviders.playlist(id).whenComplete((pl, err) -> post(() -> {
+                if (err != null || pl == null || pl.songs == null || pl.songs.isEmpty()) return;
+                playPluginSongList(pl.songs, 0, id.toString());
+                setLyricsOpen(true);
+            }));
+        }
+    }
+
+    /** Immediately load and start playing a plugin album from track 0, opening the playback page. */
+    public void playPluginAlbumImmediate(String mediaId) {
+        synchronized (ControllerLock.MONITOR) {
+            if (mediaId == null || mediaId.isEmpty() || mediaId.indexOf(':') < 0) return;
+            final MediaId id;
+            try {
+                id = MediaId.parse(mediaId).requireKind(MediaKind.ALBUM);
+            } catch (IllegalArgumentException ignored) {
+                return;
+            }
+            pluginProviders.album(id).whenComplete((al, err) -> post(() -> {
+                if (err != null || al == null || al.songs == null || al.songs.isEmpty()) return;
+                playPluginSongList(al.songs, 0);
+                setLyricsOpen(true);
+            }));
+        }
+    }
+
+    public CompletableFuture<Boolean> saveDjSelection(String name, List<Track> songs) {
+        List<PlaylistTrack> entries = new ArrayList<>();
+        for (Track song : songs) {
+            PlaylistTrack entry = PlaylistTrack.from(song, PlaylistTrack.MANUAL, System.currentTimeMillis());
+            if (entry.valid()) entries.add(entry);
+        }
+        if (entries.isEmpty()) return CompletableFuture.completedFuture(false);
+        LocalPlaylist created = localPlaylistStore.create(name);
+        localPlaylistStore.mutate(created.id, playlist -> {
+            for (PlaylistTrack entry : entries) playlist.add(entry);
+            return true;
+        });
+        return afterLocalPlaylistChange(created.id);
     }
 
     public void createLocalPlaylist(String name) {
@@ -6686,14 +7112,20 @@ public final class PlayerController {
 
     // --- Local playlists: import / export ----------------------------------
 
-    /** Host bridge for the two file dialogs an import/export needs. Desktop
-     *  installs it; a host without one simply reports the feature as unavailable
-     *  rather than failing silently. */
+    /** Selects a playlist document. A null result means the user cancelled. */
     public interface PlaylistFileBridge {
-        /** Choose an existing playlist file to read. */
-        void open(java.util.function.Consumer<String> onPicked);
-        /** Choose where to write, seeded with {@code suggestedFileName}. */
-        void save(String suggestedFileName, java.util.function.Consumer<String> onPicked);
+        CompletableFuture<Reader> open();
+        CompletableFuture<Writer> save(String suggestedFileName);
+
+        @FunctionalInterface
+        interface Reader {
+            String read() throws java.io.IOException;
+        }
+
+        @FunctionalInterface
+        interface Writer {
+            void write(String json) throws java.io.IOException;
+        }
     }
 
     private volatile PlaylistFileBridge playlistFiles;
@@ -6705,7 +7137,6 @@ public final class PlayerController {
         }
     }
 
-    /** Whether QML should offer the import/export rows at all. */
     public final Property<Boolean> playlistTransferAvailable = new Property<>(false);
 
     public void requestLocalPlaylistExport(String playlistId) {
@@ -6720,43 +7151,20 @@ public final class PlayerController {
                 showToast(I18n.tr("toast.localPlaylist.empty"));
                 return;
             }
-            final String suggested = PlaylistTransfer.suggestedFileName(playlist.name);
-            onHost(
-                    () ->
-                            bridge.save(
-                                    suggested,
-                                    path ->
-                                            worker.submit(
-                                                    () -> {
-                                                        try {
-                                                            String json =
-                                                                    PlaylistTransfer.export(
-                                                                            playlist,
-                                                                            currentVersion,
-                                                                            this
-                                                                                    ::providerDisplayName);
-                                                            StorageFiles.writeUtf8Atomic(
-                                                                    java.nio.file.Paths.get(path),
-                                                                    json);
-                                                            post(
-                                                                    () ->
-                                                                            showToast(
-                                                                                    I18n.tr(
-                                                                                            "toast.localPlaylist.exported",
-                                                                                            playlist
-                                                                                                    .tracks
-                                                                                                    .size())));
-                                                        } catch (Throwable error) {
-                                                            Logger.warn(
-                                                                    "playlist export failed: {}",
-                                                                    error.getMessage());
-                                                            post(
-                                                                    () ->
-                                                                            showToast(
-                                                                                    I18n.tr(
-                                                                                            "toast.localPlaylist.exportFailed")));
-                                                        }
-                                                    })));
+            String suggested = PlaylistTransfer.suggestedFileName(playlist.name);
+            onHost(() -> bridge.save(suggested).thenAcceptAsync(writer -> {
+                if (writer == null) return;
+                try {
+                    writer.write(PlaylistTransfer.export(playlist, currentVersion, this::providerDisplayName));
+                } catch (java.io.IOException error) {
+                    throw new java.io.UncheckedIOException(error);
+                }
+                post(() -> showToast(I18n.tr("toast.localPlaylist.exported", playlist.tracks.size())));
+            }, worker).exceptionally(error -> {
+                Logger.warn("playlist export failed: {}", safeMessage(error));
+                post(() -> showToast(I18n.tr("toast.localPlaylist.exportFailed")));
+                return null;
+            }));
         }
     }
 
@@ -6767,69 +7175,30 @@ public final class PlayerController {
                 showToast(I18n.tr("toast.localPlaylist.transferUnavailable"));
                 return;
             }
-            onHost(
-                    () ->
-                            bridge.open(
-                                    path ->
-                                            worker.submit(
-                                                    () -> {
-                                                        try {
-                                                            String json =
-                                                                    StorageFiles.readUtf8(
-                                                                            java.nio.file.Paths.get(
-                                                                                    path));
-                                                            LocalPlaylist parsed =
-                                                                    PlaylistTransfer.parse(json);
-                                                            LocalPlaylist inserted =
-                                                                    localPlaylistStore
-                                                                            .insertImported(parsed);
-                                                            if (!localPlaylistStore.save())
-                                                                throw new java.io.IOException(
-                                                                        "local playlist save"
-                                                                                + " failed");
-                                                            post(
-                                                                    () -> {
-                                                                        publishLocalPlaylists();
-                                                                        showToast(
-                                                                                I18n.tr(
-                                                                                        "toast.localPlaylist.imported",
-                                                                                        inserted.name,
-                                                                                        inserted
-                                                                                                .size()));
-                                                                        // A file written on another
-                                                                        // machine carries a
-                                                                        // snapshot of its
-                                                                        // subscriptions; pull them
-                                                                        // now so the copy is
-                                                                        // current rather
-                                                                        // than however stale the
-                                                                        // export was.
-                                                                        if (!inserted.subscriptions
-                                                                                .isEmpty()) {
-                                                                            syncLocalPlaylist(
-                                                                                    inserted.id,
-                                                                                    true);
-                                                                        }
-                                                                    });
-                                                        } catch (
-                                                                PlaylistTransfer.UnsupportedFormat
-                                                                        error) {
-                                                            post(
-                                                                    () ->
-                                                                            showToast(
-                                                                                    I18n.tr(
-                                                                                            "toast.localPlaylist.importUnsupported")));
-                                                        } catch (Throwable error) {
-                                                            Logger.warn(
-                                                                    "playlist import failed: {}",
-                                                                    error.getMessage());
-                                                            post(
-                                                                    () ->
-                                                                            showToast(
-                                                                                    I18n.tr(
-                                                                                            "toast.localPlaylist.importFailed")));
-                                                        }
-                                                    })));
+            onHost(() -> bridge.open().thenAcceptAsync(reader -> {
+                if (reader == null) return;
+                LocalPlaylist inserted;
+                try {
+                    LocalPlaylist parsed = PlaylistTransfer.parse(reader.read());
+                    inserted = localPlaylistStore.insertImported(parsed);
+                    if (!localPlaylistStore.save()) throw new java.io.IOException("local playlist save failed");
+                } catch (PlaylistTransfer.UnsupportedFormat error) {
+                    post(() -> showToast(I18n.tr("toast.localPlaylist.importUnsupported")));
+                    return;
+                } catch (java.io.IOException error) {
+                    throw new java.io.UncheckedIOException(error);
+                }
+                post(() -> {
+                    publishLocalPlaylists();
+                    showToast(I18n.tr("toast.localPlaylist.imported", inserted.name, inserted.size()));
+                    // Refresh the transferred subscription snapshots on this device.
+                    if (!inserted.subscriptions.isEmpty()) syncLocalPlaylist(inserted.id, true);
+                });
+            }, worker).exceptionally(error -> {
+                Logger.warn("playlist import failed: {}", safeMessage(error));
+                post(() -> showToast(I18n.tr("toast.localPlaylist.importFailed")));
+                return null;
+            }));
         }
     }
 
@@ -6939,18 +7308,6 @@ public final class PlayerController {
                 queue.add(track);
             }
             playQueue(queue, start);
-        }
-    }
-
-    /**
-     * Queue a netease song-list and start at {@code i}. Search history is fed by the query text the
-     * user actually typed/submitted (SearchPage.qml), not by which result they clicked — a song
-     * title isn't a search the user made.
-     */
-    public void playSearchResult(int i) {
-        synchronized (ControllerLock.MONITOR) {
-            List<NeteaseSong> songs = searchResults.peek();
-            playSongList(songs, i);
         }
     }
 
@@ -7300,17 +7657,6 @@ public final class PlayerController {
         playQueue(tracks, i, playlistId);
     }
 
-    /** Queue one provider's stable search bucket and start the selected row. */
-    public void playPluginSearchResult(String providerId, int i) {
-        synchronized (ControllerLock.MONITOR) {
-            List<Song> songs = pluginSearchByProvider.get(providerId);
-            if (songs == null || i < 0 || i >= songs.size()) return;
-            List<Track> q = new ArrayList<>(songs.size());
-            for (Song song : songs) q.add(toTrackPlugin(song));
-            playQueue(q, i);
-        }
-    }
-
     private void playQueue(List<Track> q, int start) {
         playQueue(q, start, "");
     }
@@ -7325,7 +7671,7 @@ public final class PlayerController {
             playbackSession.queue.addAll(tracks);
             playbackSession.index = -1;
             currentQueueMediaPlaylistId = playlistMediaId != null ? playlistMediaId : "";
-            shuffleHistory.clear();
+            clearShuffleHistory();
             queueTracks.set(new ArrayList<>(playbackSession.queue));
             playAt(start);
         }
@@ -7414,7 +7760,7 @@ public final class PlayerController {
         pendingResumeMs = 0L;
         playbackSession.startPositionMs = resumeMs;
         beginLyricClockLoad(resumeMs);
-        if (fadeEnabled && backend.isPlaying()) startFadeOut(fadeDurationMs, backend::pause);
+        if (fadeEnabled && backend.isPlaying()) startFadeOut(fadeOutMs, backend::pause);
         else backend.pause();
         loading.set(true);
         playing.set(desiredPlaying);
@@ -7614,6 +7960,9 @@ public final class PlayerController {
                 appliedSeedRevision = revision;
                 appliedSeedQuality = quality;
                 coverSeed.set(hex);
+                // Hosts tint their own surfaces (overlay lyrics, notification) from the seed,
+                // which usually lands after the track switch already notified them.
+                notifyPlayback();
             });
         });
     }
@@ -7802,11 +8151,11 @@ public final class PlayerController {
                     () -> {
                         if (playbackSession.queue.isEmpty()) return;
                         suppressNextFadeIn = true;
-                        playAt(
-                                playMode.peek() == 1
-                                        ? randomIndex()
-                                        : (playbackSession.index + 1)
-                                                % playbackSession.queue.size());
+                        if (playMode.peek() == 1) {
+                            advanceShuffle();
+                        } else {
+                            playAt((playbackSession.index + 1) % playbackSession.queue.size());
+                        }
                     });
         }
     }
@@ -7819,57 +8168,63 @@ public final class PlayerController {
                         int n = playbackSession.queue.size();
                         suppressNextFadeIn = true;
                         if (playMode.peek() == 1) {
-                            int remembered = popShuffleHistoryIndex();
-                            if (remembered >= 0) {
-                                consumingShuffleHistory = true;
-                                try {
-                                    playAt(remembered);
-                                } finally {
-                                    consumingShuffleHistory = false;
-                                }
-                                return;
-                            }
+                            if (!moveInShuffleHistory(shuffleHistory, shuffleForward))
+                                playAt(randomIndex());
+                        } else {
+                            playAt((playbackSession.index - 1 + n) % n);
                         }
-                        playAt(
-                                playMode.peek() == 1
-                                        ? randomIndex()
-                                        : (playbackSession.index - 1 + n) % n);
                     });
         }
     }
 
-    /**
-     * Record the track we are leaving so shuffle's {@link #prev} can find it. No-op when replaying
-     * the same slot, when prev() itself is consuming the stack, or when the outgoing id is
-     * empty/identical to the incoming one.
-     */
-    private void rememberShufflePredecessor(int incomingIndex) {
-        if (consumingShuffleHistory) return;
-        if (playbackSession.index < 0
-                || playbackSession.index >= playbackSession.queue.size()
-                || playbackSession.index == incomingIndex) return;
-        if (incomingIndex < 0 || incomingIndex >= playbackSession.queue.size()) return;
-        String outgoing = playbackSession.queue.get(playbackSession.index).canonicalId();
-        if (outgoing == null || outgoing.isEmpty()) return;
-        if (outgoing.equals(playbackSession.queue.get(incomingIndex).canonicalId())) return;
-        shuffleHistory.addLast(outgoing);
-        while (shuffleHistory.size() > MAX_SHUFFLE_HISTORY) shuffleHistory.removeFirst();
+    private void clearShuffleHistory() {
+        shuffleHistory.clear();
+        shuffleForward.clear();
     }
 
-    /**
-     * Most recent remembered track that is still in the queue and is not the one already playing.
-     * Skips ids dropped by a queue edit.
-     */
-    private int popShuffleHistoryIndex() {
-        while (!shuffleHistory.isEmpty()) {
-            String id = shuffleHistory.removeLast();
-            if (id == null || id.isEmpty()) continue;
+    private void advanceShuffle() {
+        if (!moveInShuffleHistory(shuffleForward, shuffleHistory)) playAt(randomIndex());
+    }
+
+    private void rememberShufflePredecessor(int incomingIndex) {
+        if (consumingShuffleHistory || playbackSession.index == incomingIndex) return;
+        shuffleForward.clear();
+        Track outgoing = currentTrack();
+        if (outgoing != null && !Objects.equals(outgoing.canonicalId(),
+                playbackSession.queue.get(incomingIndex).canonicalId())) {
+            pushShuffleTrack(shuffleHistory, outgoing);
+        }
+    }
+
+    private static void pushShuffleTrack(ArrayDeque<String> history, Track track) {
+        if (track == null) return;
+        String id = track.canonicalId();
+        if (id == null || id.isEmpty()) return;
+        history.addLast(id);
+        if (history.size() > MAX_SHUFFLE_HISTORY) history.removeFirst();
+    }
+
+    private boolean moveInShuffleHistory(ArrayDeque<String> from, ArrayDeque<String> to) {
+        Track outgoing = currentTrack();
+        while (!from.isEmpty()) {
+            String id = from.removeLast();
+            if (outgoing != null && id.equals(outgoing.canonicalId())) continue;
             for (int i = 0; i < playbackSession.queue.size(); i++) {
-                if (i != playbackSession.index
-                        && id.equals(playbackSession.queue.get(i).canonicalId())) return i;
+                if (!id.equals(playbackSession.queue.get(i).canonicalId())) continue;
+                consumingShuffleHistory = true;
+                try {
+                    playAt(i);
+                    if (playbackSession.index == i) {
+                        pushShuffleTrack(to, outgoing);
+                        return true;
+                    }
+                } finally {
+                    consumingShuffleHistory = false;
+                }
+                break;
             }
         }
-        return -1;
+        return false;
     }
 
     /** A real end-of-track reports a position within a few seconds of the known
@@ -7902,6 +8257,12 @@ public final class PlayerController {
                 && retryStaleStreamUrl(ending)) {
             return;
         }
+        if (Boolean.TRUE.equals(sleepTimerWaitingTrackEnd.peek())) {
+            sleepTimerWaitingTrackEnd.set(false);
+            mediaPause();
+            notifyPlayback();
+            return;
+        }
         pendingNaturalEnd = true;
         playbackEndRevision.incrementAndGet();
         if (!pluginAutoAdvanceBlocker.isEmpty()) return;
@@ -7918,7 +8279,7 @@ public final class PlayerController {
                 playAt(playbackSession.index);
                 break;
             case 1:
-                playAt(randomIndex());
+                advanceShuffle();
                 break;
             default:
                 playAt((playbackSession.index + 1) % playbackSession.queue.size());
@@ -8160,15 +8521,20 @@ public final class PlayerController {
         }
     }
 
-    /** Settings option: fade-in and fade-out ramp duration in milliseconds. */
-    public void setFadeDurationMs(int durationMs) {
+    /** Configure fade-in and fade-out ramp durations in milliseconds. Defaults remain 700/900 ms. */
+    public void setFadeDurations(int inMs, int outMs) {
         synchronized (ControllerLock.MONITOR) {
-            this.fadeDurationMs = Math.max(50L, Math.min(5000L, durationMs));
+            this.fadeInMs = Math.max(50L, Math.min(5000L, inMs));
+            this.fadeOutMs = Math.max(50L, Math.min(5000L, outMs));
         }
     }
 
-    public long fadeDurationMs() {
-        return fadeDurationMs;
+    public long fadeInMs() {
+        return fadeInMs;
+    }
+
+    public long fadeOutMs() {
+        return fadeOutMs;
     }
 
     /** Settings option: playback speed multiplier (0.5x–2.0x). */
@@ -8224,7 +8590,6 @@ public final class PlayerController {
     public boolean preferWordTimedLyrics() {
         return preferWordTimedLyrics;
     }
-
     /**
      * Load a netease track's lyrics off-thread (AMLL TTML mirror, else Netease's own). tryAmllTtml
      * hits the disk cache first, so a previously-played song shows its lyrics with no network.
@@ -9252,6 +9617,7 @@ public final class PlayerController {
         t.artistIdsCsv = s.artistIdsCsv;
         t.artistNamesCsv = s.artistNamesCsv;
         t.album = s.album;
+        t.albumMediaId = s.albumId > 0 ? "netease:album:" + s.albumId : "";
         t.coverUrl = s.coverUrl;
         t.coverThumbPath = s.coverThumbPath != null ? s.coverThumbPath : NeteaseClient.thumbUrl(s.coverUrl);
         t.durationMs = s.durationMs;
@@ -9271,6 +9637,7 @@ public final class PlayerController {
         track.artistIdsCsv = song.artistIdsCsv;
         track.artistNamesCsv = song.artistNamesCsv;
         track.album = song.album != null ? song.album.name : "";
+        track.albumMediaId = song.album != null ? orEmpty(song.album.id) : "";
         track.coverUrl = song.artworkUrl;
         track.coverThumbPath = song.artworkUrl;
         track.durationMs = song.durationMs;
@@ -9986,8 +10353,7 @@ public final class PlayerController {
         // grouping them buried every source but the first under a full page of the
         // one before it. Rank 0 of every source comes first, then rank 1, and so on,
         // with pluginSearchByProvider's insertion order (primary first) breaking ties.
-        // row.index stays the index within its own source because playPluginSearchResult
-        // resolves the song through pluginSearchByProvider.get(providerId).get(index).
+        // row.index is the position within the provider's playback queue.
         int deepest = 0;
         for (List<Song> songs : pluginSearchByProvider.values()) {
             if (songs != null) deepest = Math.max(deepest, songs.size());
@@ -10033,71 +10399,24 @@ public final class PlayerController {
         if ("song".equals(searchMode.peek())) resultCount.set(rows.size());
     }
 
-    /**
-     * Start the selected song in its source queue by stable identity ({@code mediaId} or
-     * {@code filePath}) so async search reordering never plays the wrong track (issue #202).
-     */
+    /** Start the selected song in its source queue. Ignore taps on results that have disappeared. */
     public void playSearchRow(String mediaId, String filePath) {
         synchronized (ControllerLock.MONITOR) {
-            String safeMediaId = orEmpty(mediaId);
-            String safeFilePath = orEmpty(filePath);
-            if (safeMediaId.isEmpty() && safeFilePath.isEmpty()) return;
-            List<SearchRow> rows = searchRows.peek();
-            if (rows == null) return;
-            for (int i = 0; i < rows.size(); i++) {
-                SearchRow row = rows.get(i);
-                boolean match = safeMediaId.isEmpty()
-                        ? safeFilePath.equals(row.filePath)
-                        : safeMediaId.equals(row.mediaId);
-                if (!match) continue;
-                playSearchRow(i);
+            if (mediaId.isEmpty() && filePath.isEmpty()) return;
+            for (SearchRow row : searchRows.peek()) {
+                if (!(mediaId.isEmpty() ? filePath.equals(row.filePath) : mediaId.equals(row.mediaId))) continue;
+                switch (row.kind) {
+                    case "plugin" -> playPluginSongList(pluginSearchByProvider.get(row.providerId), row.index);
+                    case "netease" -> playSongList(searchResults.peek(), row.index);
+                    case "local" -> playQueue(localSearchResults.peek(), row.index);
+                }
                 return;
-            }
-        }
-    }
-
-    /**
-     * Route a click on the unified search list (SearchPage.qml) back to the right source-specific
-     * play method by {@link SearchRow#kind}.
-     */
-    public void playSearchRow(int rowIndex) {
-        synchronized (ControllerLock.MONITOR) {
-            List<SearchRow> rows = searchRows.peek();
-            if (rows == null || rowIndex < 0 || rowIndex >= rows.size()) return;
-            SearchRow row = rows.get(rowIndex);
-            switch (row.kind) {
-                case "plugin":
-                    playPluginSearchResult(row.providerId, row.index);
-                    break;
-                case "netease":
-                    playSearchResult(row.index);
-                    break;
-                case "local":
-                    playLocalSearchResult(row.index);
-                    break;
-                default:
-                    break;
             }
         }
     }
 
     private static boolean containsIgnoreCase(String s, String needleLower) {
         return s != null && s.toLowerCase(Locale.ROOT).contains(needleLower);
-    }
-
-    /**
-     * Play a track from {@link #localSearchResults} — a filtered view of {@link #library}, so it
-     * needs its own queue-index mapping rather than {@link #play(int)}, which indexes into the full
-     * library.
-     */
-    public void playLocalSearchResult(int i) {
-        synchronized (ControllerLock.MONITOR) {
-            List<Track> results = localSearchResults.peek();
-            if (results == null || i < 0 || i >= results.size()) return;
-            // Snapshot for the same reason as play(int): typing a new query rewrites
-            // localSearchResults in place and must not mutate the live queue.
-            playQueue(new ArrayList<>(results), i);
-        }
     }
 
     /** Build a Netease CDN thumbnail URL (e.g. coverUrl + ?param=128y128).
@@ -10238,6 +10557,9 @@ public final class PlayerController {
         sourceSectionPlaylists.set(Collections.<Playlist>emptyList());
     }
 
+    /** Source the latest home request went to (owner thread); "" when none could serve it. */
+    private String homeSourceId = "";
+
     /** Load the home content: recommended songs (login) + recommended playlists. */
     public void loadHome() {
         synchronized (ControllerLock.MONITOR) {
@@ -10246,7 +10568,7 @@ public final class PlayerController {
             // first result is thrown away by the generation guard below. Collapse the
             // duplicate only while a request is still young, so an explicit refresh
             // (pull-to-refresh, source switch) still supersedes an old in-flight one.
-            PluginManifest wanted = primaryProviderWith(ProviderCapability.HOME);
+            PluginManifest wanted = homeProvider();
             if (wanted != null
                     && wanted.id.equals(homeInFlightProvider)
                     && homeInFlightLimit == homePlaylistLimit
@@ -10259,7 +10581,8 @@ public final class PlayerController {
             // in-flight result land on top of the second one's.
             final long generation = homeGeneration.incrementAndGet();
             homeRequested = true;
-            PluginManifest provider = primaryProviderWith(ProviderCapability.HOME);
+            PluginManifest provider = homeProvider();
+            homeSourceId = provider != null ? provider.id : "";
             if (provider != null) {
                 // Content first, network second: the provider's home call takes seconds
                 // on a cold start (measured: 5.9 s request-to-callback on the pad, one
@@ -10296,9 +10619,10 @@ public final class PlayerController {
                                                     }
                                                     long publishStartNs = System.nanoTime();
                                                     if (generation != homeGeneration.get()) return;
-                                                    if (!provider.id.equals(
-                                                            pluginRegistry.primaryProvider()))
-                                                        return;
+                                                    // Compare ids only: resolving manifests here would
+                                                    // take the plugin manager's lock inside the pump,
+                                                    // against the network thread's lock order.
+                                                    if (!provider.id.equals(homeSourceId)) return;
                                                     homeLoading.set(false);
                                                     if (error != null) {
                                                         Logger.warn(
@@ -10424,12 +10748,56 @@ public final class PlayerController {
         if (ids.isEmpty() && t != null) ids = orEmpty(t.artistMediaId);
         playingArtistIdsCsv.set(ids);
         playingArtistNamesCsv.set(t != null ? orEmpty(t.artistNamesCsv) : "");
+        playingAlbumMediaId.set(t != null ? orEmpty(t.albumMediaId) : "");
     }
 
     /** Lyric-page artist tap: picker when several credits, otherwise the one artist. */
     public void openPlayingArtist() {
         synchronized (ControllerLock.MONITOR) {
             openSongArtistPicker(playingArtistIdsCsv.peek(), playingArtistNamesCsv.peek());
+        }
+    }
+
+    /** Lyric-page title tap: jump straight to the current track's album page. */
+    public void openPlayingAlbum() {
+        synchronized (ControllerLock.MONITOR) {
+            Track playing = playbackSession.current();
+            String albumId = playingAlbumMediaId.peek();
+            if (albumId.isEmpty() && playing != null) albumId = orEmpty(playing.albumMediaId);
+            if (!albumId.isEmpty()) {
+                if (Boolean.TRUE.equals(lyricsOpen.peek())) setLyricsOpen(false);
+                openMediaAlbum(albumId);
+                return;
+            }
+            if (playing == null) return;
+            String songMediaId = playing.canonicalId();
+            if (songMediaId.isEmpty() || songMediaId.indexOf(':') < 0) return;
+            final MediaId id;
+            try {
+                id = MediaId.parse(songMediaId).requireKind(dev.t1m3.qplayer.media.MediaKind.SONG);
+            } catch (IllegalArgumentException error) {
+                return;
+            }
+            if (!pluginHasCapability(id.provider(), ProviderCapability.SONG_DETAILS)) return;
+            final long revision = ++playingAlbumRevision;
+            pluginProviders.songsByIds(id.provider(), Collections.singletonList(songMediaId))
+                    .whenComplete((songs, error) -> post(() -> {
+                        if (playingAlbumRevision != revision) return;
+                        if (error == null && songs != null) {
+                            for (Song song : songs) {
+                                if (songMediaId.equals(song.id) && song.album != null
+                                        && song.album.id != null && !song.album.id.isEmpty()) {
+                                    if (playing == playbackSession.current()) {
+                                        playing.albumMediaId = song.album.id;
+                                        playingAlbumMediaId.set(song.album.id);
+                                    }
+                                    if (Boolean.TRUE.equals(lyricsOpen.peek())) setLyricsOpen(false);
+                                    openMediaAlbum(song.album.id);
+                                    return;
+                                }
+                            }
+                        }
+                    }));
         }
     }
 
@@ -12192,7 +12560,9 @@ public final class PlayerController {
                                 orEmpty(track.coverUrl),
                                 orEmpty(coverPath.peek()),
                                 track.durationMs,
-                                snapshotArtwork);
+                                snapshotArtwork,
+                                currentLikeable.peek(),
+                                currentLiked.peek());
             }
             if (track == null) {
                 snapshotArtworkSource = null;
@@ -12267,7 +12637,7 @@ public final class PlayerController {
             // pause ramps down instead of cutting audio hard.
             if (allowFade && fadeEnabled && (playbackStarted || backend.isPlaying())) {
                 startFadeOut(
-                        fadeDurationMs,
+                        fadeOutMs,
                         () -> {
                             if (!playbackSession.playing) backend.pause();
                         });
@@ -12313,13 +12683,13 @@ public final class PlayerController {
             // pause's fade-out is still in flight, otherwise fade in from silence.
             if (isFadeRunning() && backend.isPlaying()) {
                 if (fadeEnabled) {
-                    startVolumeFade(currentFadeGain(), 1f, fadeDurationMs, null);
+                    startVolumeFade(currentFadeGain(), 1f, fadeInMs, null);
                 } else {
                     cancelFadeAtGain(1f);
                 }
             } else {
                 if (fadeEnabled) {
-                    startVolumeFade(0f, 1f, fadeDurationMs, null);
+                    startVolumeFade(0f, 1f, fadeInMs, null);
                 } else {
                     cancelFadeAtGain(1f);
                 }
@@ -12360,7 +12730,6 @@ public final class PlayerController {
     private volatile String pendingUnikey;
     private volatile String pendingPluginLoginProvider = "";
     private volatile String pendingPluginLoginChallenge = "";
-    private volatile String pluginQrMethodId = "";
     private volatile String pluginWebMethodId = "";
     private volatile String pluginAppMethodId = "";
     private volatile String pluginCredentialMethodId = "";
@@ -12393,6 +12762,9 @@ public final class PlayerController {
     private volatile java.nio.file.Path pendingQrImageFile;
     /** 0 loading / 800 expired / 801 waiting / 802 scanned / 803 success. */
     public final Property<Integer> qrStatus = new Property<>(0);
+    /** Selected QR method, or empty when the current source offers no QR sign-in. */
+    public final Property<String> qrLoginMethodId = new Property<>("");
+    public final Property<String> loginProgressMessage = new Property<>("");
     /** True only after the selected source's complete method metadata is published. */
     public final Property<Boolean> pluginLoginMethodsReady = new Property<>(false);
     /** Whether this shell can embed the official website in a system WebView. */
@@ -12475,10 +12847,17 @@ public final class PlayerController {
         }
     }
 
-    /** Shell callback when its browser window is closed before obtaining MUSIC_U. */
+    /** Shell callback when its browser window is closed before sign-in completes. */
     public void cancelWebLogin() {
         synchronized (ControllerLock.MONITOR) {
+            if (webLoginAttemptGeneration == loginAttemptGeneration) invalidatePluginLoginAttempt();
+        }
+    }
+
+    public void cancelSourceLogin() {
+        synchronized (ControllerLock.MONITOR) {
             invalidatePluginLoginAttempt();
+            webLoginError.set("");
         }
     }
 
@@ -12497,12 +12876,6 @@ public final class PlayerController {
                         webLoginBusy.set(false);
                         webLoginError.set(safe);
                     });
-        }
-    }
-
-    public void clearWebLoginError() {
-        synchronized (ControllerLock.MONITOR) {
-            webLoginError.set("");
         }
     }
 
@@ -12544,63 +12917,43 @@ public final class PlayerController {
         webLoginError.set(I18n.tr("login.error.noLoginPlugin"));
     }
 
-    /** Mint a login key + matrix off-thread; publishes to {@link #qrImage}/{@link #qrStatus}. */
-    public void startQrLogin() {
-        startQrLogin(null);
-    }
-
-    /** Mint a login key + matrix for a specific QR method (or the default when null/empty). */
+    /** Start the selected source's declared QR method off-thread. */
     public void startQrLogin(String methodId) {
         synchronized (ControllerLock.MONITOR) {
-            if (!Boolean.TRUE.equals(pluginLoginMethodsReady.peek())) return;
-            if (methodId != null && !methodId.isEmpty()) {
-                List<LoginMethod> methods = loginMethods.peek();
-                if (methods != null) {
-                    for (LoginMethod m : methods) {
-                        if (m != null && "qr".equals(m.type) && methodId.equals(m.id)) {
-                            pluginQrMethodId = m.id;
-                            break;
-                        }
-                    }
-                }
-            }
-            final long generation = invalidatePluginLoginAttempt();
-            qrStatus.set(0);
-            qrImage.set(Collections.<List<Boolean>>emptyList());
-            qrImagePath.set("");
-            publishAppLink("", loginAppButtonLabel.peek());
-            webLoginError.set("");
-            if (!pendingPluginLoginProvider.isEmpty() && !pluginQrMethodId.isEmpty()) {
+            if (!Boolean.TRUE.equals(pluginLoginMethodsReady.peek())
+                    || pendingPluginLoginProvider.isEmpty()) return;
+            for (LoginMethod method : loginMethods.peek()) {
+                if (!"qr".equals(method.type) || !method.id.equals(methodId)) continue;
                 final String provider = pendingPluginLoginProvider;
-                final String activeMethodId = pluginQrMethodId;
-                pluginAccounts
-                        .begin(provider, activeMethodId)
-                        .whenComplete(
-                                (challenge, error) ->
-                                        post(
-                                                () -> {
-                                                    if (generation != loginAttemptGeneration
-                                                            || !provider.equals(pendingPluginLoginProvider)) return;
-                                                    if (error != null) {
-                                                        Logger.warn(
-                                                                "plugin {} QR login start failed:"
-                                                                        + " {}",
-                                                                provider,
-                                                                safeMessage(error));
-                                                        qrStatus.set(800);
-                                                        webLoginError.set(safeMessage(error));
-                                                        return;
-                                                    }
-                                                    pendingPluginLoginChallenge = challenge.id;
-                                                    applyPluginLoginChallenge(challenge, false);
-                                                    startLoginPoll();
-                                                }));
+                final long generation = invalidatePluginLoginAttempt();
+                qrLoginMethodId.set(method.id);
+                resetLoginChallenge();
+                webLoginError.set("");
+                pluginAccounts.begin(provider, method.id).whenComplete((challenge, error) -> post(() -> {
+                    if (generation != loginAttemptGeneration
+                            || !provider.equals(pendingPluginLoginProvider)) return;
+                    if (error != null) {
+                        Logger.warn("plugin {} QR login start failed: {}", provider, safeMessage(error));
+                        webLoginError.set(safeMessage(error));
+                        qrStatus.set(800);
+                        return;
+                    }
+                    applyPluginLoginChallenge(challenge, false);
+                    if (generation == loginAttemptGeneration && !pendingPluginLoginChallenge.isEmpty()) {
+                        startLoginPoll();
+                    }
+                }));
                 return;
             }
-
-            qrStatus.set(800);
-            webLoginError.set(I18n.tr("login.error.noLoginPlugin"));
         }
+    }
+
+    private void resetLoginChallenge() {
+        qrStatus.set(0);
+        qrImage.set(Collections.<List<Boolean>>emptyList());
+        qrImagePath.set("");
+        loginProgressMessage.set("");
+        publishAppLink("", "");
     }
 
     /** Begin an {@code app} login challenge. The OS jump happens on {@link #openLoginApp()}. */
@@ -12613,8 +12966,7 @@ public final class PlayerController {
             }
             final long generation = invalidatePluginLoginAttempt();
             pendingLoginIsApp = true;
-            qrStatus.set(0);
-            publishAppLink("", loginAppButtonLabel.peek());
+            resetLoginChallenge();
             webLoginError.set("");
             final String provider = pendingPluginLoginProvider;
             final String methodId = pluginAppMethodId;
@@ -12635,12 +12987,13 @@ public final class PlayerController {
                                                     webLoginError.set(safeMessage(error));
                                                     return;
                                                 }
-                                                pendingPluginLoginChallenge = challenge.id;
                                                 applyPluginLoginChallenge(challenge, false);
+                                                if (generation != loginAttemptGeneration) return;
                                                 if (loginAppUrl.peek().isEmpty()) {
+                                                    invalidatePluginLoginAttempt();
                                                     qrStatus.set(800);
                                                     webLoginError.set(I18n.tr("login.error.noApp"));
-                                                } else {
+                                                } else if (!pendingPluginLoginChallenge.isEmpty()) {
                                                     startLoginPoll();
                                                 }
                                             }));
@@ -12661,11 +13014,16 @@ public final class PlayerController {
                 return;
             }
             webLoginError.set("");
-            onHost(
-                    () -> {
-                        if (!launcher.open(url))
-                            onMain(() -> webLoginError.set(I18n.tr("login.error.appMissing")));
+            final long generation = loginAttemptGeneration;
+            onHost(() -> {
+                if (generation == loginAttemptGeneration && !launcher.open(url)) {
+                    onMain(() -> {
+                        if (generation == loginAttemptGeneration) {
+                            webLoginError.set(I18n.tr("login.error.appMissing"));
+                        }
                     });
+                }
+            });
         }
     }
 
@@ -12675,7 +13033,7 @@ public final class PlayerController {
         loginAppOpenAvailable.set(appLinkLauncher != null && !loginAppUrl.peek().isEmpty());
     }
 
-    /** Poll the scan status off-thread; updates {@link #qrStatus}. */
+    /** Poll the active login after returning from an external app or on the timer. */
     public void pollQrLogin() {
         synchronized (ControllerLock.MONITOR) {
             if (!loginPollInFlight.compareAndSet(false, true)) return;
@@ -12747,7 +13105,10 @@ public final class PlayerController {
             publishAppLink(challenge.appUrl, label);
         }
         switch (challenge.status) {
-            case "scanned": qrStatus.set(802); break;
+            case "scanned":
+                loginProgressMessage.set(challenge.message);
+                qrStatus.set(802);
+                break;
             case "success":
                 invalidatePluginLoginAttempt();
                 qrStatus.set(803);
@@ -12761,10 +13122,16 @@ public final class PlayerController {
                 showToast(I18n.tr("toast.login.success"));
                 break;
             case "expired":
-                qrStatus.set(800);
-                if (credentialFlow) break;
-                if (pendingLoginIsApp) startAppLogin();
-                else startQrLogin();
+                // Refresh an existing challenge, not a begin request that already returned expired.
+                if (!credentialFlow && (qrStatus.peek() == 801 || qrStatus.peek() == 802)) {
+                    if (pendingLoginIsApp) startAppLogin();
+                    else startQrLogin(qrLoginMethodId.peek());
+                } else {
+                    invalidatePluginLoginAttempt();
+                    qrStatus.set(800);
+                    webLoginError.set(challenge.message.isEmpty()
+                            ? I18n.tr("login.error.failed") : challenge.message);
+                }
                 break;
             case "failed":
                 invalidatePluginLoginAttempt();
@@ -12774,7 +13141,10 @@ public final class PlayerController {
                 webLoginError.set(challenge.message == null || challenge.message.isEmpty()
                         ? I18n.tr("login.error.failed") : challenge.message);
                 break;
-            default: qrStatus.set(801); break;
+            default:
+                loginProgressMessage.set(challenge.message);
+                qrStatus.set(801);
+                break;
         }
     }
 
@@ -12954,6 +13324,7 @@ public final class PlayerController {
             ++sleepTimerGeneration;
             if (sleepTimerTask != null) sleepTimerTask.cancel(false);
             sleepTimerTask = null;
+            sleepTimerWaitingTrackEnd.set(false);
             sleepTimerRemainingMinutes.set(0);
             completeDownloadChoice(CompletableFuture.completedFuture(Boolean.FALSE));
             playbackSession.invalidate();

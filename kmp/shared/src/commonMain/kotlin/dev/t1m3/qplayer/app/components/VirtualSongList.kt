@@ -133,6 +133,7 @@ fun VirtualSongList(
     onLikeClicked: () -> Unit = {},
     onDownloadClicked: () -> Unit = {},
     queueIndexOf: ((Int) -> Int)? = null,
+    sourceIndices: List<Int>? = null,
 ) {
     val density = LocalDensity.current
     val rowPx = with(density) { Ui.rowHeight.toPx() }
@@ -233,8 +234,13 @@ fun VirtualSongList(
                     Box(Modifier.fillMaxWidth().height(headerHeight)) { header() }
                 }
             }
-            items(songs.size, contentType = { "song" }) { index ->
+            items(
+                songs.size,
+                key = if (queueList) { index -> sourceIndices?.get(index) ?: index } else null,
+                contentType = { "song" },
+            ) { index ->
                 val song = songs[index]
+                val sourceIndex = sourceIndices?.getOrNull(index) ?: queueIndexOf?.invoke(index) ?: index
                 val dragging = reorderable && reorder.active
                 val shift = if (dragging) {
                     val target = when {
@@ -261,19 +267,19 @@ fun VirtualSongList(
                         translationY = shift?.value ?: 0f
                         alpha = if (reorder.dragFrom == index) 0f else 1f
                     },
-                    onClick = { onActivated(index) },
+                    onClick = { onActivated(sourceIndex) },
                     highlighted = highlighted,
                     contentInset = rowInset,
                     knownWidth = rowKnownWidth,
                     offlineReady = showOfflineBadge && song.cachedOffline,
                     removable = removable && !selectMode,
-                    onRemove = { onRemove(index) },
+                    onRemove = { onRemove(sourceIndex) },
                     hasMenu = songMenu && eligible,
                     menuEnabled = songMenu && !selectMode && eligible,
                     inOwnedPlaylist = ownedPlaylist,
                     inCacheList = cacheList,
                     inQueue = queueList,
-                    queueIndex = queueIndexOf?.invoke(index) ?: index,
+                    queueIndex = sourceIndex,
                     selectMode = selectMode,
                     selected = selectMode && selection.isSelected(song),
                     onSelectionToggle = { selection.toggle(song) },
@@ -297,7 +303,7 @@ fun VirtualSongList(
                         bridge.songActions.toggleLikeMedia(song.key)
                         onLikeClicked()
                     },
-                    showDownloadButton = actionsState.downloadHelperEnabled && songMenu && !selectMode,
+                    showDownloadButton = songMenu && !selectMode && song.kind != SongKind.LocalFile,
                     onDownload = {
                         when (song.kind) {
                             SongKind.LocalFile -> bridge.songActions.downloadLocalFile(song.filePath)
@@ -328,7 +334,7 @@ fun VirtualSongList(
                 hasMenu = false,
                 menuEnabled = false,
                 removable = removable,
-                showDownloadButton = actionsState.downloadHelperEnabled && songMenu,
+                showDownloadButton = songMenu && dragRow.kind != SongKind.LocalFile,
                 highlighted = false,
                 contentInset = rowInset,
                 offlineReady = showOfflineBadge && dragRow.cachedOffline,

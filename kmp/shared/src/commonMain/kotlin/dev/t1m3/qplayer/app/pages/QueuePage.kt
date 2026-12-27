@@ -38,6 +38,7 @@ import dev.t1m3.qplayer.app.components.IconButtonType
 import dev.t1m3.qplayer.app.components.MiuixButton
 import dev.t1m3.qplayer.app.components.VirtualSongList
 import dev.t1m3.qplayer.app.components.collectDerived
+import dev.t1m3.qplayer.app.components.filterIndexedSongs
 import dev.t1m3.qplayer.app.components.rememberVirtualListState
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
@@ -247,9 +248,10 @@ fun QueuePage(host: PageHost, modifier: Modifier = Modifier) {
             queueList = true,
             songMenu = true,
             queueIndexOf = { i -> filteredEntries.getOrNull(i)?.first ?: i },
-            onActivated = { i -> filteredEntries.getOrNull(i)?.let { bridge.playback.playQueueIndex(it.first) } },
-            onRemove = { i -> filteredEntries.getOrNull(i)?.let { bridge.playback.removeFromQueue(it.first) } },
+            onActivated = { bridge.playback.playQueueIndex(it) },
+            onRemove = { bridge.playback.removeFromQueue(it) },
             onMove = { from, to -> bridge.playback.moveQueueItem(from, to) },
+            sourceIndices = filteredEntries.map { it.first },
         )
 
         if (!empty && query.isNotEmpty() && filteredSongs.isEmpty()) {
@@ -265,11 +267,11 @@ fun QueuePage(host: PageHost, modifier: Modifier = Modifier) {
 
         if (empty) {
             EmptyState(
-                icon = "queue_music",
-                title = bridge.text("queue.empty.title"),
-                message = bridge.text("queue.empty.desc"),
-                modifier = Modifier.offset(y = HandleHeight).fillMaxWidth()
-                    .height(max(0.dp, maxHeight - HandleHeight - host.bottomContentInset)),
+                icon = if (empty) "queue_music" else "search_off",
+                title = bridge.text(if (empty) "queue.empty.title" else "playlist.noMatches"),
+                message = if (empty) bridge.text("queue.empty.desc") else "",
+                modifier = Modifier.offset(y = HandleHeight + headerHeight).fillMaxWidth()
+                    .height(max(0.dp, maxHeight - HandleHeight - headerHeight - host.bottomContentInset)),
             )
         }
     }

@@ -78,9 +78,9 @@ class AndroidHostServices(context: Context, onLibraryChanged: () -> Unit) : Host
         AndroidFilePickers.pickFontFile(onPicked)
     }
 
-    override fun pickSettingsImport() = AndroidFilePickers.pickSettingsImport()
+    override fun pickSettingsImport() = AndroidFilePickers.openDocument()
 
-    override fun pickSettingsExport(name: String) = AndroidFilePickers.pickSettingsExport(name)
+    override fun pickSettingsExport(name: String) = AndroidFilePickers.saveJsonDocument(name)
 
     override fun saveImagePng(suggestedName: String, pngBytes: ByteArray): CompletableFuture<Boolean> {
         val safeName = suggestedName.replace(Regex("[^a-zA-Z0-9._\\-\\u4e00-\\u9fa5]"), "_")
@@ -138,6 +138,15 @@ class AndroidHostServices(context: Context, onLibraryChanged: () -> Unit) : Host
                 controller.setPlaylistCoverBytes(playlistKey, bytes, fileName)
             }
         }
+        controller.setPlaylistFileBridge(object : PlayerController.PlaylistFileBridge {
+            override fun open() = AndroidFilePickers.openDocument().thenApply { open ->
+                open?.let { PlayerController.PlaylistFileBridge.Reader { it().bufferedReader().use { reader -> reader.readText() } } }
+            }
+
+            override fun save(suggestedFileName: String) = AndroidFilePickers.saveJsonDocument(suggestedFileName).thenApply { write ->
+                write?.let { PlayerController.PlaylistFileBridge.Writer { json -> it(json.encodeToByteArray()) } }
+            }
+        })
         controller.setPluginPicker {
             // The picker copies the SAF document into the cache; the core deletes that copy after inspecting it.
             AndroidFilePickers.pickPluginPackage { path -> controller.inspectTemporaryPluginPackage(path) }
@@ -177,9 +186,6 @@ class AndroidHostServices(context: Context, onLibraryChanged: () -> Unit) : Host
                 AndroidFilePickers.pickDownloadFolder(songDownloads::chooseFolder)
             }
             settings.registerAction("resetDownloadFolder", songDownloads::resetFolder)
-            settings.registerAction("centerOverlayLyric") {
-                OverlayLyricWindow.centerHorizontally(context)
-            }
             settings.onChange(SettingsCatalog.OVERLAY_LYRIC_KEY) { value ->
                 if (value == true) main.post { requestOverlayPermission() }
             }

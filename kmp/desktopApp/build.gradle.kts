@@ -9,7 +9,7 @@ plugins {
     alias(libs.plugins.nucleus)
 }
 
-val appVersion = providers.gradleProperty("qplayer.version").filter { it.isNotEmpty() }.orElse("3.2.2").get()
+val appVersion = providers.gradleProperty("qplayer.version").filter { it.isNotEmpty() }.orElse("3.4.0-dev").get()
 val macOs = System.getProperty("os.name").startsWith("Mac")
 
 kotlin {
@@ -18,6 +18,7 @@ kotlin {
 
 dependencies {
     implementation(project(":shared"))
+    implementation(libs.coil.compose)
     implementation(compose.desktop.currentOs)
     implementation(libs.androidx.navigationevent.compose)
     implementation(libs.nucleus.application)

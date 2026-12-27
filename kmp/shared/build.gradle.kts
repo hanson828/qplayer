@@ -69,6 +69,8 @@ kotlin {
         }
         getByName("desktopTest").dependencies {
             implementation(libs.junit)
+            // Skiko natives so render tests can shape text and draw offscreen.
+            implementation(compose.desktop.currentOs)
         }
         val iosMain = create("iosMain") {
             dependsOn(commonMain.get())

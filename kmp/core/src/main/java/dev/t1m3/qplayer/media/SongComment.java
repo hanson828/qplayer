@@ -18,5 +18,5 @@ public final class SongComment {
     public String replyToContent = "";
     public long replyCount = 0L;
     public List<SongComment> replies = new ArrayList<>();
-    public List<String> images = new ArrayList<>();
+    public final List<String> images = new ArrayList<>();
 }

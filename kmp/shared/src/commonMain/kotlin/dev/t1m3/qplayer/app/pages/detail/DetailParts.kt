@@ -34,6 +34,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -99,6 +101,7 @@ internal fun FilterField(
     width: Dp,
     modifier: Modifier = Modifier,
     label: String = bridge.text("playlist.searchInside"),
+    clearable: Boolean = true,
 ) {
     val colors = Ui.colors
     TextField(
@@ -113,12 +116,13 @@ internal fun FilterField(
         leadingIcon = {
             Glyph("search", Modifier.padding(start = 16.dp, end = 8.dp), size = 22.dp, color = colors.textSecondary)
         },
-        trailingIcon = if (text.isNotEmpty() && enabled) {
+        trailingIcon = if (clearable && enabled && text.isNotEmpty()) {
             {
+                val clearLabel = bridge.text("common.clearSearch")
                 GlyphIconButton(
                     icon = "close",
                     onClick = { onTextChange("") },
-                    modifier = Modifier.padding(end = 6.dp),
+                    modifier = Modifier.padding(end = 6.dp).semantics { contentDescription = clearLabel },
                     width = 36.dp,
                     height = 36.dp,
                     iconSize = 18.dp,
@@ -179,7 +183,8 @@ internal fun CoverEditOverlay(
 
 /**
  * The floating batch bar while selecting: min(560, w − 2g) × 56, radius 28,
- * surfaceRaised with a hairline border; count text and done_all / heart_minus / delete.
+ * surfaceRaised with a hairline border; count text and done_all / heart_minus / download /
+ * delete. Download opens one quality dialog for every selected online song.
  */
 @Composable
 internal fun SelectBar(
@@ -189,6 +194,7 @@ internal fun SelectBar(
     showDelete: Boolean,
     onSelectAll: () -> Unit,
     onUnlike: () -> Unit,
+    onDownload: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -214,6 +220,7 @@ internal fun SelectBar(
         Row(Modifier.height(Ui.iconButton), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
             GlyphIconButton("done_all", onSelectAll)
             if (allLiked) GlyphIconButton("heart_minus", onUnlike)
+            GlyphIconButton("download", onDownload, enabled = count > 0)
             if (showDelete) {
                 val enabled = count > 0
                 GlyphIconButton(

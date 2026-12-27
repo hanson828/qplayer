@@ -190,7 +190,7 @@ fun PlaylistGrid(
                             onUnsubscribe = { onUnsubscribe(playlist) },
                             onHide = onHide?.let { handler -> { handler(playlist) } },
                             coverDeferMs = deferMs,
-                            showOverflow = reorderable,
+                            showOverflow = reorderable || onHide != null,
                             reorderable = reorderable,
                             isScrolling = { state.lazyListState.isScrollInProgress },
                             onReorderStart = { grab ->

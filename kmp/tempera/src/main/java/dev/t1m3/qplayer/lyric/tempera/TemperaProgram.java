@@ -438,10 +438,9 @@ public final class TemperaProgram {
             List<String> wordPool, int count, int seed) {
         if (wordPool.isEmpty() || count <= 0) return new ArrayList<>();
         List<String> words = new ArrayList<>();
-        for (String raw : wordPool) {
-            String t = raw == null ? "" : raw.trim();
+        for (String word : wordPool) {
             // 单字 / 超长串都不要：单字读成碎屑，长串挤出版心。
-            if (t.length() >= 2 && t.length() <= 6 && !words.contains(t)) words.add(t);
+            if (word.length() >= 2 && word.length() <= 6 && !words.contains(word)) words.add(word);
         }
         if (words.isEmpty()) return new ArrayList<>();
         boolean onLeft = TemperaRandom.hash01(seed, 17, 197) > 0.5;
@@ -469,15 +468,33 @@ public final class TemperaProgram {
         return out;
     }
 
+    // 按字素去掉两端的标点和符号，保留词内的标点以及附着在文字上的组合符号。
+    private static String trimDecorWord(TemperaTypes.Segment segment) {
+        int first = 0;
+        int last = segment.graphemes.size();
+        int start = 0;
+        int end = segment.text.length();
+        while (first < last) {
+            String text = segment.graphemes.get(first).charText;
+            if (TemperaText.isWordGrapheme(text)) break;
+            start += text.length();
+            first++;
+        }
+        while (last > first) {
+            String text = segment.graphemes.get(last - 1).charText;
+            if (TemperaText.isWordGrapheme(text)) break;
+            end -= text.length();
+            last--;
+        }
+        return segment.text.substring(start, end);
+    }
+
     /** 超大的装饰水印词：取自本镜头没唱到的词，loud 构图跳过（自身已经够响）。 */
     private static TemperaTypes.DecorWatermark buildDecorWatermark(
             List<String> pool, int seed, boolean allowed) {
         List<String> words = new ArrayList<>();
-        for (String w : pool) {
-            String t = w.trim();
-            if (!t.isEmpty() && t.length() <= 12) {
-                words.add(t);
-            }
+        for (String word : pool) {
+            if (word.length() <= 12) words.add(word);
         }
         if (!allowed || words.isEmpty() || TemperaRandom.hash01(seed, 4, 107) > 0.62) {
             return null;
@@ -611,7 +628,7 @@ public final class TemperaProgram {
             List<String> fallbackWatermarkPool = new ArrayList<>();
             for (TemperaTypes.Segment s : decorPool) {
                 if (s.isWordLike) {
-                    String cleaned = TemperaHeroWord.cleanWord(s.text);
+                    String cleaned = trimDecorWord(s);
                     if (!cleaned.isEmpty()) {
                         fallbackWatermarkPool.add(cleaned);
                         if (TemperaHeroWord.isContentWord(cleaned)) {

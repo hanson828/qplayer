@@ -6,7 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.awaitVerticalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,8 +14,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import dev.t1m3.qplayer.app.design.BasicText
 import androidx.compose.runtime.Composable
@@ -62,7 +60,7 @@ private const val COMPLETE_HOLD_MS = 500L
 private const val COMPLETION_FADE_MS = 350
 
 /**
- * The QML UI's own pull-to-refresh (`miuix/Core/PullToRefresh.qml`) over a lazy list.
+ * The QML UI's own pull-to-refresh (`miuix/Core/PullToRefresh.qml`) over a scrollable page.
  *
  * Touch drags reach it through nested scroll as usual. Mouse drags scroll the list and
  * pull at its top, as the QML Flickable did on desktop; miuix' Compose PullToRefresh
@@ -77,7 +75,7 @@ private const val COMPLETION_FADE_MS = 350
 fun PullToRefresh(
     refreshing: Boolean,
     onRefresh: () -> Unit,
-    listState: LazyListState,
+    scrollState: ScrollableState,
     refreshTexts: List<String>,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
@@ -85,28 +83,8 @@ fun PullToRefresh(
 ) = PullToRefreshImpl(
     refreshing = refreshing,
     onRefresh = onRefresh,
-    scrollState = listState,
-    isAtTop = { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0 },
-    refreshTexts = refreshTexts,
-    modifier = modifier,
-    enabled = enabled,
-    content = content,
-)
-
-@Composable
-fun PullToRefresh(
-    refreshing: Boolean,
-    onRefresh: () -> Unit,
-    gridState: LazyGridState,
-    refreshTexts: List<String>,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    content: @Composable () -> Unit,
-) = PullToRefreshImpl(
-    refreshing = refreshing,
-    onRefresh = onRefresh,
-    scrollState = gridState,
-    isAtTop = { gridState.firstVisibleItemIndex == 0 && gridState.firstVisibleItemScrollOffset == 0 },
+    scrollState = scrollState,
+    isAtTop = { !scrollState.canScrollBackward },
     refreshTexts = refreshTexts,
     modifier = modifier,
     enabled = enabled,
@@ -139,7 +117,7 @@ private fun PullToRefreshImpl(
     val currentEnabled by rememberUpdatedState(enabled)
     val currentIsAtTop by rememberUpdatedState(isAtTop)
 
-    fun atTop() = currentIsAtTop()
+    fun atTop() = !scrollState.canScrollBackward
     fun pullable() = currentEnabled && !currentRefreshing && !completed
 
     fun animatePull(to: Float) {
@@ -183,7 +161,7 @@ private fun PullToRefreshImpl(
         }
     }
 
-    val connection = remember {
+    val connection = remember(scrollState, density) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source != NestedScrollSource.UserInput || available.y >= 0f || pull.value <= 0f) return Offset.Zero
@@ -217,19 +195,20 @@ private fun PullToRefreshImpl(
                 }
             }
             // Mouse drags: scroll the list, and pull at its top (the QML Flickable).
-            .pointerInput(scrollState) {
+            .pointerInput(scrollState, density) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     if (down.type != PointerType.Mouse) return@awaitEachGesture
-                    val slop = awaitTouchSlopOrCancellation(down.id) { change, _ -> change.consume() }
-                        ?: return@awaitEachGesture
-                    gesture = true
                     fun apply(dy: Float) {
                         val taken = pullBy(dy)
                         val rest = dy - taken
                         if (rest != 0f) scrollState.dispatchRawDelta(-rest)
                     }
-                    apply(slop.positionChange().y)
+                    val slop = awaitVerticalTouchSlopOrCancellation(down.id) { change, overSlop ->
+                        gesture = true
+                        apply(overSlop)
+                        change.consume()
+                    } ?: return@awaitEachGesture
                     drag(slop.id) { change ->
                         apply(change.positionChange().y)
                         change.consume()

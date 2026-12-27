@@ -16,7 +16,6 @@ object SearchMode {
  * @property mode one of [SearchMode] (`searchMode`).
  * @property loading / hasMore `searchLoading` / `searchHasMore`.
  * @property rows song results, providers first then local files (`searchRows`, SearchRow → [SongItem]).
- *   [SearchBridge.playSearchRow] indexes this list.
  * @property albums `sourceSearchAlbumResults` (Album) when `sourceContentActive`, else
  *   `searchAlbumResults` (NeteaseAlbum).
  * @property artists `sourceSearchArtistResults` (Artist) when `sourceContentActive`, else

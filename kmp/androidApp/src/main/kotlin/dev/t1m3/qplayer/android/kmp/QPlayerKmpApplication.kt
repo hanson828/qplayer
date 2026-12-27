@@ -36,6 +36,11 @@ import dev.t1m3.qplayer.settings.SettingsCore
 import dev.t1m3.qplayer.store.AppDirs
 import dev.t1m3.qplayer.store.CredentialKeyProtection
 import dev.t1m3.qplayer.util.Logger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -102,6 +107,7 @@ class QPlayerKmpApplication : Application() {
         val nightMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         settingsCore.setSystemDark(nightMask == Configuration.UI_MODE_NIGHT_YES)
         // Hooks that must see the settings load (it fires them with the stored values).
+        settingsCore.onChange(SettingsCatalog.LANGUAGE_KEY) { PlaybackService.refreshIfRunning() }
         OverlayLyricWindow.bindSettings(this, settingsCore, ownerTasks)
         hostServices.bindSettings(settingsCore, ownerTasks)
         val bridge = ControllerBridge(
@@ -115,6 +121,16 @@ class QPlayerKmpApplication : Application() {
         attachPlaybackService(controller)
         bridgeCreated = true
         if (uiForeground) bridge.setUiActive(true)
+        // A favorite change updates the notification and widgets without starting playback.
+        CoroutineScope(Dispatchers.Main).launch {
+            bridge.playback.state
+                .map { Triple(it.currentMediaId, it.currentLikeable, it.currentLiked) }
+                .distinctUntilChanged()
+                .collect {
+                    if (PlaybackService.isRunning()) PlaybackService.refreshIfRunning()
+                    else PlaybackService.refreshWidgets(this@QPlayerKmpApplication, false)
+                }
+        }
         bridge
     }
 
@@ -277,7 +293,16 @@ class QPlayerKmpApplication : Application() {
         val updates = UpdateInstaller.updatesDir(this)
         Thread({
             Logger.info("updates cache: {} bytes before sweep", updates.walkBottomUp().filter { it.isFile }.sumOf { it.length() })
-            updates.deleteRecursively()
+            // Keep a finished APK that is still newer than this install, so a dismissed
+            // installer can be re-run without re-downloading; drop it once installed.
+            val apk = File(updates, "qplayer-update.apk")
+            if (UpdateInstaller.isNewerApk(this, apk)) {
+                updates.listFiles()?.forEach {
+                    if (it.name != apk.name && it.name != "qplayer-update.src") it.deleteRecursively()
+                }
+            } else {
+                updates.deleteRecursively()
+            }
             File(AppDirs.cacheDir().resolve("plugin-imports").toString()).deleteRecursively()
         }, "qplayer-sweep").start()
     }

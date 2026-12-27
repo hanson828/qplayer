@@ -46,6 +46,8 @@ import kotlin.math.sin
 
 private val TrackColor = Color(0x33FFFFFF)
 private val ActiveColor = Color(0xF2FFFFFF)
+private val LightTrackColor = Color(0x2E262420)
+private val LightActiveColor = Color(0xE6262420)
 private const val TwoPi = (2 * PI).toFloat()
 
 /** One indeterminate bar of the straight style, as fractions of the track width. */
@@ -84,6 +86,7 @@ fun LyricProgress(
     active: Boolean = true,
     playing: Boolean = true,
     onSeek: ((Float) -> Unit)? = null,
+    lightChrome: Boolean = false,
 ) {
     val progressNow by rememberUpdatedState(progress)
     val indeterminateNow by rememberUpdatedState(indeterminate)
@@ -229,15 +232,17 @@ fun LyricProgress(
             }
         }
     }
+    val baseTrack = if (lightChrome) LightTrackColor else TrackColor
+    val baseActive = if (lightChrome) LightActiveColor else ActiveColor
     val baseH = if (wavy) 16.dp else 4.dp
     Box(modifier.then(input)) {
         Canvas(Modifier.fillMaxWidth().height(baseH + seekSlop * 2)) {
             val display = catchUp ?: progress().coerceIn(0f, 1f)
             val press = pressState.value.coerceAtLeast(0f)
             if (wavy) {
-                drawWavy(display, wavyIndet, phase, trackPath, activePath, strokeCache, press)
+                drawWavy(display, wavyIndet, phase, trackPath, activePath, strokeCache, press, baseTrack, baseActive)
             } else {
-                drawStraight(display, straightIndet, bar1, bar2, trackPath, 4.dp.toPx(), press)
+                drawStraight(display, straightIndet, bar1, bar2, trackPath, 4.dp.toPx(), press, baseTrack, baseActive)
             }
         }
     }
@@ -251,14 +256,16 @@ private fun DrawScope.drawStraight(
     trackPath: Path,
     baseHeightPx: Float,
     press: Float,
+    baseTrack: Color,
+    baseActive: Color,
 ) {
     val w = size.width
     val h = (baseHeightPx + 6.dp.toPx() * press).coerceAtMost(size.height)
     val top = (size.height - h) / 2f
     val r = CornerRadius(h / 2f)
     val colorMix = press.coerceIn(0f, 1f)
-    val trackColor = lerp(TrackColor, Color(0x4DFFFFFF), colorMix)
-    val activeColor = lerp(ActiveColor, Color.White, colorMix)
+    val trackColor = lerp(baseTrack, if (baseTrack == LightTrackColor) baseTrack else Color(0x4DFFFFFF), colorMix)
+    val activeColor = lerp(baseActive, if (baseActive == LightActiveColor) baseActive else Color.White, colorMix)
     drawRoundRect(trackColor, Offset(0f, top), Size(w, h), cornerRadius = r)
     trackPath.rewind()
     trackPath.addRoundRect(RoundRect(0f, top, w, top + h, r))
@@ -296,6 +303,8 @@ private fun DrawScope.drawWavy(
     activePath: Path,
     strokeCache: WavyStrokeCache,
     press: Float,
+    baseTrack: Color,
+    baseActive: Color,
 ) {
     val dp = 1.dp.toPx()
     val lw = (4f + 3f * press) * dp
@@ -311,8 +320,8 @@ private fun DrawScope.drawWavy(
     val step = 2 * dp
     val stroke = strokeCache.get(lw)
     val colorMix = press.coerceIn(0f, 1f)
-    val trackColor = lerp(TrackColor, Color(0x4DFFFFFF), colorMix)
-    val activeColor = lerp(ActiveColor, Color.White, colorMix)
+    val trackColor = lerp(baseTrack, if (baseTrack == LightTrackColor) baseTrack else Color(0x4DFFFFFF), colorMix)
+    val activeColor = lerp(baseActive, if (baseActive == LightActiveColor) baseActive else Color.White, colorMix)
 
     val dAngle = step * frequency
     val cd = cos(dAngle)

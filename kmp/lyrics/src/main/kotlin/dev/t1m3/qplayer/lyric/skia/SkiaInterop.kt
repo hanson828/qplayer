@@ -107,6 +107,11 @@ object SkiaInterop {
     @JvmStatic
     fun matchFamilyStyle(mgr: FontMgr, family: String?, weight: Int): Typeface? =
         mgr.matchFamilyStyle(family, style(weight))
+            ?: if ("sans-serif".equals(family, ignoreCase = true)) {
+                mgr.matchFamilyStyleCharacter(null, style(weight), null, 'A'.code)
+            } else {
+                null
+            }
 
     @JvmStatic
     fun matchFamilyStyleCharacter(mgr: FontMgr, family: String?, weight: Int,

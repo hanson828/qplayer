@@ -34,6 +34,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
@@ -159,11 +161,13 @@ fun PlaylistListRow(
         val overflowSource = remember { MutableInteractionSource() }
         val overflowHovered by overflowSource.collectIsHoveredAsState()
         val overflowPressed by overflowSource.collectIsPressedAsState()
+        val actionsLabel = bridge.text("library.playlistActions")
         Box(
             Modifier
                 .offset(overflowX, overflowY)
                 .size(40.dp)
                 .hoverable(overflowSource)
+                .semantics { contentDescription = actionsLabel }
                 .clickable(overflowSource, indication = null) {
                     if (!dragging) {
                         menuPoint = null
