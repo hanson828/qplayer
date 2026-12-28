@@ -21,8 +21,11 @@ import androidx.compose.ui.unit.dp
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.bridge.SettingSpec
 import dev.t1m3.qplayer.app.bridge.SettingsState
+import dev.t1m3.qplayer.app.design.AppSwitch
+import dev.t1m3.qplayer.app.design.LiquidGlassSwitchWidth
+import dev.t1m3.qplayer.app.design.LocalLiquidGlassConfig
 import dev.t1m3.qplayer.app.design.Ui
-import top.yukonga.miuix.kmp.basic.Switch
+import top.yukonga.miuix.kmp.blur.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /** miuix Switch track width (QML 49×28). */
@@ -44,6 +47,9 @@ fun SettingSwitchRow(
     val stored = settings.bool(spec.key)
     var checked by remember(stored) { mutableStateOf(stored) }
     val hasSwatch = spec.accessory == "swatch"
+    val controlW = if (LocalLiquidGlassConfig.current.enabled && isRuntimeShaderSupported()) {
+        LiquidGlassSwitchWidth
+    } else SwitchWidth
     val toggle = {
         checked = !checked
         bridge.settings.setValue(spec.key, checked)
@@ -53,7 +59,7 @@ fun SettingSwitchRow(
             title = bridge.tr(spec.title),
             summary = bridge.tr(spec.desc),
             separator = separator,
-            controlWidth = SwitchWidth + (if (hasSwatch) 20.dp + Ui.space3 else 0.dp),
+            controlWidth = controlW + (if (hasSwatch) 20.dp + Ui.space3 else 0.dp),
             onClick = toggle,
         )
         Row(Modifier.align(Alignment.CenterEnd).padding(end = Ui.space4), verticalAlignment = Alignment.CenterVertically) {
@@ -66,7 +72,7 @@ fun SettingSwitchRow(
                 )
                 Spacer(Modifier.width(Ui.space3))
             }
-            Switch(checked = checked, onCheckedChange = { toggle() })
+            AppSwitch(checked = checked, onCheckedChange = { toggle() })
         }
     }
 }

@@ -50,6 +50,9 @@ import kotlinx.coroutines.delay
 import androidx.compose.ui.graphics.Color
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.components.collectDerived
+import dev.t1m3.qplayer.app.design.LiquidGlassConfig
+import dev.t1m3.qplayer.app.design.LocalLiquidGlassConfig
+import dev.t1m3.qplayer.app.design.LocalLiquidGlassOpacityOverride
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.shell.AppDialog
 import dev.t1m3.qplayer.app.shell.blockInput
@@ -167,6 +170,16 @@ fun QPlayerApp(
     // Liquid glass needs runtime shaders (Android API 33+); without them the ordinary chrome draws.
     val liquidGlass = settings.bool("liquidGlassNavigation") && isRuntimeShaderSupported()
     val liquidGlassEffectsStyle = settings.int("liquidGlassEffectsStyle")
+    val opacityOverrideState = remember { mutableStateOf<Float?>(null) }
+    val liquidGlassOpacity = (opacityOverrideState.value ?: (settings.int("liquidGlassOpacity", 40) / 100f))
+        .coerceIn(0.10f, 0.90f)
+    val liquidGlassConfig = remember(liquidGlass, liquidGlassEffectsStyle, liquidGlassOpacity) {
+        LiquidGlassConfig(
+            enabled = liquidGlass,
+            style = liquidGlassEffectsStyle,
+            opacity = liquidGlassOpacity,
+        )
+    }
     val compactGlass = liquidGlass && !system.isDesktop && settings.bool("compactMiniPlayer")
 
     // ---- UI -> core pushes ---------------------------------------------------------------
@@ -229,7 +242,12 @@ fun QPlayerApp(
     }
 
     val colors = Ui.colors
-    CompositionLocalProvider(LocalShellBack provides registry, LocalLyricTransition provides lyricTransition) {
+    CompositionLocalProvider(
+        LocalShellBack provides registry,
+        LocalLyricTransition provides lyricTransition,
+        LocalLiquidGlassConfig provides liquidGlassConfig,
+        LocalLiquidGlassOpacityOverride provides opacityOverrideState,
+    ) {
         Scaffold(modifier = modifier, containerColor = if (desktopBackdrop) Color.Transparent else colors.background, contentWindowInsets = WindowInsets(0, 0, 0, 0)) { _ ->
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val width = maxWidth

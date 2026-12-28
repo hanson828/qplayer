@@ -3,6 +3,7 @@ package dev.t1m3.qplayer.app.settings
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -14,8 +15,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import dev.t1m3.qplayer.app.design.AppSlider
 import dev.t1m3.qplayer.app.design.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -24,15 +27,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.bridge.SettingSpec
 import dev.t1m3.qplayer.app.bridge.SettingsState
+import dev.t1m3.qplayer.app.design.LocalLiquidGlassConfig
+import dev.t1m3.qplayer.app.design.LocalLiquidGlassOpacityOverride
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
-import top.yukonga.miuix.kmp.basic.Slider
+import top.yukonga.miuix.kmp.blur.isRuntimeShaderSupported
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -51,9 +57,17 @@ fun SettingSliderRow(
     modifier: Modifier = Modifier,
 ) {
     val colors = Ui.colors
+    val glass = LocalLiquidGlassConfig.current
+    val glassActive = glass.enabled && isRuntimeShaderSupported()
+    val opacityOverride = LocalLiquidGlassOpacityOverride.current
     val stored = settings.int(spec.key)
     var value by remember { mutableFloatStateOf(stored.toFloat()) }
     LaunchedEffect(stored) { value = stored.toFloat() }
+    if (spec.key == "liquidGlassOpacity") {
+        DisposableEffect(spec.key) {
+            onDispose { opacityOverride?.value = null }
+        }
+    }
     var pressed by remember { mutableStateOf(false) }
     val min = spec.min.toFloat()
     val max = max(spec.max, spec.min + 1).toFloat()
@@ -84,19 +98,32 @@ fun SettingSliderRow(
                     .padding(top = 14.dp, end = Ui.space4)
                     .width(pillWidth)
                     .height(28.dp)
-                    .background(pillColor, RoundedCornerShape(14.dp)),
+                    .background(pillColor, RoundedCornerShape(14.dp))
+                    .then(
+                        if (glassActive) {
+                            Modifier.border(
+                                0.75.dp,
+                                Color.White.copy(alpha = if (colors.dark) 0.22f else 0.65f),
+                                RoundedCornerShape(14.dp),
+                            )
+                        } else Modifier,
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 BasicText(label, style = labelStyle.copy(color = pillText), maxLines = 1, softWrap = false)
             }
         }
         Spacer(Modifier.height(Ui.space2))
-        Slider(
+        AppSlider(
             value = value,
             onValueChange = { raw ->
-                value = if (spec.dots) {
+                val snapped = if (spec.dots) {
                     (min + ((raw - min) / step).roundToInt() * step).coerceIn(min, max)
                 } else raw
+                value = snapped
+                if (spec.key == "liquidGlassOpacity") {
+                    opacityOverride?.value = (snapped / 100f).coerceIn(0.10f, 0.90f)
+                }
             },
             modifier = Modifier
                 .fillMaxWidth()
@@ -114,6 +141,9 @@ fun SettingSliderRow(
                 val committed = value.roundToInt()
                 bridge.settings.setValue(spec.key, committed)
                 value = committed.toFloat()
+                if (spec.key == "liquidGlassOpacity") {
+                    opacityOverride?.value = null
+                }
             },
             showKeyPoints = spec.dots,
             keyPoints = keyPoints,

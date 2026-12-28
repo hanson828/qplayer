@@ -33,10 +33,10 @@ import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.components.ButtonType
 import dev.t1m3.qplayer.app.components.MiuixButton
 import dev.t1m3.qplayer.app.components.collectDerived
+import dev.t1m3.qplayer.app.design.AppSwitch
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
 import dev.t1m3.qplayer.app.shell.PageHost
-import top.yukonga.miuix.kmp.basic.Switch
 
 private val SleepDurations = listOf(15, 30, 45, 60, 90, 120)
 
@@ -132,7 +132,7 @@ internal fun SleepTimerDialog(host: PageHost, active: Boolean, onDismiss: () -> 
                     style = uiText(Ui.textBody, color = Ui.colors.textPrimary),
                     modifier = Modifier.weight(1f).padding(end = Ui.space2),
                 )
-                Switch(
+                AppSwitch(
                     checked = finishTrack,
                     onCheckedChange = bridge.playback::setSleepTimerFinishTrack,
                 )

@@ -41,6 +41,8 @@ public final class SettingsCatalog {
      *  see {@link SettingsCore#categories()} — so Android never shows this. */
     public static final String DESKTOP_LYRIC = "desktopLyric";
     public static final String LIQUID_GLASS_EFFECTS_STYLE_KEY = "liquidGlassEffectsStyle";
+    /** Surface opacity (10..90 %) shared by Liquid Glass and Gaussian Blur styles. */
+    public static final String LIQUID_GLASS_OPACITY_KEY = "liquidGlassOpacity";
     /** Android: reduce the liquid-glass mini player height and cover size for more title room. */
     public static final String COMPACT_MINI_PLAYER_KEY = "compactMiniPlayer";
     public static final String LOCAL = "local";
@@ -275,6 +277,13 @@ public final class SettingsCatalog {
                         "settings.liquidGlassEffectsStyle.title", 0,
                         "settings.liquidGlassEffectsStyle.style1", "settings.liquidGlassEffectsStyle.style2")
                 .desc("settings.liquidGlassEffectsStyle.desc")
+                .dependsOn("liquidGlassNavigation")
+                .group("interface")
+                .build());
+        out.add(SettingSpec.slider(LIQUID_GLASS_OPACITY_KEY, APPEARANCE,
+                        "settings.liquidGlassOpacity.title", 40, 10, 90, 5)
+                .desc("settings.liquidGlassOpacity.desc")
+                .unit("%").dots()
                 .dependsOn("liquidGlassNavigation")
                 .group("interface")
                 .build());

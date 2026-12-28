@@ -48,7 +48,7 @@ public final class SettingsTransfer {
     private static final Set<String> ALLOWED = new HashSet<>(Arrays.asList(
             SettingsCatalog.LANGUAGE_KEY, "darkMode", SettingsCatalog.UI_SCALE_KEY,
             SettingsCatalog.PAGE_TRANSITION_KEY, "monet", "liquidGlassNavigation",
-            SettingsCatalog.LIQUID_GLASS_EFFECTS_STYLE_KEY,
+            SettingsCatalog.LIQUID_GLASS_EFFECTS_STYLE_KEY, SettingsCatalog.LIQUID_GLASS_OPACITY_KEY,
             "desktopInterfaceMode", "claudeLyricBg", "showLocalTab", SettingsCatalog.HOME_DAILY_FIRST_KEY, SettingsCatalog.HOME_PLAYLIST_LIMIT_KEY,
             SettingsCatalog.LIBRARY_LIST_VIEW_KEY, SettingsCatalog.LIBRARY_CARD_SIZE_KEY,
             "fade", SettingsCatalog.FADE_DURATION_KEY, "highQuality",

@@ -25,11 +25,11 @@ import dev.t1m3.qplayer.app.bridge.DownloadQualities
 import dev.t1m3.qplayer.app.components.ButtonType
 import dev.t1m3.qplayer.app.components.MiuixButton
 import dev.t1m3.qplayer.app.components.collectDerived
+import dev.t1m3.qplayer.app.design.AppSwitch
 import dev.t1m3.qplayer.app.design.BasicText
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
 import dev.t1m3.qplayer.app.shell.PageHost
-import top.yukonga.miuix.kmp.basic.Switch
 
 /** Settings keys behind the dialog's two options (`SettingsCatalog.DOWNLOAD_*_KEY`). */
 private const val DownloadCoverKey = "downloadCover"
@@ -108,6 +108,6 @@ private fun DownloadOption(label: String, checked: Boolean, onChange: (Boolean) 
             style = uiText(Ui.textBody, color = Ui.colors.textPrimary),
             modifier = Modifier.weight(1f).padding(end = Ui.space2),
         )
-        Switch(checked = checked, onCheckedChange = onChange)
+        AppSwitch(checked = checked, onCheckedChange = onChange)
     }
 }

@@ -33,9 +33,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.t1m3.qplayer.app.design.LiquidGlassTabRow
+import dev.t1m3.qplayer.app.design.LocalLiquidGlassConfig
 import dev.t1m3.qplayer.app.design.LocalUiFontFamily
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
+import top.yukonga.miuix.kmp.blur.isRuntimeShaderSupported
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -92,6 +95,20 @@ internal fun SettingTabRow(
     selectedContentColor: Color,
     contentColor: Color,
 ) {
+    val glass = LocalLiquidGlassConfig.current
+    if (glass.enabled && isRuntimeShaderSupported()) {
+        LiquidGlassTabRow(
+            tabs = tabs,
+            selectedIndex = selectedIndex,
+            onTabSelected = onTabSelected,
+            glass = glass,
+            modifier = modifier,
+            cornerRadius = cornerRadius,
+            selectedContentColor = selectedContentColor,
+            contentColor = contentColor,
+        )
+        return
+    }
     val widths = rememberTabWidths(tabs)
     val content = tabContentWidth(widths)
     val density = LocalDensity.current

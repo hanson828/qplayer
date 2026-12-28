@@ -42,11 +42,12 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.components.GlyphIconButton
+import dev.t1m3.qplayer.app.design.AppSlider
+import dev.t1m3.qplayer.app.design.LocalLiquidGlassConfig
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import top.yukonga.miuix.kmp.basic.Slider
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import kotlin.math.roundToInt
 
@@ -141,7 +142,11 @@ fun VolumePopup(
                 }
             },
         ) {
+            val glass = LocalLiquidGlassConfig.current
             val shape = RoundedCornerShape(Ui.radiusLg)
+            val cardColor = if (glass.enabled) {
+                MiuixTheme.colorScheme.surfaceContainerHigh.copy(alpha = (glass.opacity * 0.72f + 0.25f).coerceIn(0.32f, 0.94f))
+            } else MiuixTheme.colorScheme.surfaceContainerHigh
             Box(
                 Modifier
                     .offset(x, y)
@@ -151,7 +156,7 @@ fun VolumePopup(
                         scaleY = scale.value
                         this.alpha = alpha.value
                     }
-                    .background(MiuixTheme.colorScheme.surfaceContainerHigh, shape)
+                    .background(cardColor, shape)
                     .border(1.dp, Ui.colors.hairline, shape)
                     // The card swallows presses so they never reach the dismiss layer.
                     .pointerInput(Unit) {
@@ -174,7 +179,7 @@ fun VolumePopup(
                         },
                         contentColor = if (volume == 0) Ui.colors.textTertiary else Ui.colors.accent,
                     )
-                    Slider(
+                    AppSlider(
                         value = sliderValue,
                         onValueChange = {
                             dragging = true

@@ -27,6 +27,8 @@ import dev.t1m3.qplayer.app.bridge.PlaybackState
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.components.ButtonType
 import dev.t1m3.qplayer.app.components.MiuixButton
+import dev.t1m3.qplayer.app.design.AppSlider
+import dev.t1m3.qplayer.app.design.AppSwitch
 import dev.t1m3.qplayer.app.design.BasicText
 import dev.t1m3.qplayer.app.design.PlaybackDockedSheet
 import dev.t1m3.qplayer.app.design.PlaybackPanelChip
@@ -34,8 +36,6 @@ import dev.t1m3.qplayer.app.design.PlaybackPanelDivider
 import dev.t1m3.qplayer.app.design.PlaybackPanelSection
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
-import top.yukonga.miuix.kmp.basic.Slider
-import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.blur.Backdrop
 import kotlin.math.roundToInt
 
@@ -181,7 +181,7 @@ fun PlaybackEffectsPanel(
                             style = uiText(Ui.textCallout, bold = true, color = Ui.colors.textPrimary),
                             modifier = Modifier.weight(1f),
                         )
-                        Switch(
+                        AppSwitch(
                             checked = loudnessOn,
                             onCheckedChange = { bridge.settings.setValue(LoudnessKey, it) },
                         )
@@ -192,7 +192,7 @@ fun PlaybackEffectsPanel(
                                 text = bridge.text("effects.loudnessGain", gainSlider),
                                 style = uiText(Ui.textCaption, color = Ui.colors.textSecondary),
                             )
-                            Slider(
+                            AppSlider(
                                 value = gainSlider.toFloat(),
                                 onValueChange = { gainSlider = it.roundToInt().coerceIn(1, 12) },
                                 onValueChangeFinished = { bridge.settings.setValue(LoudnessGainKey, gainSlider) },

@@ -30,9 +30,9 @@ import androidx.compose.ui.unit.sp
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.bridge.SettingSpec
 import dev.t1m3.qplayer.app.bridge.SettingsState
+import dev.t1m3.qplayer.app.design.AppRadioButton
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
-import top.yukonga.miuix.kmp.basic.RadioButton
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
@@ -95,7 +95,7 @@ private fun RadioOption(text: String, checked: Boolean, onClick: () -> Unit) {
             .clickable(interaction, indication = null, onClick = onClick),
     ) {
         Box(Modifier.padding(start = Ui.space3).size(26.dp).align(Alignment.CenterStart), contentAlignment = Alignment.Center) {
-            RadioButton(selected = checked, onClick = onClick)
+            AppRadioButton(selected = checked, onClick = onClick)
         }
         BasicText(
             text,

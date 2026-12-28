@@ -161,6 +161,26 @@ public class SettingsTransferTest {
         assertEquals(List.of(21), observed);
     }
 
+    @Test
+    public void transfersLiquidGlassOpacityWithinValidRange() throws Exception {
+        Store sourceStore = new Store();
+        sourceStore.putInt(SettingsCatalog.LIQUID_GLASS_OPACITY_KEY, 65);
+        SettingsCore source = load(sourceStore, SettingsCatalog.ANDROID);
+        assertEquals(65, source.intOf(SettingsCatalog.LIQUID_GLASS_OPACITY_KEY));
+
+        SettingsCore target = load(new Store(), SettingsCatalog.ANDROID);
+        assertEquals(40, target.intOf(SettingsCatalog.LIQUID_GLASS_OPACITY_KEY));
+        byte[] encoded = SettingsTransfer.encode(SettingsTransfer.snapshot(source), new char[0]);
+        target.applyTransfer(read(encoded).unlock(new char[0]));
+        assertEquals(65, target.intOf(SettingsCatalog.LIQUID_GLASS_OPACITY_KEY));
+
+        assertThrows(SettingsTransfer.InvalidDocument.class,
+                () -> read(utf8(plain("{\"liquidGlassOpacity\":5}"))));
+        assertThrows(SettingsTransfer.InvalidDocument.class,
+                () -> read(utf8(plain("{\"liquidGlassOpacity\":99}"))));
+        assertEquals(65, target.intOf(SettingsCatalog.LIQUID_GLASS_OPACITY_KEY));
+    }
+
     private static String plain(String settings) throws Exception {
         String hash = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(utf8(settings)));
         return "{\"format\":\"qplayer.settings\",\"version\":1,\"encoding\":\"plain\",\"settings\":"

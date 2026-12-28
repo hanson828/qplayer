@@ -8,6 +8,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -93,11 +94,13 @@ internal fun Modifier.playbackGlass(
     layerBlock: (GraphicsLayerScope.() -> Unit)? = null,
     glassEffectStyle: Int = 0,
     corner: androidx.compose.ui.unit.Dp? = null,
+    opacity: Float = LocalLiquidGlassConfig.current.opacity,
 ): Modifier {
     val surface = MiuixTheme.colorScheme.surfaceContainer
     if (backdrop == null || !isRuntimeShaderSupported()) return background(surface, shape)
 
     val gaussianBlur = glassEffectStyle == 1
+    val clampedOpacity = opacity.coerceIn(0.05f, 0.92f)
     val tint = if (gaussianBlur) {
         val base = when {
             Ui.colors.monet && Ui.colors.dark -> lerp(MiuixTheme.colorScheme.primaryContainer, Color.Black, 0.1f)
@@ -105,13 +108,17 @@ internal fun Modifier.playbackGlass(
             Ui.colors.dark -> Color(0xFF323232)
             else -> Color.White
         }
-        base.copy(alpha = 0.7f)
+        val blurAlpha = (clampedOpacity * 0.92f + 0.14f).coerceIn(0.15f, 0.95f)
+        base.copy(alpha = blurAlpha)
     } else {
-        surface.copy(alpha = 0.4f)
+        surface.copy(alpha = clampedOpacity)
     }
 
     val rim = if (!gaussianBlur) {
-        if (Ui.colors.dark) Highlight.GlassStrokeSmallDark else Highlight.GlassStrokeSmallLight
+        val baseRim = if (Ui.colors.dark) Highlight.GlassStrokeSmallDark else Highlight.GlassStrokeSmallLight
+        val clarityFactor = ((clampedOpacity - 0.30f) / 0.60f).coerceIn(0f, 1f)
+        val rimScale = 1.0f - 0.45f * clarityFactor
+        baseRim.copy(alpha = baseRim.alpha * rimScale)
     } else null
 
     val shadow = if (gaussianBlur) GaussianBlurShadow else GlassShadow
@@ -221,12 +228,15 @@ internal fun Modifier.playbackPanelBlur(
     } else {
         LightGlassFallback.copy(alpha = 0.94f)
     }
+    val glass = LocalLiquidGlassConfig.current
     val resolvedTint = if (tintColor != Color.Unspecified) {
         tintColor
     } else if (dark) {
-        SmokedGlassBase.copy(alpha = 0.55f)
+        val alpha = if (glass.enabled) (glass.opacity * 0.85f + 0.21f).coerceIn(0.22f, 0.92f) else 0.55f
+        SmokedGlassBase.copy(alpha = alpha)
     } else {
-        LightGlassBase.copy(alpha = 0.70f)
+        val alpha = if (glass.enabled) (glass.opacity * 0.72f + 0.41f).coerceIn(0.38f, 0.95f) else 0.70f
+        LightGlassBase.copy(alpha = alpha)
     }
     if (backdrop == null || !isRuntimeShaderSupported()) {
         val transformed = if (layerBlock != null) graphicsLayer(layerBlock) else this
@@ -234,6 +244,10 @@ internal fun Modifier.playbackPanelBlur(
             .clip(shape)
             .background(resolvedFallback, shape)
     }
+    val rim = if (glass.isLiquidGlass) {
+        val baseRim = if (dark) Highlight.GlassStrokeSmallDark else Highlight.GlassStrokeSmallLight
+        baseRim.copy(alpha = baseRim.alpha * 0.75f)
+    } else null
     return drawBackdrop(
         backdrop = backdrop,
         shape = { shape },
@@ -241,6 +255,7 @@ internal fun Modifier.playbackPanelBlur(
             if (size.isEmpty()) return@effects
             blur(blurRadius.toPx())
         },
+        highlight = rim?.let { { it } },
         layerBlock = layerBlock,
     )
         .background(resolvedTint, shape)
@@ -451,19 +466,26 @@ internal fun PlaybackPanelChip(
     compact: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val glass = LocalLiquidGlassConfig.current
     val dark = Ui.colors.dark
     val shape = RoundedCornerShape(Ui.radiusFull)
+    val glassUnselectedAlpha = if (glass.enabled) {
+        if (dark) (0.06f + 0.10f * glass.opacity).coerceIn(0.06f, 0.18f)
+        else (0.04f + 0.09f * glass.opacity).coerceIn(0.04f, 0.16f)
+    } else {
+        if (dark) 0.08f else 0.06f
+    }
     val bgTarget = if (dark) {
         when {
             !enabled -> Color.White.copy(alpha = 0.03f)
             selected -> Color.White.copy(alpha = 0.90f)
-            else -> Color.White.copy(alpha = 0.08f)
+            else -> Color.White.copy(alpha = glassUnselectedAlpha)
         }
     } else {
         when {
             !enabled -> Color.Black.copy(alpha = 0.03f)
             selected -> Color(0xFF181A20)
-            else -> Color.Black.copy(alpha = 0.06f)
+            else -> Color.Black.copy(alpha = glassUnselectedAlpha)
         }
     }
     val fgTarget = if (dark) {
@@ -484,11 +506,19 @@ internal fun PlaybackPanelChip(
     val source = remember { MutableInteractionSource() }
     val hPad = if (compact) 12.dp else 14.dp
     val vPad = if (compact) 6.dp else 8.dp
+    val rimBorder = if (glass.enabled) {
+        Modifier.border(
+            0.75.dp,
+            Color.White.copy(alpha = if (dark) 0.16f else if (selected) 0.20f else 0.36f),
+            shape,
+        )
+    } else Modifier
     Box(
         Modifier
             .hyperPressScale(source, enabled = enabled, pressedScale = 0.92f, bouncy = true)
             .clip(shape)
             .background(bg, shape)
+            .then(rimBorder)
             .stateLayer(source, if (dark) Color.White else Color.Black, shape, enabled)
             .clickable(interactionSource = source, indication = null, enabled = enabled, onClick = onClick)
             .padding(horizontal = hPad, vertical = vPad),

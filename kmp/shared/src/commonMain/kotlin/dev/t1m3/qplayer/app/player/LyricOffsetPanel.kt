@@ -35,13 +35,13 @@ import androidx.compose.ui.unit.dp
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.components.ButtonType
 import dev.t1m3.qplayer.app.components.MiuixButton
+import dev.t1m3.qplayer.app.design.AppSlider
 import dev.t1m3.qplayer.app.design.BasicText
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.playbackPanelBlur
 import dev.t1m3.qplayer.app.design.playbackPanelScrimAlpha
 import dev.t1m3.qplayer.app.design.uiText
 import dev.t1m3.qplayer.app.shell.swallowInput
-import top.yukonga.miuix.kmp.basic.Slider
 import top.yukonga.miuix.kmp.blur.Backdrop
 import kotlin.math.roundToInt
 
@@ -162,7 +162,7 @@ fun LyricOffsetPanel(
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(10.dp))
-            Slider(
+            AppSlider(
                 value = value.toFloat(),
                 onValueChange = { value = ((it / 50f).roundToInt() * 50).coerceIn(-5000, 5000) },
                 onValueChangeFinished = { bridge.lyrics.setLyricOffset(value) },

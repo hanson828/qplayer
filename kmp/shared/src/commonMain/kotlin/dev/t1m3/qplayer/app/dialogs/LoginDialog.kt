@@ -36,13 +36,12 @@ import dev.t1m3.qplayer.app.components.ButtonType
 import dev.t1m3.qplayer.app.components.MiuixButton
 import dev.t1m3.qplayer.app.components.collectDerived
 import dev.t1m3.qplayer.app.components.coverModel
+import dev.t1m3.qplayer.app.design.AppTabRow
 import dev.t1m3.qplayer.app.design.BasicText
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
 import dev.t1m3.qplayer.app.shell.PageHost
 import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
-import top.yukonga.miuix.kmp.basic.TabRowDefaults
-import top.yukonga.miuix.kmp.basic.TabRowWithContour
 import kotlin.math.ceil
 import kotlin.math.floor
 
@@ -135,18 +134,11 @@ internal fun LoginDialog(host: PageHost, active: Boolean, onDismiss: () -> Unit)
 
 @Composable
 private fun LoginTabs(labels: List<String>, selected: Int, onSelect: (Int) -> Unit) {
-    val colors = Ui.colors
-    TabRowWithContour(
+    AppTabRow(
         tabs = labels,
         selectedTabIndex = selected,
         onTabSelected = onSelect,
         modifier = Modifier.fillMaxWidth(),
-        colors = TabRowDefaults.tabRowColors(
-            backgroundColor = colors.surfaceSunken,
-            contentColor = colors.textSecondary,
-            selectedBackgroundColor = colors.accentSoft,
-            selectedContentColor = colors.accent,
-        ),
         height = 48.dp,
         cornerRadius = Ui.radiusSm,
     )

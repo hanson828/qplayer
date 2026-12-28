@@ -55,11 +55,11 @@ import dev.t1m3.qplayer.app.bridge.SettingValue
 import dev.t1m3.qplayer.app.components.CoverImage
 import dev.t1m3.qplayer.app.components.GlyphIconButton
 import dev.t1m3.qplayer.app.components.MarqueeText
-import dev.t1m3.qplayer.app.components.MarqueeText
 import dev.t1m3.qplayer.app.components.collectDerived
 import dev.t1m3.qplayer.app.components.pop
 import dev.t1m3.qplayer.app.components.rememberPop
 import dev.t1m3.qplayer.app.design.Glyph
+import dev.t1m3.qplayer.app.design.LocalLiquidGlassConfig
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
 import dev.t1m3.qplayer.app.shell.BackPriority
@@ -1086,10 +1086,18 @@ private fun CaptionStageCapsuleChrome(
     modifier: Modifier,
 ) {
     val interactive = LocalLyricInteractive.current
+    val glass = LocalLiquidGlassConfig.current
     val coverPop = rememberPop()
     val capsuleWidth = minOf(maxOf(232.dp, pageWidth - 96.dp), 312.dp)
     val capsuleShape = RoundedCornerShape(22.dp)
-    val glassTint = if (motion.lightChrome) Color(0xAD1F1E1B) else Color(0x78121815)
+    val baseGlassTint = if (motion.lightChrome) Color(0xFF1F1E1B) else Color(0xFF121815)
+    val baseAlpha = if (motion.lightChrome) 0xAD / 255f else 0x78 / 255f
+    val glassTint = if (glass.enabled) {
+        val alpha = (baseAlpha * (0.45f + 1.15f * glass.opacity)).coerceIn(0.18f, 0.90f)
+        baseGlassTint.copy(alpha = alpha)
+    } else {
+        baseGlassTint.copy(alpha = baseAlpha)
+    }
     val borderColor = if (motion.lightChrome) Color(0x26FFFFFF) else Color(0x2EFFFFFF)
     val glassModifier = if (stageBackdrop != null && isRuntimeShaderSupported()) {
         Modifier.drawBackdrop(

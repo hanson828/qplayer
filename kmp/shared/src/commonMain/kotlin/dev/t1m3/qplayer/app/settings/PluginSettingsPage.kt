@@ -41,12 +41,15 @@ import androidx.compose.ui.unit.min
 import dev.t1m3.qplayer.app.components.ButtonType
 import dev.t1m3.qplayer.app.components.MiuixButton
 import dev.t1m3.qplayer.app.components.collectDerived
+import dev.t1m3.qplayer.app.design.AppSwitch
 import dev.t1m3.qplayer.app.design.Glyph
+import dev.t1m3.qplayer.app.design.LiquidGlassSwitchWidth
+import dev.t1m3.qplayer.app.design.LocalLiquidGlassConfig
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
 import dev.t1m3.qplayer.app.shell.PageHost
 import dev.t1m3.qplayer.app.shell.RouteHeader
-import top.yukonga.miuix.kmp.basic.Switch
+import top.yukonga.miuix.kmp.blur.isRuntimeShaderSupported
 import kotlin.math.roundToInt
 
 /**
@@ -238,17 +241,20 @@ fun PluginSettingsPage(host: PageHost, modifier: Modifier = Modifier) {
                         }
 
                         if (installed) {
+                            val enableControlW = if (LocalLiquidGlassConfig.current.enabled && isRuntimeShaderSupported()) {
+                                LiquidGlassSwitchWidth
+                            } else SwitchWidth
                             SettingCard {
                                 Box(Modifier.fillMaxWidth()) {
                                     SettingRowFrame(
                                         title = bridge.text("plugin.page.enable.title"),
                                         icon = "power_settings_new",
                                         summary = bridge.text(if (pluginEnabled) "plugin.page.enable.on" else "plugin.page.enable.off"),
-                                        controlWidth = SwitchWidth,
+                                        controlWidth = enableControlW,
                                         onClick = togglePluginEnabled,
                                     )
                                     Box(Modifier.align(Alignment.CenterEnd).padding(end = Ui.space4)) {
-                                        Switch(checked = enableChecked, onCheckedChange = { togglePluginEnabled() })
+                                        AppSwitch(checked = enableChecked, onCheckedChange = { togglePluginEnabled() })
                                     }
                                 }
                                 if (pluginEnabled) {

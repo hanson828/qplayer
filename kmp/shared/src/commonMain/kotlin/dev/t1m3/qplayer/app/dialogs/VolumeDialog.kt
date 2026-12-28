@@ -22,10 +22,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import dev.t1m3.qplayer.app.components.GlyphIconButton
 import dev.t1m3.qplayer.app.components.collectDerived
+import dev.t1m3.qplayer.app.design.AppSlider
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
 import dev.t1m3.qplayer.app.shell.PageHost
-import top.yukonga.miuix.kmp.basic.Slider
 import kotlin.math.roundToInt
 
 /**
@@ -78,7 +78,7 @@ internal fun VolumeDialog(host: PageHost, active: Boolean, onDismiss: () -> Unit
                 },
             )
             Spacer(Modifier.width(Ui.space2))
-            Slider(
+            AppSlider(
                 value = sliderValue,
                 onValueChange = {
                     dragging = true

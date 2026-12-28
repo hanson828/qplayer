@@ -87,8 +87,8 @@ import dev.t1m3.qplayer.app.shell.RouteType
 import dev.t1m3.qplayer.app.shell.SourceSetupPrompt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import dev.t1m3.qplayer.app.design.AppTabRow
 import top.yukonga.miuix.kmp.basic.FloatingActionButton
-import top.yukonga.miuix.kmp.basic.TabRowWithContour
 import kotlin.math.floor
 import kotlin.math.max as fmax
 
@@ -566,7 +566,7 @@ fun LibraryPage(host: PageHost, modifier: Modifier = Modifier) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Ui.space3)) {
             if (!showLocal && creatableSources.size > 1) {
                 BasicText(bridge.text("library.create.sourceLabel"), style = uiText(Ui.textCaption, color = colors.textSecondary))
-                TabRowWithContour(
+                AppTabRow(
                     tabs = creatableSources.map { it.sourceName },
                     selectedTabIndex = selectedSourceIndex.coerceIn(0, creatableSources.size - 1),
                     onTabSelected = { selectedSourceIndex = it },

@@ -30,9 +30,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import dev.t1m3.qplayer.app.design.AppSwitch
 import dev.t1m3.qplayer.app.design.Ui
 import dev.t1m3.qplayer.app.design.uiText
-import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -220,7 +220,7 @@ fun PluginDialogNode(
                     }
                 }
                 Spacer(Modifier.width(Ui.space4))
-                Switch(checked = checked, onCheckedChange = { activate() }, enabled = rowEnabled)
+                AppSwitch(checked = checked, onCheckedChange = { activate() }, enabled = rowEnabled)
             }
         }
         "button" -> MiuixButton(

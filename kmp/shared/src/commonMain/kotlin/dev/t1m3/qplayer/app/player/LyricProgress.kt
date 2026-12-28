@@ -5,11 +5,16 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -18,7 +23,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.innerShadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.RoundRect
@@ -33,15 +40,25 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import dev.t1m3.qplayer.app.design.AppleSpecularHighlight
+import dev.t1m3.qplayer.app.design.LocalLiquidGlassConfig
 import dev.t1m3.qplayer.app.design.Ui
+import dev.t1m3.qplayer.app.design.capsuleLens
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import top.yukonga.miuix.kmp.blur.blur
+import top.yukonga.miuix.kmp.blur.drawBackdrop
+import top.yukonga.miuix.kmp.blur.isRuntimeShaderSupported
+import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import kotlin.math.PI
 import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 private val TrackColor = Color(0x33FFFFFF)
@@ -232,11 +249,21 @@ fun LyricProgress(
             }
         }
     }
+    val glass = LocalLiquidGlassConfig.current
+    val dropletActive by remember(glass, wavy) {
+        derivedStateOf { glass.enabled && isRuntimeShaderSupported() && !wavy && pressState.value > 0.01f }
+    }
+    val trackBackdrop = rememberLayerBackdrop()
     val baseTrack = if (lightChrome) LightTrackColor else TrackColor
     val baseActive = if (lightChrome) LightActiveColor else ActiveColor
     val baseH = if (wavy) 16.dp else 4.dp
-    Box(modifier.then(input)) {
-        Canvas(Modifier.fillMaxWidth().height(baseH + seekSlop * 2)) {
+    BoxWithConstraints(modifier.then(input), contentAlignment = Alignment.CenterStart) {
+        Canvas(
+            Modifier
+                .fillMaxWidth()
+                .height(baseH + seekSlop * 2)
+                .then(if (dropletActive && !straightIndet) Modifier.layerBackdrop(trackBackdrop) else Modifier),
+        ) {
             val display = catchUp ?: progress().coerceIn(0f, 1f)
             val press = pressState.value.coerceAtLeast(0f)
             if (wavy) {
@@ -244,6 +271,55 @@ fun LyricProgress(
             } else {
                 drawStraight(display, straightIndet, bar1, bar2, trackPath, 4.dp.toPx(), press, baseTrack, baseActive)
             }
+        }
+        if (dropletActive && !straightIndet) {
+            val knobW = 32.dp
+            val knobH = 18.dp
+            Box(
+                Modifier
+                    .offset {
+                        val display = (catchUp ?: progress()).coerceIn(0f, 1f)
+                        val travelPx = (maxWidth - knobW).coerceAtLeast(0.dp).toPx()
+                        IntOffset((display * travelPx).roundToInt(), 0)
+                    }
+                    .size(knobW, knobH)
+                    .drawBackdrop(
+                        backdrop = trackBackdrop,
+                        shape = { CircleShape },
+                        effects = {
+                            val p = pressState.value.coerceIn(0f, 1f)
+                            if (p > 0.01f) {
+                                if (glass.isGaussianBlur) {
+                                    blur(10.dp.toPx() * p)
+                                } else {
+                                    blur(1.5.dp.toPx() * p)
+                                    capsuleLens(7.dp.toPx() * p, 11.dp.toPx() * p, depth = true, dispersion = 0.65f)
+                                }
+                            }
+                        },
+                        highlight = {
+                            val p = pressState.value.coerceIn(0f, 1f)
+                            if (p > 0.01f) AppleSpecularHighlight.copy(alpha = p) else null
+                        },
+                        layerBlock = {
+                            val p = pressState.value.coerceIn(0f, 1.1f)
+                            val s = 0.72f + 0.42f * p
+                            scaleX = s
+                            scaleY = s
+                            alpha = (p * 1.4f).coerceIn(0f, 1f)
+                        },
+                        onDrawSurface = {
+                            val surfaceAlpha = (glass.opacity * 0.22f).coerceIn(0.05f, 0.26f)
+                            drawRect(Color.White.copy(alpha = surfaceAlpha))
+                        },
+                    )
+                    .innerShadow(CircleShape) {
+                        val p = pressState.value.coerceIn(0f, 1f)
+                        radius = (4.dp.toPx() * p).coerceAtLeast(0.1f)
+                        color = Color.Black.copy(alpha = 0.14f)
+                        alpha = p
+                    },
+            )
         }
     }
 }
