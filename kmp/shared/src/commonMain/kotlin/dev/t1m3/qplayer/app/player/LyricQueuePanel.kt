@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.dp
 import dev.t1m3.qplayer.app.bridge.PlayerBridge
 import dev.t1m3.qplayer.app.components.EmptyState
 import dev.t1m3.qplayer.app.components.GlyphIconButton
+import dev.t1m3.qplayer.app.components.SongPlaylistButton
 import dev.t1m3.qplayer.app.components.VirtualSongList
 import dev.t1m3.qplayer.app.components.collectDerived
 import dev.t1m3.qplayer.app.components.rememberVirtualListState
@@ -71,6 +72,7 @@ fun LyricQueuePanel(
         }
     }
     val filteredSongs = remember(filteredEntries) { filteredEntries.map { it.second } }
+    val filteredIndices = remember(filteredEntries) { filteredEntries.map { it.first } }
 
     LaunchedEffect(open) {
         if (!open) {
@@ -103,6 +105,7 @@ fun LyricQueuePanel(
         anchorX = anchorX,
         headerActions = {
             val actionBg = if (Ui.colors.dark) Color.White.copy(alpha = 0.07f) else Color.Black.copy(alpha = 0.05f)
+            queue.getOrNull(currentIndex)?.let { SongPlaylistButton(bridge, it, Ui.colors.textSecondary) }
             val locateEnabled = currentIndex >= 0
             GlyphIconButton(
                 icon = "my_location",
@@ -214,9 +217,9 @@ fun LyricQueuePanel(
                     reorderable = query.isEmpty(),
                     queueList = true,
                     songMenu = true,
-                    queueIndexOf = { i -> filteredEntries.getOrNull(i)?.first ?: i },
-                    onActivated = { i -> filteredEntries.getOrNull(i)?.let { bridge.playback.playQueueIndex(it.first) } },
-                    onRemove = { i -> filteredEntries.getOrNull(i)?.let { bridge.playback.removeFromQueue(it.first) } },
+                    sourceIndices = if (query.isNotEmpty()) filteredIndices else null,
+                    onActivated = bridge.playback::playQueueIndex,
+                    onRemove = bridge.playback::removeFromQueue,
                     onMove = { from, to -> bridge.playback.moveQueueItem(from, to) },
                 )
             }

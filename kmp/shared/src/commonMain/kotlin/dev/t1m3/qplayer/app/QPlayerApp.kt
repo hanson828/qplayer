@@ -445,6 +445,7 @@ fun QPlayerApp(
                         bottomInset = insets.bottom,
                         desktopBackdrop = desktopBackdrop,
                         glass = if (liquidGlass && !system.isDesktop) backdrop else null,
+                        glassEffectStyle = liquidGlassEffectsStyle,
                         modifier = Modifier.keepAlive(!lyricFullyOpen)
                             .offset(x = insets.left)
                             .width(railWidth)

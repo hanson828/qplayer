@@ -172,20 +172,6 @@ public final class OverlayLyricWindow {
         if (live != null) live.main.post(live::relayoutForScreen);
     }
 
-    /** Snap the overlay horizontally to the centre of the screen (nx = 0.5). */
-    public static void centerHorizontally(Context ctx) {
-        OverlayLyricWindow live = instance;
-        if (live != null) {
-            live.main.post(live::centerNow);
-        } else if (ctx != null) {
-            ctx.getApplicationContext()
-                    .getSharedPreferences("overlay.lyric", Context.MODE_PRIVATE)
-                    .edit()
-                    .putFloat("nx", 0.5f)
-                    .apply();
-        }
-    }
-
     public static void setWanted(Context ctx, boolean on) {
         wanted = on;
         OverlayLyricWindow live = instance;
@@ -356,16 +342,6 @@ public final class OverlayLyricWindow {
         if (locked) hideControls();
         else placeControls();
         syncPauseVisibility();
-    }
-
-    private void centerNow() {
-        prefs.edit().putFloat("nx", 0.5f).apply();
-        if (!attached || view == null || params == null || wm == null) return;
-        int[] screen = overlayScreenSize();
-        params.x = mappedPosition(0.5f, screen[0], overlayWidth());
-        persistPosition();
-        try { wm.updateViewLayout(view, params); } catch (Throwable ignored) {}
-        placeControls();
     }
 
     private void centerHorizontally() {

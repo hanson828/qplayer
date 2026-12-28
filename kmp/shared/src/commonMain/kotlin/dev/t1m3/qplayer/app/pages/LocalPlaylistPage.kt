@@ -1,5 +1,6 @@
 package dev.t1m3.qplayer.app.pages
 
+import dev.t1m3.qplayer.app.components.textInputFocus
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -427,7 +428,7 @@ fun LocalPlaylistPage(host: PageHost, modifier: Modifier = Modifier) {
         TextField(
             value = renameText,
             onValueChange = { renameText = it },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.textInputFocus().fillMaxWidth(),
             label = bridge.text("library.create.hint"),
             singleLine = true,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),

@@ -68,7 +68,6 @@ import dev.t1m3.qplayer.app.pages.detail.swallowTaps
 import dev.t1m3.qplayer.app.pages.detail.titleProgress
 import dev.t1m3.qplayer.app.shell.PageHost
 import dev.t1m3.qplayer.app.shell.RouteHeader
-import kotlinx.coroutines.delay
 import kotlin.math.floor
 import kotlin.math.max
 
@@ -105,7 +104,6 @@ fun ArtistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
     var songsPage by remember { mutableIntStateOf(0) }
     var pendingNextPage by remember { mutableStateOf(false) }
     var filterText by remember { mutableStateOf("") }
-    var autoSearchLoads by remember { mutableIntStateOf(0) }
     val loading = artist.loading
     LaunchedEffect(loading) {
         if (loading) {
@@ -115,7 +113,6 @@ fun ArtistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
             songsPage = 0
             pendingNextPage = false
             filterText = ""
-            autoSearchLoads = 0
         }
     }
 
@@ -142,18 +139,6 @@ fun ArtistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
     val pageSongCount = maxOf(0, minOf(SongsPageSize, allSongs.size - pageSongStart))
     val shownTopSongs = minOf(songCount, TopSongsPreview)
     val heroMeta = if (albumCount > 0 || totalSongCount > 0) bridge.text("artist.counts", albumCount, totalSongCount) else ""
-
-    LaunchedEffect(query) {
-        autoSearchLoads = 0
-    }
-
-    LaunchedEffect(query, allSongs.size, artist.songsHasMore, artist.songsLoadingMore, filteredSongs.size) {
-        if (searching && filteredSongs.isEmpty() && artist.songsHasMore && !artist.songsLoadingMore && autoSearchLoads < 5) {
-            delay(300)
-            autoSearchLoads += 1
-            bridge.artistAlbum.loadMoreArtistSongs()
-        }
-    }
 
     LaunchedEffect(allSongs.size, artist.songsLoadingMore) {
         if (pendingNextPage && !artist.songsLoadingMore) {
@@ -317,71 +302,69 @@ fun ArtistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
                             )
                         }
                     }
-                }
-                if (searching) {
-                    if (filteredSongs.isNotEmpty()) {
-                        items(filteredSongs, key = { "searchSong${it.index}" }, contentType = { "song" }) { (realIndex, song) ->
-                            SongRow(
-                                bridge = bridge,
-                                song = song,
-                                modifier = Modifier.animateItem(
-                                    fadeInSpec = tween(Ui.motionFast, easing = Ui.easeEnter),
-                                    fadeOutSpec = tween(Ui.motionFast, easing = Ui.easeLeave),
-                                    placementSpec = tween(Ui.motionBase, easing = Ui.easeEnter),
-                                ),
-                                onClick = { bridge.artistAlbum.playArtistAllSong(realIndex) },
-                                highlighted = currentMediaId.isNotEmpty() && song.key == currentMediaId,
-                                contentInset = gutter,
-                            )
-                        }
-                    } else if (!artist.songsLoadingMore) {
-                        item(key = "songsNoMatches", contentType = "empty") {
-                            NoMatchesText(
-                                bridge,
-                                Modifier
-                                    .animateItem(
+                    if (searching) {
+                        if (filteredSongs.isNotEmpty()) {
+                            items(filteredSongs, key = { "searchSong${it.index}" }, contentType = { "song" }) { (realIndex, song) ->
+                                SongRow(
+                                    bridge = bridge,
+                                    song = song,
+                                    modifier = Modifier.animateItem(
                                         fadeInSpec = tween(Ui.motionFast, easing = Ui.easeEnter),
                                         fadeOutSpec = tween(Ui.motionFast, easing = Ui.easeLeave),
-                                    )
-                                    .fillMaxWidth()
-                                    .padding(horizontal = gutter, vertical = 20.dp),
-                            )
-                        }
-                    }
-                    if (artist.songsHasMore || artist.songsLoadingMore) {
-                        item(key = "songsSearchMore", contentType = "pagination") {
-                            Row(
-                                Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 14.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                if (artist.songsLoadingMore) {
-                                    LoadingIndicator()
-                                    BasicText(
-                                        text = bridge.text("artist.loadingMore"),
-                                        style = uiText(Ui.textCallout, color = Ui.colors.textSecondary),
-                                        maxLines = 1,
-                                    )
-                                } else {
-                                    BasicText(
-                                        text = bridge.text("artist.searchLoadedHint", allSongs.size, totalSongCount),
-                                        style = uiText(Ui.textCallout, color = Ui.colors.textSecondary),
-                                        maxLines = 1,
-                                    )
-                                    MiuixButton(
-                                        text = bridge.text("artist.searchLoadMore"),
-                                        onClick = { bridge.artistAlbum.loadMoreArtistSongs() },
-                                        type = ButtonType.FilledTonal,
-                                        cornerRadius = Ui.radiusFull,
-                                    )
-                                }
+                                        placementSpec = tween(Ui.motionBase, easing = Ui.easeEnter),
+                                    ),
+                                    onClick = { bridge.artistAlbum.playArtistAllSong(realIndex) },
+                                    highlighted = currentMediaId.isNotEmpty() && song.key == currentMediaId,
+                                    contentInset = gutter,
+                                )
+                            }
+                        } else if (!artist.songsLoadingMore) {
+                            item(key = "songsNoMatches", contentType = "empty") {
+                                NoMatchesText(
+                                    bridge,
+                                    Modifier
+                                        .animateItem(
+                                            fadeInSpec = tween(Ui.motionFast, easing = Ui.easeEnter),
+                                            fadeOutSpec = tween(Ui.motionFast, easing = Ui.easeLeave),
+                                        )
+                                        .fillMaxWidth()
+                                        .padding(horizontal = gutter, vertical = 20.dp),
+                                )
                             }
                         }
+                        if (artist.songsHasMore || artist.songsLoadingMore) {
+                            item(key = "songsSearchMore", contentType = "pagination") {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 14.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (artist.songsLoadingMore) {
+                                        LoadingIndicator()
+                                        BasicText(
+                                            text = bridge.text("artist.loadingMore"),
+                                            style = uiText(Ui.textCallout, color = Ui.colors.textSecondary),
+                                            maxLines = 1,
+                                        )
+                                    } else {
+                                        BasicText(
+                                            text = bridge.text("artist.searchLoadedHint", allSongs.size, totalSongCount),
+                                            style = uiText(Ui.textCallout, color = Ui.colors.textSecondary),
+                                            maxLines = 1,
+                                        )
+                                        MiuixButton(
+                                            text = bridge.text("artist.searchLoadMore"),
+                                            onClick = { bridge.artistAlbum.loadMoreArtistSongs() },
+                                            type = ButtonType.FilledTonal,
+                                            cornerRadius = Ui.radiusFull,
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            item(key = "songsSearchEnd") { Spacer(Modifier.height(24.dp)) }
+                        }
                     } else {
-                        item(key = "songsSearchEnd") { Spacer(Modifier.height(24.dp)) }
-                    }
-                } else {
-                    if (activeTab == 0 && (allSongs.isNotEmpty() || artist.supportsAllSongs)) {
                         items(
                             count = pageSongCount,
                             key = { offset -> "artistAll_${pageSongStart + offset}_${allSongs[pageSongStart + offset].key}" },
@@ -457,22 +440,50 @@ fun ArtistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
                                 Spacer(Modifier.height(24.dp))
                             }
                         }
-                    } else if (activeTab == 1 && albumCount > 0) {
-                        val rows = (albumCount + cols - 1) / cols
-                        items(
-                            count = rows,
-                            key = { r -> "artistAlbumRow_${r}_${albums.getOrNull(r * cols)?.id.orEmpty()}" },
-                            contentType = { "albumRow" },
-                        ) { r ->
-                            Box(
-                                Modifier.fillMaxWidth().animateItem(
-                                    fadeInSpec = tween(Ui.motionFast, easing = Ui.easeEnter),
-                                    fadeOutSpec = tween(Ui.motionFast, easing = Ui.easeLeave),
-                                    placementSpec = tween(Ui.motionBase, easing = Ui.easeEnter),
-                                ),
-                            ) {
-                                AlbumGridRow(r, cols, albumCount, tile, gap, gutter) { i ->
-                                    val album = albums[i]
+                    }
+                }
+                if (activeTab == 1 && albumCount > 0) {
+                    val rows = (albumCount + cols - 1) / cols
+                    items(
+                        count = rows,
+                        key = { r -> "artistAlbumRow_${r}_${albums.getOrNull(r * cols)?.id.orEmpty()}" },
+                        contentType = { "albumRow" },
+                    ) { r ->
+                        Box(
+                            Modifier.fillMaxWidth().animateItem(
+                                fadeInSpec = tween(Ui.motionFast, easing = Ui.easeEnter),
+                                fadeOutSpec = tween(Ui.motionFast, easing = Ui.easeLeave),
+                                placementSpec = tween(Ui.motionBase, easing = Ui.easeEnter),
+                            ),
+                        ) {
+                            AlbumGridRow(r, cols, albumCount, tile, gap, gutter) { i ->
+                                val album = albums[i]
+                                if (claude) {
+                                    Column(Modifier.fillMaxWidth().clickable { bridge.navigation.openMediaAlbum(album.id) }) {
+                                        Row(
+                                            Modifier.padding(vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                        ) {
+                                            CoverImage(album.cover, Modifier.size(76.dp), radius = 6.dp, icon = "album", crop = true)
+                                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                BasicText(
+                                                    album.name,
+                                                    style = uiText(Ui.textBody, bold = true, color = Ui.colors.textPrimary),
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                if (album.trackCount > 0) {
+                                                    BasicText(
+                                                        bridge.text("common.songCount", album.trackCount),
+                                                        style = uiText(Ui.textCaption, color = Ui.colors.textSecondary),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Spacer(Modifier.fillMaxWidth().height(1.dp).background(Ui.colors.hairline))
+                                    }
+                                } else {
                                     AlbumCard(
                                         bridge = bridge,
                                         album = album,
@@ -482,9 +493,9 @@ fun ArtistDetailPage(host: PageHost, modifier: Modifier = Modifier) {
                                 }
                             }
                         }
-                        item(key = "artistAlbumFooter", contentType = "spacer") {
-                            Spacer(Modifier.height(16.dp))
-                        }
+                    }
+                    item(key = "artistAlbumFooter", contentType = "spacer") {
+                        Spacer(Modifier.height(16.dp))
                     }
                 }
                 if (claude) biography()

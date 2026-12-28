@@ -89,6 +89,7 @@ fun AppNavigationRail(
     bottomInset: Dp,
     modifier: Modifier = Modifier,
     glass: Backdrop? = null,
+    glassEffectStyle: Int = 0,
     desktopBackdrop: Boolean = false,
     expandProgress: Float = if (expanded) 1f else 0f,
     overlayDrawer: Boolean = false,
@@ -135,7 +136,7 @@ fun AppNavigationRail(
 
     val containerSurface = when {
         desktopBackdrop -> Modifier
-        glass != null -> Modifier.playbackGlass(glass, RoundedCornerShape(14.dp), corner = 14.dp)
+        glass != null -> Modifier.playbackGlass(glass, RoundedCornerShape(14.dp), corner = 14.dp, glassEffectStyle = glassEffectStyle)
         system.isDesktop -> Modifier
             .shadow(elevation, drawerShape, clip = false, ambientColor = Color(0x28000000), spotColor = Color(0x28000000))
             .clip(drawerShape)
